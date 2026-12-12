@@ -389,7 +389,7 @@ static bool veh_straight_ok(const real_point3d &from, const real_point3d &to, in
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float d2 = sqrtf(dx * dx + dy * dy);
     if (d2 < 0.5f)
-        return true;
+        return fabsf(dz) < 1.2f;
     if (d2 > 26.0f || fabsf(dz) > d2 * 0.5f + 0.8f)
         return false;
     int steps = (int)(d2 / 1.0f) + 1;
@@ -1770,6 +1770,7 @@ static int veh_pick_roam(const s_bot_vehicle &v, const s_veh_ctx &c, const real_
             if (d < 18.0f)
                 continue;
             score = bot_rand_float() * 6.0f - fabsf(d - 45.0f) * 0.05f;
+            score -= 3.5f * motion_recent_visit(c.abs, place_of_node(cand), c.now_tick);
         }
         if (c.has_enemy_area)
             score -= vec_dist_2d(c.enemy_area_pos, p) * 0.15f;
@@ -1802,7 +1803,9 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         brain.veh_known_tick = now_tick;
 
     if (brain.veh_in != root) {
+        brain.motion.foot.last_tick = brain.motion.drive.last_tick = 0;
         brain.veh_in = root;
+        brain.veh_route_complete = false;
         brain.veh_in_tick = now_tick;
         brain.veh_want = NONE;
         brain.veh_route_count = 0;
@@ -2083,7 +2086,8 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             // A route is kept to: worked out afresh when there is none, when where it leads has moved, when the stretch
             // of it in hand is nearly driven, and every ten seconds. (Not every second: a fresh one from a slightly
             // different spot can start the other way, and a vehicle that keeps changing its mind goes nowhere.)
-            bool goal_moved = vec_dist_2d(goal, brain.veh_route_goal) > 6.0f;
+            bool goal_moved = vec_dist_2d(goal, brain.veh_route_goal) > 6.0f ||
+                fabsf(goal.z - brain.veh_route_goal.z) > 2.5f;
             bool near_end = (brain.veh_route_count >= BOT_VEH_ROUTE && brain.veh_route_at >= brain.veh_route_count - 4);
             bool replan = now_tick >= brain.veh_route_tick &&
                 (brain.veh_route_count == 0 || goal_moved || near_end || now_tick - brain.veh_route_made_tick > 300);
@@ -2097,7 +2101,9 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
             if (replan && here >= 0) {
                 replanned = true;
                 brain.veh_route_made_tick = now_tick;
-                int goal_node = nav_find_nearest(goal);
+                int goal_node = veh_nearest_drivable(goal, v->cls);
+                if (goal_node < 0)
+                    goal_node = nav_find_nearest(goal);
                 bool complete = false;
                 brain.veh_route_count = veh_route(here, goal_node, v->cls, brain.veh_route, BOT_VEH_ROUTE, &complete, now_tick);
                 if (!complete) {
@@ -2112,28 +2118,32 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                     }
                 }
                 brain.veh_route_at = 0;
-                brain.veh_route_complete = complete;
+                // A road end near the destination can still require the last stretch on foot.
+                brain.veh_route_complete = complete && goal_node >= 0 &&
+                    vec_dist(g_nav.nodes[goal_node].pos, goal) <= 8.0f;
                 brain.veh_route_goal = goal;
                 brain.veh_route_tick = now_tick + 45 + (long)(bot_rand() % 20u);
-                if (brain.veh_route_count == 0 && here == goal_node)
-                    brain.veh_route_complete = true;
             }
             int count = brain.veh_route_count;
             int at = brain.veh_route_at;
-            for (int i = 0; i < count; i++) {
-                if (brain.veh_route[i] < 0 || brain.veh_route[i] >= g_nav.count)
-                    count = i; // (the map changed under the route)
+            for (int i = at; i >= 0 && i < count; ++i) {
+                int node = brain.veh_route[i];
+                if (node < 0 || node >= g_nav.count || g_nav.nodes[node].kind == 5) {
+                    brain.veh_route_count = count = 0;
+                    brain.veh_route_complete = false;
+                    brain.veh_route_at = 0;
+                    brain.veh_route_tick = 0;
+                    break;
+                }
             }
-            if (count > 0) {
-                // Past a waypoint, or near enough to it: on to the next.
-                float pass = 1.6f + v->speed * 0.25f;
+            if (at >= 0 && at < count) {
+                // Proximity to the next waypoint through a wall is not evidence of passing a corner.
+                float pass = clampf(1.4f + v->speed * 0.15f, 1.4f, 2.6f);
                 while (at < count - 1) {
                     const real_point3d &p0 = g_nav.nodes[brain.veh_route[at]].pos;
-                    const real_point3d &p1 = g_nav.nodes[brain.veh_route[at + 1]].pos;
-                    if (vec_dist_2d(vpos, p0) < pass || vec_dist_2d(vpos, p1) < vec_dist_2d(p0, p1))
-                        at++;
-                    else
+                    if (fabsf(vpos.z - p0.z) > 1.6f || vec_dist_2d(vpos, p0) >= pass)
                         break;
+                    at++;
                 }
                 // Open ground to the waypoint after: steer for that one.
                 if (at < count - 1 && (replanned || now_tick >= brain.veh_ahead_tick)) {
@@ -2147,7 +2157,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 }
                 brain.veh_route_at = at;
                 real_point3d target = g_nav.nodes[brain.veh_route[at]].pos;
-                float d_t = vec_dist_2d(vpos, target);
+                float d_t = vec_dist(vpos, target);
                 bool last = (at == count - 1);
                 bool whole = (count < BOT_VEH_ROUTE); // (a longer route is driven a stretch at a time)
                 if (!last) {
@@ -2156,12 +2166,6 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                     float turn = fabsf(angle_diff(veh_yaw_to(vpos, target), veh_yaw_to(target, next)));
                     float corner = clampf(top - 5.5f * turn, 2.5f, top);
                     allowed = sqrtf(corner * corner + 2.0f * 5.0f * d_t);
-                    // (and cut it a little: aim between this waypoint and the next when nearly on this one)
-                    if (d_t < 3.0f) {
-                        float f = 0.5f * (1.0f - d_t / 3.0f);
-                        target.x += (next.x - target.x) * f;
-                        target.y += (next.y - target.y) * f;
-                    }
                 } else if (whole && (stop_there || !brain.veh_route_complete)) {
                     allowed = sqrtf(2.0f * 4.0f * (d_t > 1.5f ? d_t - 1.5f : 0.0f)) + 1.0f;
                     if (d_t < 2.5f)
@@ -2192,7 +2196,7 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
                 }
             }
             if (arrived) {
-                if (!brain.veh_route_complete && vec_dist_2d(vpos, goal) > 8.0f) {
+                if (!brain.veh_route_complete && vec_dist(vpos, goal) > 8.0f) {
                     // As near as this gets.
                     if (task.kind != _bot_task_none && !patrol)
                         leave = _veh_leave_end_of_road;
@@ -2501,10 +2505,15 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         bool pushing = (fabsf(move_fwd) > 0.5f || fabsf(move_left) > 0.5f);
         if (now_tick - brain.veh_stuck_last_tick > 450)
             brain.veh_stuck_count = 0;
-        if (!pushing || vec_dist_2d(vpos, brain.veh_stuck_pos) > 1.0f) {
+        // Watch low throttle and turn/reverse loops too. Respect stops for crew and pedestrians.
+        bool travelling = driving && !arrived && !fighting && !leave && allowed > 0.0f &&
+            (now_tick >= brain.veh_reverse_until_tick || !brain.veh_stuck_reverse);
+        bool stalled = motion_loop(brain.motion.drive, now_tick, travelling, vpos, goal, true);
+        if (!stalled && (!pushing || vec_dist_2d(vpos, brain.veh_stuck_pos) > 1.0f)) {
             brain.veh_stuck_pos = vpos;
             brain.veh_stuck_tick = now_tick;
-        } else if (now_tick - brain.veh_stuck_tick > 40) {
+        } else if (stalled || now_tick - brain.veh_stuck_tick > 40) {
+            brain.motion.drive.last_tick = 0;
             brain.veh_stuck_tick = now_tick;
             brain.veh_stuck_last_tick = now_tick;
             brain.veh_stuck_count++;

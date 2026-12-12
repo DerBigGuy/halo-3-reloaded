@@ -108,9 +108,12 @@ static bool bot_portal_watch_ride(int abs_idx, long now_tick, const real_point3d
         r.stall_ticks = 0;
         return false;
     }
-    if (in_phantom && !on_ground) {
+    // Include a failed entry: a pad that never activates used to wait forever.
+    bool waiting = on_ground && vec_dist_2d(my_pos, sp->takeoff) < 1.4f &&
+        fabsf(my_pos.z - sp->takeoff.z) < 0.8f;
+    if ((in_phantom && !on_ground) || waiting) {
         r.stall_ticks++;
-        if (r.stall_ticks >= 35) {
+        if (r.stall_ticks >= (waiting ? 55 : 35)) {
             bot_portal_ban_edge(sp->from, sp->to, now_tick);
             r.stall_ticks = 0;
             return true;
@@ -257,7 +260,7 @@ static void portal_diag(int *diag_count, long idx, int otype, int has_par, unsig
 
 // Discovers all grav lifts and man cannons by reading physics_model phantom acceleration volumes on map objects.
 // Emits at most ONE link per phantom object (selecting the strongest valid player-affecting phantom stage):
-//   - Vertical grav lift: strictly vertical axis (ax.k >= 0.95), real shaft height (>= 2.5 wu), max_v >= 4.5.
+//   - Vertical grav lift: strictly vertical axis (ax.k >= 0.95), real shaft height (>= 2.5 wu), max_v >= 2.0 with sustained upward acceleration.
 //   - Angled man cannon: tilted axis (ax.k < 0.95), real launch velocity (max_v >= 5.0), real volume (>= 2.2 wu
 //     tall or >= 2.4 wu wide), verified by integrating Halo 3's phantom acceleration + ballistic flight to a
 //     walkable landing floor.
@@ -356,7 +359,7 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
                 continue;
             float mv = (fabsf(pt.axial_acceleration) >= 1.5f) ? fabsf(pt.axial_maximum_velocity)
                      : (fabsf(pt.radial_acceleration) >= 1.5f ? fabsf(pt.radial_maximum_velocity) : 0.0f);
-            if (mv < 4.5f)
+            if (mv < 2.0f)
                 continue;
             int pos = n_order;
             while (pos > 0 && order_v[pos - 1] < mv) {
@@ -387,8 +390,8 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
                 aabb.z0 + 0.4f
             };
 
-            bool use_axial = (fabsf(pt.axial_acceleration) >= 1.5f && fabsf(pt.axial_maximum_velocity) >= 4.5f);
-            bool use_radial = (!use_axial && fabsf(pt.radial_acceleration) >= 1.5f && fabsf(pt.radial_maximum_velocity) >= 4.5f);
+            bool use_axial = (fabsf(pt.axial_acceleration) >= 1.5f && fabsf(pt.axial_maximum_velocity) >= 2.0f);
+            bool use_radial = (!use_axial && fabsf(pt.radial_acceleration) >= 1.5f && fabsf(pt.radial_maximum_velocity) >= 2.0f);
             if (!use_axial && !use_radial)
                 continue;
 
@@ -413,6 +416,10 @@ static void bot_discover_phantoms(int *out_lifts, int *out_cannons)
             bool instant_lin = (pt.flags & (1UL << 25)) != 0;
 
             bool is_vertical_lift = (ax.k >= 0.95f);
+            // A continuous column can carry a player several floors at walking
+            // speed. A short impulse at that speed cannot.
+            if (is_vertical_lift && max_v < 4.5f && (instant_lin || (!ignore_grav && accel * ax.k <= g)))
+                continue;
             if (is_vertical_lift && box_h < 2.5f) {
                 portal_diag(&diag_count, i, hdr->object_type, has_par, pt.flags, ax,
                     accel, max_v, pt.radial_acceleration, aabb, "skip_short_lift");
@@ -753,11 +760,12 @@ static void bot_portals_tick(long now_tick)
     int linked = 0;
     for (int i = 0; i < g_portal_link_count; i++) {
         const s_bot_portal_link &pl = g_portal_links[i];
-        int from_wp = portal_snap_waypoint(pl.entry, 6.0f, 2.4f);
-        if (from_wp < 0)
+        bool vertical = pl.kind == _bot_portal_lift;
+        int from_wp = portal_snap_waypoint(pl.entry, vertical ? 2.6f : 6.0f, vertical ? 0.85f : 2.4f);
+        if (from_wp < 0 && !vertical)
             from_wp = portal_snap_waypoint(pl.entry, 9.5f, 2.8f);
-        int to_wp = portal_snap_waypoint(pl.exit, 6.0f, 2.4f, from_wp);
-        if (to_wp < 0)
+        int to_wp = portal_snap_waypoint(pl.exit, vertical ? 2.6f : 6.0f, vertical ? 0.85f : 2.4f, from_wp);
+        if (to_wp < 0 && !vertical)
             to_wp = portal_snap_waypoint(pl.exit, 9.5f, 2.8f, from_wp);
         if (from_wp < 0 || to_wp < 0 || from_wp == to_wp) {
             if (bot_tele_on()) {

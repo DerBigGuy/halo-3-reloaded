@@ -28,7 +28,24 @@ struct s_bt_doubt {
     unsigned short count;
 };
 
+// One sample per live bot per second on the host. Scratch data used
+// between samples stays local, including unit handles and room indices.
+struct s_bot_movement_summary {
+    long live, assigned, followed, reached, searches, hunting, support, nearby;
+    long carries, closer, farther, comparisons, idle, no_route, recoveries;
+    long visited, rooms, map_tick;
+    bool seen[PLACE_MAX];
+    struct {
+        long unit, tick, since;
+        int role, room;
+        bool arrived;
+        real_point3d goal;
+        float distance;
+    } previous[16];
+};
+
 struct s_bot_match_telemetry {
+    s_bot_movement_summary movement;
     bool active;
     long map_id;
     unsigned long layout_hash;
@@ -93,6 +110,73 @@ struct s_bot_match_telemetry {
 };
 
 static s_bot_match_telemetry g_bt;
+
+static void bot_telemetry_movement(long now, const s_director_member *members)
+{
+    if (!g_bt.active || !g_bt.authority || now < g_bt.first_tick || port_config_bot_telemetry() < 1)
+        return;
+    auto &m = g_bt.movement;
+    if (places_ready() && (m.map_tick != g_places.built_tick || m.rooms != g_places.count)) {
+        m.rooms = g_places.count;
+        m.map_tick = g_places.built_tick;
+        m.visited = 0;
+        memset(m.seen, 0, sizeof(m.seen));
+    }
+    for (int p = 0; p < 16; ++p) {
+        const auto &b = members[p];
+        if (!b.live || !b.bot)
+            continue;
+        ++m.live;
+        int place = g_pic_player_place[p];
+        if (places_ready() && place >= 0 && place < m.rooms && !m.seen[place]) {
+            m.seen[place] = true;
+            ++m.visited;
+        }
+        const auto &a = g_director.advice[p];
+        const auto &o = g_director.order[p];
+        auto &prev = m.previous[p];
+        bool continuous = prev.unit == b.unit && now - prev.tick == 30;
+        if (a.order.role) {
+            ++m.assigned;
+            m.followed += director_fresh(now, g_director.followed[p], 6);
+            m.searches += a.order.role == _dir_check || a.order.role == _dir_exit || a.order.role == _dir_sweep;
+        }
+        // Arrival is an observed transition, not a count of seconds at a post.
+        if (continuous && prev.since && !prev.arrived && vec_dist_sq(prev.goal, b.pos) < 3.24f &&
+            fabsf(prev.goal.z - b.pos.z) < 1.25f) {
+            ++m.reached;
+            prev.arrived = true;
+        }
+        if (!continuous || a.since != prev.since || a.room != prev.room)
+            prev.arrived = false;
+        m.hunting += g_brains[p].last_unit_index == b.unit && g_brains[p].task.kind == _bot_task_hunt;
+        int side = g_director.sides[p];
+        if (o.role == _dir_support && side >= 0 && side < 16) {
+            int runner = g_director.team[side].runner - 1;
+            if (runner >= 0 && runner < 16 && g_director.order[runner].role == _dir_carry) {
+                ++m.support;
+                m.nearby += vec_dist_sq(b.pos, members[runner].pos) <= 100.0f;
+            }
+        }
+        float distance = 0;
+        if (o.role == _dir_carry) {
+            ++m.carries;
+            distance = vec_dist(b.pos, o.target);
+            if (continuous && prev.role == _dir_carry && vec_dist_sq(prev.goal, o.target) < 0.25f) {
+                ++m.comparisons;
+                m.closer += distance < prev.distance - 0.5f;
+                m.farther += distance > prev.distance + 0.5f;
+            }
+        }
+        prev.unit = b.unit;
+        prev.tick = now;
+        prev.role = o.role;
+        prev.room = a.room;
+        prev.since = a.order.role ? a.since : 0;
+        prev.goal = a.order.role ? a.order.target : o.target;
+        prev.distance = distance;
+    }
+}
 static char g_bt_json[BOT_TELE_JSON_CAP];
 
 static int bot_telemetry_min_seconds(void)
@@ -144,12 +228,20 @@ static void bot_telemetry_note_flip(const real_point3d &pos)
     bt_add_spot(g_bt.flips, &g_bt.flip_count, BOT_TELE_MAX_FLIPS, pos, 2.5f);
 }
 
+// A recovery can happen on a perfectly sound link or between waypoints. Count it
+// once at the bot's feet. Permanent graph edits are reported separately as doubts.
+static void bot_telemetry_note_stuck(const real_point3d &pos)
+{
+    if (g_bt.active && g_bt.authority && port_config_bot_telemetry() >= 1) {
+        ++g_bt.movement.recoveries;
+        bt_add_spot(g_bt.stuck, &g_bt.stuck_count, BOT_TELE_MAX_STUCK, pos, 1.8f);
+    }
+}
+
 static void bot_telemetry_note_given_up(int from, int to)
 {
     if (!g_bt.active || port_config_bot_telemetry() < 1)
         return;
-    if (from >= 0 && from < g_nav.count)
-        bt_add_spot(g_bt.stuck, &g_bt.stuck_count, BOT_TELE_MAX_STUCK, g_nav.nodes[from].pos, 1.8f);
     if (from < 0 || from >= g_nav.count || to >= g_nav.count)
         return;
     for (int i = 0; i < g_bt.doubt_count; i++) {
@@ -328,6 +420,34 @@ static void bot_telemetry_flush_and_reset(void)
         bt_j_f2(&jb, disengage_shield);
         bt_j_str(&jb, ",\"disengageCount\":");
         bt_j_int(&jb, g_bt.disengage_count);
+        if (g_bt.authority && g_bt.movement.live) {
+            const auto &m = g_bt.movement;
+            bt_j_str(&jb, ",\"botMovement\":{\"version\":1");
+            auto field = [&](const char *key, long value) {
+                bt_j_str(&jb, ",\"");
+                bt_j_str(&jb, key);
+                bt_j_str(&jb, "\":");
+                bt_j_int(&jb, value);
+            };
+            field("liveSeconds", m.live);
+            field("adviceSeconds", m.assigned);
+            field("followedSeconds", m.followed);
+            field("arrivals", m.reached);
+            field("searchSeconds", m.searches);
+            field("huntSeconds", m.hunting);
+            field("supportSeconds", m.support);
+            field("within10Seconds", m.nearby);
+            field("carrySeconds", m.carries);
+            field("carryComparisons", m.comparisons);
+            field("closer", m.closer);
+            field("farther", m.farther);
+            field("idleWakes", m.idle);
+            field("noRoute", m.no_route);
+            field("recoveries", m.recoveries);
+            field("roomsVisited", m.visited);
+            field("roomsMapped", m.rooms);
+            bt_j_str(&jb, "}");
+        }
         // Shots fired and landed on an enemy, by the game's kind of shot (mp_bots_shots.inl), when this machine
         // hosted: [kind, fired, landed] for this player, for the bots together and for the other people together.
         if (g_bt.authority && g_shots.valid) {

@@ -35,6 +35,7 @@ enum { _sv_walk = 0, _sv_hop = 1, _sv_climb = 2, _sv_drop = 3, _sv_gap = 4, k_sv
 struct s_bot_physics {
     bool read;            // from the game's own data (otherwise the fallbacks)
     float gravity, gravity_scale, jump_velocity, jump_height, stand_height, crouch_height, radius, run_speed;
+    float trait_speed, trait_gravity;
     float hop;            // the highest ledge a jump gets onto, crouching in the air
     float gap;            // the widest gap a running jump clears, level to level
     float safe_fall;      // the furthest drop that does not kill
@@ -134,6 +135,8 @@ static bool bot_physics_read(void)
     s_bot_physics &p = g_phys;
     memset(&p, 0, sizeof(p));
     const s_physics_constants *pc = global_physics_constants_get();
+    p.trait_speed = trait_speed;
+    p.trait_gravity = trait_grav;
     p.gravity = pc ? pc->gravity : 0.0f;
     p.gravity_scale = def->physics.ground.gravity_scale * trait_grav;
     p.jump_velocity = def->jump_velocity;
@@ -206,7 +209,7 @@ static float bot_player_effective_hop(const player_datum *pl)
     // If g_phys was read with a different gravity (e.g. survivor vs zombie), scale relative jump height fairly.
     float base_g = (g_phys.gravity > 0.5f && g_phys.gravity_scale > 0.05f) ? (g_phys.gravity * g_phys.gravity_scale) : 0.0f;
     if (g_phys.read && base_g > 0.25f && g_phys.jump_velocity > 0.5f) {
-        float g_now = g_phys.gravity * tg;
+        float g_now = base_g * tg / g_phys.trait_gravity;
         float jh = g_phys.jump_velocity * g_phys.jump_velocity / (2.0f * g_now);
         float tuck = g_phys.stand_height - g_phys.crouch_height;
         return clampf(jh + tuck * 0.8f - 0.08f, 0.5f, 3.6f);
@@ -761,6 +764,17 @@ static void sv_owners(void)
                 g_sv_queue[g_sv.queue_tail++] = to;
             }
         }
+    }
+    // A start can share an existing waypoint with an item. Preserve evidence of
+    // the actual floor even when near_one() avoided placing a duplicate node.
+    for (int i = 0; i < g_sv.seed_count; ++i) {
+        const s_sv_seed &seed = g_sv.seeds[i];
+        if (seed.layer < 0 || seed.kind == 1)
+            continue;
+        int owner = g_sv_owner[seed.layer];
+        if (owner >= 0 && !nav_play_anchor(g_nav.nodes[owner]) &&
+            fabsf(g_nav.nodes[owner].pos.z - g_sv_layers[seed.layer].z) < 0.85f)
+            g_nav.nodes[owner].kind = seed.kind;
     }
 }
 

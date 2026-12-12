@@ -67,7 +67,7 @@ static int picture_place_of_pos(const real_point3d &pos)
 {
     if (!places_ready())
         return -1;
-    return place_of_node(nav_find_nearest(pos));
+    return place_of_node(nav_find_nearest(pos, true));
 }
 
 static void picture_reset(void)
@@ -80,6 +80,7 @@ static void picture_reset(void)
     memset(g_pic_kills, 0, sizeof(g_pic_kills));
     memset(g_pic_was_alive, 0, sizeof(g_pic_was_alive));
     memset(g_pic_refresh_tick, 0, sizeof(g_pic_refresh_tick));
+    memset(g_motion_visit, 0, sizeof(g_motion_visit));
     memset(g_pic_noway_until, 0, sizeof(g_pic_noway_until));
     memset(g_pic_last_pick_tick, 0, sizeof(g_pic_last_pick_tick));
     memset(g_pic_commit_until, 0, sizeof(g_pic_commit_until));
@@ -99,7 +100,11 @@ static void picture_reset(void)
 // The bot has learned where `enemy` is (or was, at `tick`).
 static void picture_note(int bot, int enemy, const real_point3d &pos, long tick, int how)
 {
-    if (!places_ready() || bot < 0 || bot >= 16 || enemy < 0 || enemy >= 16 || tick <= 0)
+    if (bot < 0 || bot >= 16 || enemy < 0 || enemy >= 16 || tick <= 0)
+        return;
+    if (how != _pic_told)
+        director_observe(bot, enemy, pos, tick, how);
+    if (!places_ready())
         return;
     s_pic_know &k = g_pic_know[bot][enemy];
     int place = (how == _pic_seen && g_pic_player_place[enemy] >= 0) ? (int)g_pic_player_place[enemy]
@@ -132,6 +137,8 @@ static void picture_shared_tick(long now_tick)
         for (int p = 0; p < 16; p++) {
             const s_obj_player &o = g_obj_players[p];
             g_pic_player_place[p] = (short)((o.present && o.alive) ? picture_place_of_pos(o.pos) : -1);
+            if (o.bot && g_pic_player_place[p] >= 0)
+                g_motion_visit[p][g_pic_player_place[p]] = now_tick;
         }
     }
     for (int p = 0; p < 16; p++) {
@@ -481,6 +488,22 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
         s += patient_up * ((1.0f - pl.open) * 1.2f + vantage * 0.8f - 0.2f * (float)(pl.link_count > 3 ? pl.link_count - 3 : 0));
         s += positional * vantage * 0.8f;
         s -= travel * (0.045f + 0.025f * patient_up);
+        s -= (2.6f - patient_up) * motion_recent_visit(b, x, now_tick);
+        // Reward unexplored reachable loops on voluntary patrols. A dead end or a
+        // one-way drop with no return must have some other reason to visit it.
+        if (!g_motion_visit[b][x] && pl.link_count >= 2 && g_places.walk[x][my_place] < 1e29f &&
+            travel < 45.0f) {
+            float novelty = 1.5f + 0.6f * flank_up;
+            if (team_game) {
+                for (int mate = 0; mate < 16; ++mate) {
+                    if (mate != b && g_obj_players[mate].present && g_obj_players[mate].bot &&
+                        g_obj_players[mate].side == g_obj_players[b].side)
+                        novelty -= 0.30f * motion_recent_visit(mate, x, now_tick);
+                }
+            }
+            if (novelty > 0.0f)
+                s += novelty;
+        }
         s -= g_pic_died_heat[b][x] * (1.3f - 0.4f * bold);
         if (team_game) {
             if (fabsf(t.team) > 0.1f) {
@@ -503,8 +526,12 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
                 s -= 3.0f * bot_spot_claimed(pl.centre_node, b, now_tick, 6.0f);
         }
         // (Where it already is: the patient are inclined to stay, the rest to move on.)
-        if (x == my_place)
+        if (x == my_place) {
+            // An empty lookout should not immediately renew its own hold.
+            if (near < 0.1f && shoot < 0.1f && motion_recent_visit(b, x, now_tick) > 0.95f)
+                continue;
             s += (patient > 0.0f) ? 0.9f * patient : -1.5f;
+        }
         // (Its own ground: worth a walk back to.)
         if (x == home)
             s += 1.5f + 2.0f * patient_up;

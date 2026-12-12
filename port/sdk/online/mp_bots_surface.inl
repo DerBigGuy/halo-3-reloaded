@@ -120,7 +120,7 @@ static bool surf_index(void)
 // The rectangle of floor a point is on (a bot's feet, a waypoint, a spot): the one over or under it nearest its height,
 // from a little below the floor to a jump above it. Within `near_cells` cells of one when it is on none (beside a wall,
 // where the grid's cells stop short of it). -1 when there is none.
-static int surf_find(const real_point3d &p, int near_cells = 1, float above = 1.4f)
+static int surf_find(const real_point3d &p, int near_cells = 1, float above = 1.4f, bool include_pruned = false)
 {
     if (!g_surf.ready)
         return -1;
@@ -141,7 +141,7 @@ static int surf_find(const real_point3d &p, int near_cells = 1, float above = 1.
                     const s_surf_rect &R = g_surf.rects[r];
                     if (x < R.x0 || x > R.x1 || y < R.y0 || y > R.y1)
                         continue;
-                    if (p.z < R.zlo - 0.45f || p.z > R.zhi + above || !surf_rect_alive(r))
+                    if (p.z < R.zlo - 0.45f || p.z > R.zhi + above || (!include_pruned && !surf_rect_alive(r)))
                         continue;
                     float dz = (p.z < R.zlo) ? R.zlo - p.z : (p.z > R.zhi ? p.z - R.zhi : 0.0f);
                     if (dz < best_score) {
@@ -241,8 +241,9 @@ static inline float surf_tri2(float ax, float ay, float bx, float by, float cx, 
 // itself, and the rectangles crossed. False when either end is off the floor, or there is no way across it within the
 // search's reach no longer than `max_len`.
 static bool surf_line(const real_point3d &from, const real_point3d &goal, float max_len, real_point3d *pts, int *pt_count,
-    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len)
+    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len, const s_bot_motion::s_delay *avoid)
 {
+    const float detour = 1.5f;
     *pt_count = 0;
     *rect_count = 0;
     int s = surf_find(from, 2);
@@ -289,6 +290,8 @@ static bool surf_line(const real_point3d &from, const real_point3d &goal, float 
             float my = g_surf.h.y0 + (float)(P.ay + P.by) * g_surf.h.cell * 0.25f;
             float dx = mx - g_surf_ex[r], dy = my - g_surf_ey[r];
             float g = g_surf_g[r] + sqrtf(dx * dx + dy * dy);
+            if (avoid && r == avoid->from && n == avoid->to)
+                g += detour;
             if (g_surf_seen[n] == g_surf_stamp && (g_surf_closed[n] || g >= g_surf_g[n]))
                 continue;
             g_surf_seen[n] = g_surf_stamp;
@@ -306,21 +309,22 @@ static bool surf_line(const real_point3d &from, const real_point3d &goal, float 
         g_surf.line_fails++;
         return false;
     }
-    {
-        float hx = goal.x - g_surf_ex[t], hy = goal.y - g_surf_ey[t];
-        float total = g_surf_g[t] + sqrtf(hx * hx + hy * hy);
-        if (out_len)
-            *out_len = total;
-        if (total > max_len) {
-            g_surf.line_fails++;
-            return false;
-        }
-    }
     // The rectangles crossed, from the start.
     static short chain[SURF_SEARCH_LIMIT + 4];
     int chain_n = 0;
-    for (int r = t; r >= 0 && chain_n < SURF_SEARCH_LIMIT + 2; r = g_surf_parent[r])
+    float hx = goal.x - g_surf_ex[t], hy = goal.y - g_surf_ey[t];
+    float total = g_surf_g[t] + sqrtf(hx * hx + hy * hy);
+    for (int r = t; r >= 0 && chain_n < SURF_SEARCH_LIMIT + 2; r = g_surf_parent[r]) {
         chain[chain_n++] = (short)r;
+        if (avoid && g_surf_parent[r] == avoid->from && r == avoid->to)
+            total -= detour; // still the best way through: report its physical length
+    }
+    if (out_len)
+        *out_len = total;
+    if (total > max_len + (avoid ? detour : 0.0f)) {
+        g_surf.line_fails++;
+        return false;
+    }
     for (int k = 0; k < chain_n && *rect_count < max_rects; k++)
         rects[(*rect_count)++] = chain[chain_n - 1 - k];
     // The funnel (string pulling): the portals' ends, left and right, and the tightest line through them.

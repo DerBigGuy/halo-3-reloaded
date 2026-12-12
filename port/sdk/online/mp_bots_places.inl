@@ -80,6 +80,16 @@ static bool place_line_clear(const real_point3d &a, const real_point3d &b)
     return !bot_ray_static(from, ray, 0);
 }
 
+// A portal joins places but does not make both sides the same room. Keep
+// decks and drops distinct even if they overlap or can see each other.
+static bool place_same_floor(int a, int b)
+{
+    const auto &wa = g_nav.nodes[a];
+    const auto &wb = g_nav.nodes[b];
+    return (wa.kind == 7) == (wb.kind == 7) && fabsf(wa.pos.z - wb.pos.z) < 0.9f &&
+        bot_map_has_link(wb, a) && !nav_special_find(a, b) && !nav_special_find(b, a);
+}
+
 // The gathering is done: tidy up, and work out what does not take lines of sight.
 static void places_finish_gather(void)
 {
@@ -95,7 +105,7 @@ static void places_finish_gather(void)
             const s_bot_waypoint &wp = g_nav.nodes[i];
             for (int k = 0; k < wp.neighbor_count; k++) {
                 int nb = wp.neighbors[k];
-                if (nb < 0 || nb >= n || !place_node_usable(nb))
+                if (nb < 0 || nb >= n || !place_node_usable(nb) || !place_same_floor(i, nb))
                     continue;
                 if (g.of_node[i] == PLACE_NONE && g.of_node[nb] != PLACE_NONE) {
                     g.of_node[i] = g.of_node[nb];
@@ -130,7 +140,7 @@ static void places_finish_gather(void)
                     if (nb < 0 || nb >= n)
                         continue;
                     int pa = g.of_node[i], pb = g.of_node[nb];
-                    if (pa == PLACE_NONE || pb == PLACE_NONE || pa == pb)
+                    if (pa == PLACE_NONE || pb == PLACE_NONE || pa == pb || !place_same_floor(i, nb))
                         continue;
                     if (pa == a)
                         joined[pb]++;
@@ -248,7 +258,10 @@ static void places_finish_gather(void)
             }
             if (!have && pl.link_count < PLACE_MAX_LINKS)
                 pl.links[pl.link_count++] = (unsigned char)b;
-            float d = vec_dist(g.p[a].centre, g.p[b].centre);
+            // Charge the actual entrance and exit, not the straight distance
+            // through a ceiling between the centres of stacked rooms.
+            float d = vec_dist(g.p[a].centre, wp.pos) + vec_dist(wp.pos, g_nav.nodes[nb].pos) +
+                vec_dist(g_nav.nodes[nb].pos, g.p[b].centre);
             if (d < g.walk[a][b])
                 g.walk[a][b] = d;
         }
@@ -394,7 +407,7 @@ static void places_tick(long now_tick)
                 if (nb < 0 || nb >= g.nav_count || g.of_node[nb] != PLACE_NONE || !place_node_usable(nb))
                     continue;
                 const real_point3d &np = g_nav.nodes[nb].pos;
-                if (vec_dist_2d(sp, np) > reach || fabsf(np.z - sp.z) > 2.0f)
+                if (vec_dist_2d(sp, np) > reach || fabsf(np.z - sp.z) > 1.4f || !place_same_floor(cur, nb))
                     continue;
                 if (!place_line_clear(sp, np))
                     continue;

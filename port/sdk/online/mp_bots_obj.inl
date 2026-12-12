@@ -114,11 +114,15 @@ static bool bot_obj_pick_evasive_lane(int self_abs, int side, long now_tick, s_b
         return false; // close to goal: converge directly!
     }
     // Keep committed evasive wing node briefly until reached or expired (prevents zig-zagging!).
-    if (brain.lane_node >= 0 && brain.lane_node < g_nav.count && now_tick < brain.lane_until_tick) {
+    auto &r = brain.motion.response;
+    if (brain.lane_node >= 0 && brain.lane_node < g_nav.count && now_tick < brain.lane_until_tick &&
+        g_nav.nodes[brain.lane_node].kind != 5 && !bot_node_unreachable(&brain, brain.lane_node, now_tick)) {
         const real_point3d &lp = g_nav.nodes[brain.lane_node].pos;
         if (vec_dist_2d(my_pos, lp) > 3.8f && vec_dist_2d(lp, goal) < dist + 2.0f &&
-            bot_obj_threat_density(side, lp, 7.5f, now_tick, 90) == 0)
+            (now_tick < r.lane_check || bot_obj_threat_density(side, lp, 7.5f, now_tick, 90) == 0))
         {
+            if (now_tick >= r.lane_check)
+                r.lane_check = now_tick + 15;
             *out_pos = lp;
             return true;
         }
@@ -149,7 +153,7 @@ static bool bot_obj_pick_evasive_lane(int self_abs, int side, long now_tick, s_b
         if (n < 0 || n >= g_nav.count)
             continue;
         const s_bot_waypoint &wp = g_nav.nodes[n];
-        if (wp.kind == 5 || wp.neighbor_count < 2)
+        if (wp.kind == 5 || wp.neighbor_count < 2 || bot_node_unreachable(&brain, n, now_tick))
             continue;
         if (vec_dist_2d(wp.pos, probe) > 8.5f || fabsf(wp.pos.z - probe.z) > 4.0f)
             continue;
@@ -158,8 +162,17 @@ static bool bot_obj_pick_evasive_lane(int self_abs, int side, long now_tick, s_b
         int threats = bot_obj_threat_density(side, wp.pos, 10.0f, now_tick, 150);
         // Strong penalty for lanes where enemies were recently seen; slight preference for wings over dead-center.
         float score = -6.0f * (float)threats + (lane != 0 ? 1.2f : 0.0f) - vec_dist_2d(wp.pos, probe) * 0.25f;
-        // Slight deterministic tie-break per carrier life so we don't oscillate.
-        if (lane == ((self_abs & 1) ? 1 : -1))
+        // Also price the approach to the lane. A clear midpoint alone
+        // can hide an exposed crossing between the carrier and that point.
+        real_point3d mid = { (wp.pos.x + my_pos.x) * 0.5f, (wp.pos.y + my_pos.y) * 0.5f,
+            (wp.pos.z + my_pos.z) * 0.5f };
+        score -= 3.0f * bot_obj_threat_density(side, mid, 7.0f, now_tick, 90);
+        if (now_tick < r.exposed_until) {
+            score += clampf(vec_dist_2d(mid, r.danger) * 0.35f, 0.0f, 4.0f);
+            if (r.supported && r.ahead)
+                score -= clampf(vec_dist_2d(mid, r.support) * 0.20f, 0.0f, 3.0f);
+        }
+        if (lane == (((self_abs + g_bot_lives[self_abs]) & 1) ? 1 : -1))
             score += 0.35f;
         if (score > best_score) {
             best_score = score;
@@ -170,6 +183,7 @@ static bool bot_obj_pick_evasive_lane(int self_abs, int side, long now_tick, s_b
         return false;
     brain.lane_node = (short)best_node;
     brain.lane_until_tick = now_tick + 120;
+    r.lane_check = now_tick + 30;
     *out_pos = g_nav.nodes[best_node].pos;
     return true;
 }
@@ -186,15 +200,24 @@ static real_point3d bot_obj_lead_point(int self_abs, const real_point3d &carrier
     float step = (gl < lead_dist) ? gl : lead_dist;
     gx /= gl;
     gy /= gl;
-    float side_off = ((self_abs & 1) ? 1.0f : -1.0f) * 3.0f;
+    // Alternating teams often occupy all odd or all even player slots.
+    // Assign flanks by rank within this side, independent of slot parity.
+    int rank = 0;
+    for (int i = 0; i < self_abs; ++i)
+        if (g_obj_players[i].present && g_obj_players[i].side == g_obj_players[self_abs].side)
+            ++rank;
+    float side_off = ((rank & 1) ? 1.0f : -1.0f) * ((rank & 2) ? 1.35f : 2.65f);
+    if (gl < 5.5f)
+        side_off *= 0.55f;
     real_point3d lead = {
         carrier_pos.x + gx * step - gy * side_off,
         carrier_pos.y + gy * step + gx * side_off,
         carrier_pos.z + (goal_pos.z - carrier_pos.z) * (step / gl)
     };
     if (g_nav.count > 0) {
-        int n = nav_find_nearest(lead);
-        if (n >= 0 && vec_dist_2d(g_nav.nodes[n].pos, lead) < 6.5f && fabsf(g_nav.nodes[n].pos.z - lead.z) < 3.5f)
+        int n = nav_find_nearest(lead, true);
+        if (n >= 0 && g_nav.nodes[n].neighbor_count && vec_dist_2d(g_nav.nodes[n].pos, lead) < 3.5f &&
+            fabsf(g_nav.nodes[n].pos.z - lead.z) < 1.3f)
             return g_nav.nodes[n].pos;
     }
     return lead;

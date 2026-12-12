@@ -1,0 +1,374 @@
+// Team radio and room searches. Called on the shared six-tick cadence, before
+// any bot picks its input. The local and team channels never write into each
+// other. In particular a private radar dot is not a call for help.
+static void director_broadcast(long now, const s_director_member *members)
+{
+    auto &d = g_director;
+    bool visible[16] = {};
+    bool changed = false;
+    auto *ge = game_engine_globals;
+    int count = 0;
+    if (ge && ge->game_engine_index == _game_engine_oddball) {
+        // Read the current tracker, not the slower world summary. Never
+        // refresh a loose position after pickup or a marker after a drop.
+        for (long j = 0; j < ge->multiplayer_weapon_count && j < WORLD_ITEMS; ++j) {
+            const auto &ball = ge->multiplayer_weapons[j];
+            if (ball.weapon_index == NONE)
+                continue;
+            int i = count++;
+            if (d.loose_object[i] != ball.weapon_index) {
+                d.loose_object[i] = ball.weapon_index;
+                d.loose[i] = {};
+                changed = true;
+            }
+            int c = ball.carrier_player_index == NONE ? -1 : (int)(ball.carrier_player_index & 0xffff);
+            changed |= d.holders[i] != c;
+            d.holders[i] = c;
+            if (c < 0) {
+                // Public loose-ball waypoint. On pickup this freezes in place.
+                real_point3d pos;
+                if (ball.carrier_unit_index == NONE && obj_tracker_pos(ball, &pos))
+                    d.loose[i] = {pos, now, _dir_drop};
+                continue;
+            }
+            if (c >= 16 || !members[c].live || !g_obj_players[c].public_waypoint ||
+                g_obj_players[c].handle != ball.carrier_player_index || members[c].unit != ball.carrier_unit_index)
+                continue;
+            const auto *u = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(
+                members[c].unit, _object_mask_unit);
+            if (!u || u->unit.active_camouflage > 0.9f)
+                continue;
+            visible[c] = true;
+            // Sample the public HUD at a glance, for travel only. No heading,
+            // combat target, line of sight, or subsequent private tracking.
+            if (!d.marked[c] || !director_fresh(now, d.marker[c].tick, 17))
+                d.marker[c] = {members[c].pos, now, _dir_marker};
+        }
+    }
+    changed |= count != d.ball_count;
+    d.ball_count = count;
+    for (int p = 0; p < 16; ++p) {
+        d.marked[p] = visible[p];
+        if (changed && members[p].bot)
+            g_brains[p].task_tick = 0;
+        if (!members[p].live)
+            continue;
+        for (int side = 0; side < 16; ++side) {
+            if (d.sides[p] == side)
+                continue;
+            auto &radio = d.radio[side][p];
+            const auto &s = g_plan_seen[side][p];
+            if (s.tick >= d.round && s.tick >= d.life[p] && director_fresh(now, s.tick, 90))
+                director_remember(radio, {s.pos, s.tick, _pic_told});
+            if (visible[p])
+                director_remember(radio, d.marker[p]);
+        }
+    }
+}
+
+struct s_coach_board {
+    bool claimed[PLACE_MAX], occupied[PLACE_MAX], lane[PLACE_MAX], busy[16];
+    long checked[PLACE_MAX];
+};
+
+// Two different rooms can still mean the same doorway. Reserve the first
+// connection on a likely escape path, but permit reuse at a bottleneck.
+static int director_exit_lane(int origin, int room)
+{
+    if (origin < 0 || origin == room)
+        return -1;
+    const auto &pl = g_places.p[origin];
+    float best = 1e28f;
+    int lane = -1;
+    for (int i = 0; i < pl.link_count; ++i) {
+        int x = pl.links[i];
+        if (x == room)
+            return x;
+        float cost = g_places.walk[origin][x] + g_places.walk[x][room];
+        if (cost < best) {
+            best = cost;
+            lane = x;
+        }
+    }
+    return lane;
+}
+
+// Pick a real floor on a reachable path. Use the observed point itself
+// for a first check, then try unexplored outlets including other decks.
+static void director_send(int p, int role, int subject, const s_director_trace &trace,
+    long now, bool shared, s_coach_board &board)
+{
+    auto &d = g_director;
+    auto &a = d.advice[p];
+    const auto &r = trace.last;
+    const auto &me = d.view[p].allies[p];
+    int here = g_pic_player_place[p];
+    int origin = r.tick ? picture_place_of_pos(r.pos) : -1;
+    if (here < 0 || here >= g_places.count || (role != _dir_sweep && origin < 0))
+        return;
+    bool same = a.order.role == role && a.subject == subject && a.shared == shared &&
+        (!r.tick || vec_dist_sq(a.anchor, r.pos) < 25.0f);
+    if (same && a.room >= 0 && a.room < g_places.count) {
+        float remaining = vec_dist(me.pos, a.order.target);
+        if (remaining + 0.8f < a.remaining) {
+            a.progress = now;
+            a.remaining = remaining;
+        }
+        bool arrived = remaining < 1.8f && fabsf(me.pos.z - a.order.target.z) < 1.25f;
+        bool stalled = now - a.progress >= 105 || (me.delayed && now - a.since >= 45);
+        if (arrived) {
+            d.checked[p][a.room] = now;
+            board.checked[a.room] = now;
+        } else if (stalled) {
+            d.rejected[p] = a.room;
+            d.retry[p] = now + 180;
+        } else if (!board.claimed[a.room] && g_places.walk[here][a.room] < 1e28f &&
+            now >= g_pic_noway_until[p][a.room] && now - a.since < 240 &&
+            (!r.tick || board.checked[a.room] <= a.since)) {
+            a.evidence = r.tick;
+            board.claimed[a.room] = board.busy[p] = true;
+            int lane = director_exit_lane(origin, a.room);
+            if (lane >= 0)
+                board.lane[lane] = true;
+            return;
+        }
+    }
+    // Estimate a heading only from two nearby reports, never live velocity.
+    real_point3d delta = {};
+    if (director_fresh(r.tick, trace.previous.tick, 75) && vec_dist_sq(r.pos, trace.previous.pos) < 100.0f) {
+        float scale = 1.0f / (1.0f + vec_dist(r.pos, trace.previous.pos));
+        delta = {(r.pos.x - trace.previous.pos.x)*scale, (r.pos.y - trace.previous.pos.y)*scale,
+            (r.pos.z - trace.previous.pos.z)*scale};
+    }
+    int best = -1;
+    float high = -1e28f;
+    real_point3d dest = {};
+    for (int i = 0; i < g_places.count; ++i) {
+        const auto &pl = g_places.p[i];
+        if (pl.centre_node < 0 || pl.centre_node >= g_nav.count || !place_node_usable(pl.centre_node))
+            continue;
+        auto target = g_nav.nodes[pl.centre_node].pos;
+        if (i == origin && role == _dir_check && r.source != _pic_heard && r.source != _pic_tracker)
+            target = r.pos;
+        if (vec_dist_sq(me.pos, target) < 4.0f)
+            continue;
+        s_director_option opt = {};
+        opt.claimed = board.claimed[i];
+        opt.occupied = board.occupied[i];
+        opt.blocked = now < g_pic_noway_until[p][i] || (d.rejected[p] == i && now < d.retry[p]);
+        opt.visited = director_fresh(now, board.checked[i], 300) &&
+            (role == _dir_sweep || board.checked[i] >= r.tick);
+        opt.travel = g_places.walk[here][i];
+        opt.from_report = origin >= 0 ? g_places.walk[origin][i] : 0.0f;
+        opt.same_room = i == origin;
+        opt.heat = g_pic_seen_heat[shared ? d.sides[p] : p][i];
+        opt.exposure = pl.open;
+        opt.exits = pl.link_count;
+        if (origin >= 0) {
+            opt.ahead = ((target.x-r.pos.x)*delta.x + (target.y-r.pos.y)*delta.y +
+                (target.z-r.pos.z)*delta.z) / (1.0f + vec_dist(target, r.pos));
+            if (role == _dir_watch && g_places.walk[i][origin] < opt.from_report)
+                opt.from_report = g_places.walk[i][origin];
+        }
+        float score = director_room_score(opt, role, now - r.tick);
+        if (shared && (role == _dir_exit || role == _dir_watch)) {
+            int lane = director_exit_lane(origin, i);
+            if (lane >= 0 && board.lane[lane])
+                score -= 6.0f;
+        }
+        // Break otherwise equal choices independently in free-for-all.
+        score += ((i*17 + p*31 + i*p*7) % 23) * 0.055f;
+        if (score > high) {
+            best = i;
+            high = score;
+            dest = target;
+        }
+    }
+    if (best < 0)
+        return;
+    a = {{role, best, dest}, subject, best, r.tick, now, now, vec_dist(me.pos, dest), r.pos, shared};
+    d.followed[p] = 0;
+    board.claimed[best] = board.busy[p] = true;
+    int lane = director_exit_lane(origin, best);
+    if (lane >= 0)
+        board.lane[lane] = true;
+}
+
+// Route one responder to a call. Other teammates can watch exits, help
+// another fight, or keep looking in rooms the team has not checked yet.
+static int director_answer(const s_director_view &v, int caller, int role, int subject,
+    const s_director_trace &trace, s_coach_board &board, long now)
+{
+    int room = picture_place_of_pos(trace.last.pos);
+    if (room < 0)
+        return -1;
+    int incumbent = -1;
+    float walk[16] = {};
+    for (int p = 0; p < 16; ++p) {
+        if (!v.allies[p].live)
+            continue;
+        int at = g_pic_player_place[p];
+        bool failed = (now < g_director.retry[p] && g_director.rejected[p] == room) ||
+            now < g_pic_noway_until[p][room];
+        walk[p] = at < 0 || failed ? 1e30f :
+            g_places.walk[at][room] + 0.2f*vec_dist(v.allies[p].pos, trace.last.pos);
+        const auto &a = g_director.advice[p];
+        if (a.subject == subject && a.order.role == role && a.shared)
+            incumbent = p;
+    }
+    int best = director_responder(v, caller, walk, board.busy, incumbent);
+    if (best >= 0)
+        director_send(best, role, subject, trace, now, true, board);
+    return best;
+}
+
+// Only the identity of the carrier crosses this boundary. A position can
+// come from personal perception, a callout, or a permitted HUD cue.
+static s_director_trace director_evidence(int self, int c, int item, long now, bool shared)
+{
+    auto &d = g_director;
+    auto t = shared ? d.radio[d.sides[self]][c] : d.personal[self][c];
+    if (d.marker[c].tick > t.last.tick)
+        director_remember(t, d.marker[c]);
+    if (item >= 0 && g_game.engine == _game_engine_oddball && d.loose[item].tick > t.last.tick)
+        t = {d.loose[item], {}};
+    if (!director_fresh(now, t.last.tick, director_memory_ticks(t.last.source)))
+        return {};
+    return t;
+}
+
+static void director_coach(long now, const s_director_member *members)
+{
+    if (!places_ready())
+        return;
+    auto &d = g_director;
+    bool teams = game_engine_has_teams();
+    bool done[16] = {};
+    for (int self = 0; self < 16; ++self) {
+        if (!members[self].live || done[self])
+            continue;
+        const auto &v = d.view[self];
+        int side = d.sides[self];
+        bool shared = teams && side >= 0 && side < 16;
+        s_coach_board board = {};
+        for (int p = 0; p < 16; ++p) {
+            if (!v.allies[p].live || (!shared && p != self))
+                continue;
+            done[p] = true;
+            int here = g_pic_player_place[p];
+            if (here >= 0 && here < g_places.count) {
+                board.occupied[here] = true;
+                d.checked[p][here] = now;
+            }
+            for (int j = 0; j < g_places.count; ++j)
+                if (d.checked[p][j] > board.checked[j])
+                    board.checked[j] = d.checked[p][j];
+        }
+        const bool slayer = g_game.engine == _game_engine_slayer;
+        const bool hill = g_game.engine == _game_engine_king && g_world.hill;
+        const bool ball = g_game.engine == _game_engine_oddball;
+        int carrier = -1, item = -1;
+        for (int i = 0; i < (ball ? d.ball_count : g_world.item_count); ++i) {
+            if (!ball && (g_world.items[i].armed ||
+                (g_game.engine == _game_engine_ctf && g_world.items[i].id != side)))
+                continue;
+            int c = ball ? d.holders[i] : g_world.items[i].carrier;
+            if (c < 0 || c >= 16)
+                continue;
+            carrier = c;
+            item = i;
+            if (!v.allies[carrier].live)
+                break;
+        }
+        bool friendly = carrier >= 0 && v.allies[carrier].live;
+        bool loose = ball && d.ball_count == 1 && carrier < 0 && d.loose[0].tick == now;
+        s_director_trace focus = {};
+        if (hill)
+            focus.last = {g_world.hill_pos, now, 0};
+        else if (loose)
+            focus.last = d.loose[0];
+        else if (friendly && ball)
+            focus.last = {v.allies[carrier].pos, now, 0};
+        else if (carrier >= 0 && !friendly)
+            focus = director_evidence(self, carrier, item, now, shared);
+
+        // Keep scorers, carriers, returners and existing delivery formations
+        // on their own jobs. The coach only uses the available teammates.
+        bool available[16] = {};
+        for (int p = 0; p < 16; ++p) {
+            if (!v.allies[p].live || (!shared && p != self))
+                continue;
+            const auto &t = g_brains[p].task;
+            bool guard = t.kind == _bot_task_guard && t.weight == 1 && !t.shy;
+            bool fighting = slayer && director_fresh(now, g_plan_fights[p].tick, 24) &&
+                g_plan_fights[p].tick >= d.life[p];
+            bool eligible = slayer || (hill && guard && vec_dist_sq(t.pos, g_world.hill_pos) < 4.0f) ||
+                (ball && (d.ball_count == 1 || t.kind == _bot_task_none)) ||
+                (carrier >= 0 && !friendly && (guard || t.kind == _bot_task_none || t.kind == _bot_task_hunt));
+            bool formation = d.order[p].role && (t.directed || !(guard || t.kind == _bot_task_hunt));
+            available[p] = eligible && !fighting && v.allies[p].bot && !v.allies[p].riding && !formation &&
+                p != carrier && !g_brains[p].task_carrying;
+            board.busy[p] = !available[p];
+            if (!available[p])
+                d.advice[p] = {};
+        }
+
+        if (shared && slayer) {
+            // A teammate (including a human) already in a fight is the caller.
+            // Assign at most one helper per reported opponent.
+            bool helped[16] = {};
+            for (int p = 0; p < 16; ++p) {
+                if (!v.allies[p].live)
+                    continue;
+                const auto &f = g_plan_fights[p];
+                if (f.enemy < 0 || f.enemy >= 16 || helped[f.enemy] ||
+                    f.tick < d.life[p] || f.tick < d.life[f.enemy] || !director_fresh(now, f.tick, 60))
+                    continue;
+                s_director_trace call = {{f.enemy_pos, f.tick, _pic_told}, {}};
+                director_answer(v, p, _dir_help, f.enemy, call, board, now);
+                helped[f.enemy] = true;
+            }
+            for (int j = 0; j < 16; ++j) {
+                const auto &t = d.radio[side][j];
+                if (!director_fresh(now, t.last.tick, 210))
+                    continue;
+                if (!focus.last.tick || t.last.tick > focus.last.tick) {
+                    focus = t;
+                    carrier = j;
+                }
+                if (!helped[j] && director_fresh(now, t.last.tick, 90))
+                    director_answer(v, -1, _dir_check, j, t, board, now);
+            }
+        }
+        if (shared && !slayer && !hill && !friendly && focus.last.tick)
+            director_answer(v, -1, _dir_check, carrier, focus, board, now);
+
+        for (int p = 0; p < 16; ++p) {
+            if (!available[p] || board.busy[p])
+                continue;
+            if (shared && focus.last.tick) {
+                int role = hill || friendly || loose ? _dir_watch : _dir_exit;
+                director_send(p, role, carrier, focus, now, true, board);
+            } else if (!shared && carrier >= 0 && !friendly && focus.last.tick) {
+                int origin = picture_place_of_pos(focus.last.pos);
+                bool checked = origin >= 0 && board.checked[origin] >= focus.last.tick;
+                director_send(p, checked ? _dir_exit : _dir_check, carrier, focus, now, false, board);
+            } else if (shared && carrier >= 0 && !friendly && !slayer) {
+                // A personal sound or radar blip can guide this bot alone.
+                // Never reserve a team room from a private observation.
+                auto local = director_evidence(p, carrier, item, now, false);
+                if (local.last.tick) {
+                    s_coach_board personal = {};
+                    for (int j = 0; j < g_places.count; ++j)
+                        personal.checked[j] = d.checked[p][j];
+                    director_send(p, _dir_check, carrier, local, now, false, personal);
+                    board.busy[p] = personal.busy[p];
+                }
+            }
+            if (!board.busy[p] && ((slayer && shared) || (ball && carrier >= 0 && !friendly)))
+                director_send(p, _dir_sweep, carrier, {}, now, shared, board);
+            if (!board.busy[p])
+                d.advice[p] = {};
+        }
+    }
+}

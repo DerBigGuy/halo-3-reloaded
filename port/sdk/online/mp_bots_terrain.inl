@@ -27,7 +27,7 @@ struct s_nav_object {
     bool big;            // big enough to stand on and go into (an Elephant): its floors go on the map too
     int stage;           // 0 waiting to be still, 1 closing what it stands on, 2 its floors, 3 linking them, 4 done
     long still_since;
-    int link_cursor;
+    int link_cursor, sample_cursor, apron_cursor, deck_count;
     short nodes[NAV_OBJ_NODES];
     int node_count;
     short covered[NAV_OBJ_COVERED];
@@ -76,6 +76,11 @@ static int nav_obj_new_node(const real_point3d &pos)
         if (g_nav.count >= BOT_MAX_WAYPOINTS - 8)
             return -1;
         idx = g_nav.count++;
+        // The moving object's survey owns these nodes. Otherwise the static flood
+        // grows from them and prunes them before the first ramp link is tested.
+        if (g_nav.flood_cursor == idx) ++g_nav.flood_cursor;
+        if (g_nav.vantage_cursor == idx) ++g_nav.vantage_cursor;
+        if (g_nav.pruned_count == idx) ++g_nav.pruned_count;
     }
     s_bot_waypoint &wp = g_nav.nodes[idx];
     memset(&wp, 0, sizeof(wp));
@@ -110,7 +115,8 @@ static void nav_obj_undo(s_nav_object &o)
     o.covered_count = 0;
     o.cut_count = 0;
     o.stage = 0;
-    o.link_cursor = 0;
+    o.link_cursor = o.sample_cursor = o.apron_cursor = o.deck_count = 0;
+    if (o.big) g_places.nav_count = 0;
 }
 
 // Footing all along a line onto or across it: a vehicle's hull slopes, and a slope too steep to stand on (its sides,
@@ -175,6 +181,12 @@ static void nav_obj_work(s_nav_object &o)
             }
             if (!nav_obj_spot_covered(wp.pos))
                 continue;
+            // Leave a node intact if there is no room to undo the operation.
+            int required = wp.neighbor_count;
+            for (int j = 0; j < g_nav.count; ++j)
+                required += bot_map_has_link(g_nav.nodes[j], i);
+            if (o.cut_count + required > NAV_OBJ_CUTS)
+                continue;
             for (int j = 0; j < g_nav.count; j++) {
                 if (j != i) {
                     nav_obj_cut(o, j, i);
@@ -214,66 +226,101 @@ static void nav_obj_work(s_nav_object &o)
     } else if (o.stage == 2) {
         // Its floors: down through it a column at a time, every surface with room to stand on it that is not the
         // ground under it.
-        const float step = 0.8f; // (fine enough to find a stairway or a narrow walkway on it)
+        const float step = 0.6f; // resolve narrow ramps and the lip where they meet the ground
         int cols = (int)(o.radius / step);
-        for (int gx = -cols; gx <= cols && o.node_count < NAV_OBJ_NODES; gx++) {
-            for (int gy = -cols; gy <= cols && o.node_count < NAV_OBJ_NODES; gy++) {
-                float x = o.pos.x + (float)gx * step, y = o.pos.y + (float)gy * step;
-                if ((x - o.pos.x) * (x - o.pos.x) + (y - o.pos.y) * (y - o.pos.y) > o.radius * o.radius)
+        const int width = cols * 2 + 1;
+        int stop = o.sample_cursor + 48;
+        while (o.sample_cursor < width * width && o.sample_cursor < stop && o.node_count < NAV_OBJ_NODES) {
+            int gx = o.sample_cursor / width - cols;
+            int gy = o.sample_cursor % width - cols;
+            ++o.sample_cursor;
+            float x = o.pos.x + (float)gx * step, y = o.pos.y + (float)gy * step;
+            if ((x - o.pos.x) * (x - o.pos.x) + (y - o.pos.y) * (y - o.pos.y) > o.radius * o.radius)
+                continue;
+            // The ground there, without it.
+            g_nav_solid_vehicles = false;
+            real_point3d high = { x, y, o.pos.z + o.radius + 2.0f };
+            real_vector3d deep = { 0.0f, 0.0f, -(o.radius * 2.0f + 8.0f) };
+            float gt = 1.0f;
+            float ground_z = bot_ray_static(high, deep, &gt) ? high.z + deep.k * gt : high.z + deep.k;
+            g_nav_solid_vehicles = true;
+            real_point3d from = high;
+            for (int floor = 0; floor < 4 && o.node_count < NAV_OBJ_NODES; floor++) {
+                float t = 1.0f, level = 1.0f;
+                real_vector3d down = { 0.0f, 0.0f, ground_z - 0.5f - from.z };
+                if (down.k > -0.3f || !bot_ray_static(from, down, &t, &level))
+                    break;
+                real_point3d hit = { x, y, from.z + down.k * t };
+                if (hit.z < ground_z + 0.08f)
+                    break; // the ground itself
+                from.z = hit.z - 0.25f;
+                if (level < k_bot_steep) {
+                    g_nav_obj_why[0]++;
                     continue;
-                // The ground there, without it.
-                g_nav_solid_vehicles = false;
-                real_point3d high = { x, y, o.pos.z + o.radius + 2.0f };
-                real_vector3d deep = { 0.0f, 0.0f, -(o.radius * 2.0f + 8.0f) };
-                float gt = 1.0f;
-                float ground_z = bot_ray_static(high, deep, &gt) ? high.z + deep.k * gt : -1e9f;
-                g_nav_solid_vehicles = true;
-                real_point3d from = high;
-                for (int floor = 0; floor < 4 && o.node_count < NAV_OBJ_NODES; floor++) {
-                    float t = 1.0f, level = 1.0f;
-                    real_vector3d down = { 0.0f, 0.0f, ground_z - 0.5f - from.z };
-                    if (down.k > -0.3f || !bot_ray_static(from, down, &t, &level))
-                        break;
-                    real_point3d hit = { x, y, from.z + down.k * t };
-                    if (hit.z < ground_z + 0.3f)
-                        break; // the ground itself
-                    from.z = hit.z - 0.25f;
-                    if (level < k_bot_steep) {
-                        g_nav_obj_why[0]++;
-                        continue;
-                    }
-                    // Room to stand: nothing over it to head height.
-                    real_point3d feet = { x, y, hit.z + 0.1f };
-                    real_vector3d up = { 0.0f, 0.0f, 1.45f };
-                    if (bot_ray_static(feet, up, 0)) {
-                        g_nav_obj_why[1]++;
-                        continue;
-                    }
-                    real_point3d spot = hit;
-                    if (!nav_stand_clear(&spot) || bot_out_of_bounds(spot)) {
-                        g_nav_obj_why[2]++;
-                        continue;
-                    }
-                    bool close = false;
-                    for (int k = 0; k < o.node_count && !close; k++)
-                        close = vec_dist_sq(g_nav.nodes[o.nodes[k]].pos, spot) < 0.6f * 0.6f;
-                    if (close) {
-                        g_nav_obj_why[3]++;
-                        continue;
-                    }
-                    int n = nav_obj_new_node(spot);
-                    if (n < 0)
-                        break;
-                    o.nodes[o.node_count++] = (short)n;
                 }
+                // Room to stand: nothing over it to head height.
+                real_point3d feet = { x, y, hit.z + 0.1f };
+                real_vector3d up = { 0.0f, 0.0f, g_phys.read ? g_phys.stand_height : 0.75f };
+                if (bot_ray_static(feet, up, 0)) {
+                    g_nav_obj_why[1]++;
+                    continue;
+                }
+                real_point3d spot = hit;
+                if (!nav_stand_clear(&spot) || bot_out_of_bounds(spot)) {
+                    g_nav_obj_why[2]++;
+                    continue;
+                }
+                bool close = false;
+                for (int k = 0; k < o.node_count && !close; k++)
+                    close = vec_dist_sq(g_nav.nodes[o.nodes[k]].pos, spot) < 0.6f * 0.6f;
+                if (close) {
+                    g_nav_obj_why[3]++;
+                    continue;
+                }
+                int n = nav_obj_new_node(spot);
+                if (n < 0)
+                    break;
+                o.nodes[o.node_count++] = (short)n;
             }
         }
-        o.stage = 3;
-        o.link_cursor = 0;
+        if (o.sample_cursor >= width * width || o.node_count >= NAV_OBJ_NODES) {
+            o.stage = 3;
+            o.deck_count = o.node_count;
+            o.link_cursor = 0;
+        }
+    } else if (o.stage == 3 && o.apron_cursor < o.deck_count) {
+        // Sample the approach to low deck edges. A sparse ground waypoint on
+        // either side of a ramp gives no straight line up its middle. These
+        // temporary feet of ramps disappear with the object like its decks.
+        for (int budget = 3; budget && o.apron_cursor < o.deck_count; --budget) {
+            const auto &p = g_nav.nodes[o.nodes[o.apron_cursor++]].pos;
+            if (o.node_count >= NAV_OBJ_NODES || o.node_count >= o.deck_count + 32)
+                continue;
+            for (int d = 0; d < 8; ++d) {
+                float yaw = (float)d * k_two_pi / 8.0f;
+                real_point3d probe = { p.x + cosf(yaw) * 1.05f, p.y + sinf(yaw) * 1.05f, p.z + 0.28f };
+                real_vector3d down = { 0.0f, 0.0f, -1.0f };
+                float base = 1.0f, top = 1.0f, level = 0.0f;
+                g_nav_solid_vehicles = false;
+                bool ground = bot_ray_static(probe, down, &base, &level);
+                g_nav_solid_vehicles = true;
+                if (!ground || level < k_bot_steep || !bot_ray_static(probe, down, &top) || fabsf(top - base) > 0.05f)
+                    continue;
+                probe.z -= base;
+                int nearest = nav_find_nearest(probe);
+                if ((nearest >= 0 && vec_dist_sq(probe, g_nav.nodes[nearest].pos) < 0.49f) ||
+                    bot_out_of_bounds(probe) || !nav_stand_clear(&probe) || !nav_obj_line_footing(p, probe))
+                    continue;
+                int n = nav_obj_new_node(probe);
+                if (n >= 0)
+                    o.nodes[o.node_count++] = (short)n;
+                break;
+            }
+        }
     } else if (o.stage == 3) {
         // Linked a few at a time: to each other and to the ground round it.
         int done = 0;
-        while (o.link_cursor < o.node_count && done < 6) {
+        while (o.link_cursor < o.node_count && done < 3) {
             int n = o.nodes[o.link_cursor++];
             done++;
             for (int j = 0; j < g_nav.count; j++) {
@@ -283,20 +330,23 @@ static void nav_obj_work(s_nav_object &o)
                 bool mine = (g_nav.nodes[j].kind == k_nav_kind_on_object);
                 if (d2 > (mine ? 2.6f * 2.6f : 4.5f * 4.5f))
                     continue;
+                // Slots can be reused out of order. A pair inside this object
+                // needs testing once, even when some slots came from a prior deck.
                 if (mine && j < n)
-                    continue; // (the pair was tested from the other end)
+                    continue;
                 bool fwd = false, back = false;
                 nav_test_edge(n, j, &fwd, &back);
                 if ((fwd || back) && !nav_obj_line_footing(g_nav.nodes[n].pos, g_nav.nodes[j].pos))
                     fwd = back = false;
-                if (fwd)
+                if (fwd && g_nav.nodes[n].neighbor_count < BOT_MAX_NEIGHBORS)
                     nav_add_edge(n, j);
-                if (back)
+                if (back && g_nav.nodes[j].neighbor_count < BOT_MAX_NEIGHBORS)
                     nav_add_edge(j, n);
             }
         }
         if (o.link_cursor >= o.node_count) {
             o.stage = 4;
+            g_places.nav_count = 0;
             // Floors nobody can get onto, or off: no use to anyone.
             int linked = 0;
             for (int k = 0; k < o.node_count; k++)
@@ -348,7 +398,7 @@ static void nav_objects_tick(long now_tick)
             g_nav_objs[i].index = NONE;
         g_nav_objs_scenario = g_nav.built_for_scenario;
     }
-    if (!g_nav.flood_done || g_nav.count <= 0)
+    if (!g_nav.flood_done || !g_bounds_checked || !g_nav.vantage_ready || g_nav.count <= 0)
         return;
     // The big ones in play, and whether each one is where it was.
     for (int s = 0; s < NAV_OBJ_MAX; s++) {

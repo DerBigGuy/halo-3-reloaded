@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'">
+<title>Director | Match review</title>
+<style>
+*{box-sizing:border-box}body{color:#e6eef6;background:#0c141f;font:14px system-ui;margin:0}main{max-width:1120px;margin:auto;padding:24px}
+h1{font-size:23px;margin:0}p{line-height:1.55;color:#9fb3c9}label{display:grid;gap:5px;font-size:12px;color:#b6cbdb}
+header,nav,.legend{display:flex;flex-wrap:wrap;gap:15px;align-items:center;justify-content:space-between}button,select,input::file-selector-button{color:#edf7ff;background:#1b3145;border:1px solid #375370;padding:8px 13px;border-radius:7px;cursor:pointer}
+nav{justify-content:flex-start;background:#142233;padding:12px 16px;border-radius:10px;margin:14px 0}input[type=range]{width:100%;accent-color:#65dac5}.scrub{flex:1;min-width:160px}
+.layout{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}svg{background:#111e2e;width:100%;border-radius:12px;display:block}svg text{fill:#fff;font:11px system-ui;paint-order:stroke;stroke:#122132;stroke-width:3px}
+.legend{font-size:12px;color:#a0b6cc;margin-top:9px}table{width:100%;font-size:12px;text-align:left;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{padding:7px 5px;border-bottom:1px solid #263749}th{color:#a3bbcf}
+tr:hover{background:#1c3247}aside{overflow-x:auto}#message{color:#77e1cf}small{color:#95adc4}code{font-size:12px}button:disabled{opacity:.5}
+@media(max-width:760px){.layout{grid-template-columns:1fr}main{padding:12px}}
+</style>
+<main>
+<header><h1>Director &nbsp; / &nbsp; Match review</h1><input id="file" aria-label="Choose local play log" type="file" accept=".log,.txt"></header>
+<p>Open a completed <code>play_*.log</code> from <code>%LOCALAPPDATA%\halo3\bot_logs</code>. Only logs recorded with Director diagnostics contain these frames. Files stay on this computer.</p>
+<div id="message" role="status">Waiting for a local log</div>
+<nav><label>Perspective<select id="view"><option value="world">Director</option></select></label>
+<label>Scale<select id="scale"><option value="auto">Fit view</option><option value="25">25 units</option><option value="60">60 units</option><option value="120">120 units</option></select></label>
+<label class="scrub"><span id="tick">Timeline</span><input id="time" aria-label="Timeline" type="range" min="0" max="0" value="0"></label>
+<button id="prev" aria-label="Previous second">−1 s</button><button id="next" aria-label="Next second">+1 s</button></nav>
+<div class="layout"><div><svg role="img" aria-label="Position and assignment plot" id="plot" viewBox="0 0 600 540"></svg>
+<div class="legend"><span>● Player</span><span>◇ Assigned post</span><span style="color:#ffda76">◌ Reported contact</span><span>Grid every 5 units</span></div></div>
+<aside><table><thead><tr><th>Slot</th><th>Advice</th><th>Task</th><th>Height</th><th>Gap</th></tr></thead><tbody id="list"></tbody></table>
+<p id="summary"></p><small>Gap is 3D distance to the proposed post. Tasks reflect the previous action tick. A bot may be occupied, defending or taking cover. Faded rings show older reports, not an enemy's live location.</small></aside></div>
+<p>Director sees all live positions. A team sees its members and shared reports. A bot sees its own side and its filtered reports. These snapshots show the Director's information, not every input to the game AI.</p>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), slider=el('time'), roles=['Free','Recover','Carrier','Screen','Support','Flank','Advance','Check','Cut off','Help','Watch','Sweep'], tasks=['Free','Pickup','Carry','Area','Guard','Escort','Hunt','Board'], sources=['','Sight','Team','Sound','Radar','Public marker'];
+let frames=[], current=null, sides=new Set(), bots=new Set(), universe=0;
+const colors=['#ff7479','#61baff','#ffca64','#76d5a1','#c4a2ff','#f9a9cd','#70d2dc','#f79452'];
+function parse(s){
+ if(!s.startsWith('botsim D'))return;
+ const k=s.slice(7,9), sizes={DF:3,DP:12,DC:7,DA:6};
+ if(!sizes[k])return;
+ const f=s.slice(10).trim().split(/\s+/).map(Number);
+ if(f.length!==sizes[k]||!f.every(Number.isSafeInteger))return;
+ if(k==='DF'){
+  if(current&&f[0]<=current.tick)universe++;
+  current={tick:f[0],round:f[1],engine:f[2],universe,people:[],reports:[]};frames.push(current);
+  if(frames.length>3000)frames.splice(0,300);
+  return;
+ }
+ if(!current)return;
+ if(k==='DP'&&current.people.length<16){
+  let [p,side,bot,x,y,z,role,a,b,c,used,task]=f;
+  if(side>=0&&side<16)sides.add(side);
+  if(bot)bots.add(p);
+  current.people.push({p,side,bot,x:x/100,y:y/100,z:z/100,role,a:a/100,b:b/100,c:c/100,used,task});
+ }else if(k==='DA'){
+  const person=current.people.find(q=>q.p===f[0]);
+  if(person)person.job={subject:f[1],room:f[2],age:f[3],shared:f[4],duration:f[5]};
+ }else if(k==='DC'&&current.reports.length<520){
+  let [scope,p,source,age,x,y,z]=f;
+  current.reports.push({scope,p,source,age,x:x/100,y:y/100,z:z/100});
+ }
+}
+const team=s=>s===0?'Red':s===1?'Blue':'Team '+s;
+el('file').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;
+ frames=[];current=null;sides.clear();bots.clear();universe=0;el('message').textContent='Reading local snapshots…';e.target.disabled=true;
+ try{
+  let reader=file.stream().pipeThrough(new TextDecoderStream()).getReader(),tail='';
+  for(;;){
+   const {value,done}=await reader.read();if(done)break;
+   const rows=(tail+value).split('\n');tail=rows.pop();if(tail.length>4096)tail='';
+   for(const s of rows)parse(s);
+  }
+  if(tail)parse(tail);
+  el('view').length=1;
+  for(let s of [...sides].sort((a,b)=>a-b))el('view').add(new Option(team(s),'s'+s));
+  for(let p of [...bots].sort((a,b)=>a-b))el('view').add(new Option('Bot '+p,'b'+p));
+  slider.max=Math.max(0,frames.length-1);slider.value=0;
+  el('message').textContent=frames.length?frames.length+' snapshots · latest 50 minutes retained':'No Director frames found in this log';
+  render();
+ }catch(err){el('message').textContent='Could not read this log. '+err.message}
+ finally{e.target.disabled=false}
+};
+function render(){
+ const svg=el('plot'),list=el('list');svg.replaceChildren();list.replaceChildren();el('summary').textContent='';
+ const frame=frames[+slider.value];if(!frame)return;
+ const key=el('view').value, world=key==='world', personal=key[0]==='b', n=Number(key.slice(1));
+ const me=personal?frame.people.find(q=>q.p===n):null,side=personal?me?.side:n;
+ const visible=frame.people.filter(q=>world||q.side===side);
+ const reports=world||personal&&!me?[]:frame.reports.filter(r=>r.scope===(personal?n:16+n));
+ el('tick').textContent='Tick '+frame.tick+'   ·   '+Math.floor((frame.tick-frame.round)/30)+' s into round';
+ function row(a){const tr=document.createElement('tr');for(const text of a){const td=document.createElement('td');td.textContent=text;tr.append(td)}list.append(tr);return tr}
+ function add(type,attrs,text){const node=document.createElementNS('http://www.w3.org/2000/svg',type);for(const k in attrs)node.setAttribute(k,attrs[k]);if(text!=null)node.textContent=text;svg.append(node)}
+ if(!visible.length){el('summary').textContent='No live player in this perspective.';return}
+ let points=[...visible,...reports,...visible.filter(p=>p.role).map(q=>({x:q.a,y:q.b}))];
+ const xs=points.map(q=>q.x),ys=points.map(q=>q.y),lo=Math.min,hi=Math.max;
+ let cx=(lo(...xs)+hi(...xs))/2,cy=(lo(...ys)+hi(...ys))/2;
+ let span=hi(25,hi(...xs)-lo(...xs),hi(...ys)-lo(...ys))*1.18;
+ if(el('scale').value!=='auto'){span=+el('scale').value;let focus=me||visible.find(q=>q.role===2);if(focus){cx=focus.x;cy=focus.y}}
+ const k=540/span,X=x=>300+(x-cx)*k,Y=y=>270-(y-cy)*k;
+ for(let i=-100;i<=100;i++){
+  let x=X(Math.floor(cx/5)*5+i*5),y=Y(Math.floor(cy/5)*5+i*5);
+  if(x>0&&x<600)add('line',{x1:x,x2:x,y1:0,y2:540,stroke:'#243449'});
+  if(y>0&&y<540)add('line',{x1:0,x2:600,y1:y,y2:y,stroke:'#243449'});
+ }
+ for(const p of visible){
+  let stroke=colors[p.side%8]||'#bacde3';
+  if(p.role){
+   add('line',{x1:X(p.x),y1:Y(p.y),x2:X(p.a),y2:Y(p.b),stroke,opacity:.6,'stroke-dasharray':'4 4'});
+   add('path',{d:'M'+X(p.a)+' '+Y(p.b)+' m0 -5 l5 5 -5 5 -5 -5 Z',stroke,fill:'none'});
+  }
+  let gap=p.role?Math.hypot(p.x-p.a,p.y-p.b,p.z-p.c).toFixed(1):'–';
+  const job=p.job;
+  const entry=row([p.p,roles[p.role]||'–',p.bot?(p.used?(job?'Following':'Post'):tasks[p.task]||'–'):'Human',p.z.toFixed(1),gap]);
+  entry.firstChild.style.color=stroke;
+  if(job)entry.title=(job.shared?'Team':'Individual')+' · Room '+job.room+' · '+(job.duration/30).toFixed(1)+'s on job'+(job.age>=0?' · Evidence '+(job.age/30).toFixed(1)+'s old':'');
+ }
+ for(const r of reports){
+  add('circle',{cx:X(r.x),cy:Y(r.y),r:7+r.age/6,fill:'none',stroke:'#ffda76',opacity:1-r.age/135,'stroke-dasharray':'3 3'});
+  add('text',{x:X(r.x)+8,y:Y(r.y)-6},r.p+'?');
+  row([r.p+'?',sources[r.source],(r.age/30).toFixed(1)+' s ago',r.z.toFixed(1),'–']).style.color='#ffda76';
+ }
+ for(const p of visible){
+  let x=X(p.x),y=Y(p.y);
+  add('circle',{cx:x,cy:y,r:p===me||p.role===2?7:5,fill:colors[p.side%8],stroke:p===me||p.role===2?'white':'#0c141f','stroke-width':2});
+  add('text',{x:x+7,y:y-6},p.p);
+ }
+ el('summary').textContent=visible.length+' live players in view'+(world?'':' · '+reports.length+' dated reports');
+}
+for(const k of ['view','scale','time'])el(k).oninput=render;
+el('prev').onclick=()=>{slider.stepDown();render()};el('next').onclick=()=>{slider.stepUp();render()};
+</script></html>

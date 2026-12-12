@@ -23,6 +23,7 @@ enum {
     _intent_action = 8,
     _intent_hold = 9,
     _intent_roam = 10,
+    _intent_coach = 11,
 };
 
 struct s_bot_intent_cand {
