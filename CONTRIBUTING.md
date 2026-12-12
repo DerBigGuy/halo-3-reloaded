@@ -12,6 +12,12 @@ Thanks for wanting to help improve Halo 3 Reloaded! Because this project combine
 
 ---
 
+## Licensing and credit
+
+By submitting an original contribution for inclusion in Halo 3 Reloaded, you agree to license it under section 1 of [LICENSE](LICENSE). You keep your copyright. Only submit work you have the right to contribute.
+
+If you adapt someone else's work, identify the author, link the original commit or source in your pull request, and preserve the applicable licence and notices. Flag any separate terms so reviewers can check compatibility before merging.
+
 ## Before Starting Work
 
 1. **Check open issues and PRs first.** Areas like `port/sdk/online/mp_bots*` and `server/` move quickly and often have active local work.

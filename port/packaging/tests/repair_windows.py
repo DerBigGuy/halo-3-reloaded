@@ -43,11 +43,15 @@ def test_repair():
         (root / "data").mkdir()
         prefs = root / "data/halo3.ini"
         prefs.write_bytes(b"keep")
+        disc = root / "data/disc/sentinel"
+        disc.parent.mkdir()
+        disc.write_bytes(b"local disc")
         (root / "Uninstall.exe").write_bytes(b"installed")
         with zipfile.ZipFile(Path(tmp) / package, "w") as archive:
             for name, data in files.items():
                 archive.writestr(name, data)
             archive.writestr("data/halo3.ini", b"never publish this")
+            archive.writestr("data/disc/sentinel", b"never publish this")
             archive.writestr("portable.txt", b"portable")
         blob = (Path(tmp) / package).read_bytes()
         digest = hashlib.sha256(blob).hexdigest().encode()
@@ -106,6 +110,7 @@ def test_repair():
                 run(root, api, 21)
                 assert game.read_bytes() == files["bin/halo3.exe"]
                 assert prefs.read_bytes() == b"keep"
+                assert disc.read_bytes() == b"local disc"
                 assert not (root / "portable.txt").exists()
                 assert (root / "Uninstall.exe").read_bytes() == b"installed"
                 # Normal portable updates use the same verification and may
@@ -127,6 +132,7 @@ def test_repair():
                 assert (root / "VERSION").read_bytes() == files["VERSION"]
                 assert script.read_bytes() == files["bin/update.ps1"]
                 assert prefs.read_bytes() == b"keep"
+                assert disc.read_bytes() == b"local disc"
                 assert (root / "portable.txt").exists()
                 assert not list(root.glob(".halo3-update-*"))
             finally:

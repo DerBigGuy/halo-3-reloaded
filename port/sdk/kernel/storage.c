@@ -12,6 +12,7 @@
 #include "storage.h"
 #include "storage_host.h"
 #include "../runtime/port_runtime.h"
+#include "../runtime/port_config.h"
 
 extern char *getenv(const char *name);
 
@@ -304,6 +305,97 @@ static port_drive_kind port_parse_drive(const char *xbox_path, const char **rest
     return PORT_DRIVE_MOUNTED;
 }
 
+// A mod can shadow a single map on the read-only disc. Other files, including
+// retail metadata, go through their normal mounts and authentication.
+static int port_mod_file(const char *name, char path[PORT_STORAGE_PATH])
+{
+    for (const char *p = name; *p; ++p)
+        if (*p == '/' || *p == '\\' || *p == ':' || *p == '*' || *p == '?')
+            return 0;
+    char root[PORT_STORAGE_PATH], maps[PORT_STORAGE_PATH];
+    if (!port_resolve_data_root(root) || !port_join_subpath(maps, root, "mods/maps") ||
+        !port_join_subpath(path, maps, name))
+        return 0;
+    port_host_match_case(path, port_str_len(maps));
+    void *file;
+    unsigned long long length;
+    if (port_host_open_read(path, &file, &length) != 0)
+        return 0;
+    port_host_close(file, 0);
+    return 1;
+}
+
+static int port_mod_overlay(const char *relative, char candidate[PORT_STORAGE_PATH])
+{
+    port_size n = port_str_len(relative);
+    return n > 9 && port_drive_equals(relative, 4, "maps") &&
+        (relative[4] == '/' || relative[4] == '\\') &&
+        port_drive_equals(relative + n - 4, 4, ".map") && port_mod_file(relative + 5, candidate);
+}
+
+int PORT_MS_ABI port_mod_map_is_overlay(const char *xbox_path)
+{
+    const char *rest = 0, *drive_name = 0;
+    port_size drive_length = 0;
+    char candidate[PORT_STORAGE_PATH];
+    return port_config_modded_maps() &&
+        port_parse_drive(xbox_path, &rest, &drive_name, &drive_length) == PORT_DRIVE_DISC &&
+        port_mod_overlay(rest, candidate);
+}
+
+int PORT_MS_ABI port_mod_map_exists(const char *stem)
+{
+    char path[PORT_STORAGE_PATH], name[101];
+    port_size n = port_str_len(stem);
+    if (!port_config_modded_maps() || !n || n > 95)
+        return 0;
+    __builtin_memcpy(name, stem, n);
+    __builtin_memcpy(name + n, ".map", 5);
+    return port_mod_file(name, path);
+}
+
+struct port_mod_directory {
+    char path[PORT_STORAGE_PATH];
+    port_mod_info_callback visit;
+};
+
+static int port_mod_info_file(void *opaque, const char *name, int directory)
+{
+    struct port_mod_directory *info = opaque;
+    port_size n = port_str_len(name);
+    int campaign = n > 9 && port_drive_equals(name + n - 9, 9, ".campaign");
+    if (directory || (!campaign && !(n > 8 && port_drive_equals(name + n - 8, 8, ".mapinfo"))))
+        return 1;
+    char path[PORT_STORAGE_PATH];
+    unsigned int bytes = 0;
+    unsigned int buffer[0x5300 / 4];
+    if (port_join_subpath(path, info->path, name) &&
+        port_host_read_file(path, buffer, sizeof(buffer), &bytes) == 0)
+        info->visit(name, (const unsigned char *)buffer, bytes, campaign);
+    else {
+        port_write_error("modded maps: unreadable or oversized metadata ");
+        port_write_error(name);
+        port_write_error("\n");
+    }
+    return 1;
+}
+
+void PORT_MS_ABI port_mod_enumerate_info(port_mod_info_callback visit)
+{
+    struct port_mod_directory info;
+    char root[PORT_STORAGE_PATH];
+    if (!port_config_modded_maps() || !port_resolve_data_root(root) ||
+        !port_join_subpath(info.path, root, "mods/maps/info"))
+        return;
+    info.visit = visit;
+    port_write_error("modded maps: local metadata directory ");
+    port_write_error(info.path);
+    port_write_error("\n");
+    if (port_host_make_directories(info.path) ||
+        port_host_list_directory(info.path, port_mod_info_file, &info))
+        port_write_error("modded maps: cannot scan local metadata directory\n");
+}
+
 int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STORAGE_PATH], unsigned long *error)
 {
     unsigned long dummy = 0;
@@ -390,6 +482,19 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
         host_path[out_len] = 0;
     }
 
+    if (drive == PORT_DRIVE_DISC && port_config_modded_maps()) {
+        const char *relative = host_path + root_length;
+        if (*relative == PORT_HOST_SEPARATOR)
+            ++relative;
+        char candidate[PORT_STORAGE_PATH];
+        if (port_mod_overlay(relative, candidate)) {
+            __builtin_memcpy(host_path, candidate, port_str_len(candidate) + 1);
+            port_write_error("modded maps: selected ");
+            port_write_error(host_path);
+            port_write_error("\n");
+            return 1;
+        }
+    }
     port_host_match_case(host_path, root_length);
     return 1;
 }

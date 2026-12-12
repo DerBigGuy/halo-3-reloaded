@@ -47,6 +47,8 @@ When a new version is out, an **Update available** button appears under the vers
 
 Prefer a normal installer with a Start menu shortcut? Download **[Halo3-Setup.exe](https://github.com/madebyjordan/halo-3-reloaded/releases/latest/download/Halo3-Setup.exe)** instead and run it.
 
+On a new Windows setup, the launcher extracts your ISO to `data\disc` beside `Halo3.exe`. The installer version keeps using an existing `%LOCALAPPDATA%\halo3\disc` folder and falls back to that location if it can't extract beside the launcher. Installed saves, profiles and settings stay in AppData. Updating or uninstalling the installed app leaves your extracted disc and user files in place.
+
 **DualSense on Windows** works through Windows Raw Input over USB or Bluetooth. Cross, Circle, Square and Triangle correspond to A, B, X and Y in the game. Options opens the pause menu, Create acts as Back, and the PS button opens the Guide. Native input doesn't provide vibration. If Steam Input or another mapper supplies an Xbox controller, the game uses XInput first for that player slot.
 
 ### Install on Linux
@@ -81,9 +83,9 @@ You can invite friends into your party too. You don't need to set up your router
 
 Open **Start Menu → Settings → Network → Modded Maps**, turn it on, then restart the game. You can also set `HALO3_MODDED_MAPS=1` for a single launch. Halo 3 Online and System Link stay disabled for that session.
 
-This supports edits to existing `.map` tag data without a retail RSA signature. The game still checks the map format, header digest and tag layout. If you edit the header, update its digest with your map editor. Use only trusted mods and keep your originals separate. **Repair game files** can replace edited maps.
+Put trusted Xbox 360 Halo 3 maps in **`mods/maps/` inside your data folder**. A file with the same name as a disc map replaces it for that session. New levels also need a matching Xbox 360 `.mapinfo` in `mods/maps/info/`. See the [offline map modding guide](MODDING.md) for folder locations, supported formats and troubleshooting.
 
-Restore the original maps, turn off **Modded Maps** and restart to play online again.
+Turn off **Modded Maps** and restart to play online again. If you edited the disc folder directly, restore the originals first. **Repair game files** can replace edits there.
 
 ### Help
 
@@ -188,4 +190,12 @@ halo-3/
 
 ### License
 
-See [LICENSE](LICENSE). This is a fan project and isn't affiliated with or endorsed by Microsoft, Xbox Game Studios, Bungie or 343 Industries. Halo is a trademark of Microsoft.
+Halo 3 Reloaded builds on [Aaron Summers's Halo 3 port](https://github.com/summers-aaron/halo-3). The upstream code keeps its original amended MIT licence.
+
+You're welcome to reuse our fixes. If you redistribute all or a substantial part of any Reloaded contribution covered by [LICENSE](LICENSE), keep the applicable notices and include this credit with your distribution.
+
+> [Halo 3 Reloaded by Jordan (@madebyjordan)](https://github.com/madebyjordan/halo-3-reloaded)
+
+For a source repository, put the credit in the root README, CREDITS or NOTICE file. For a standalone patch, include it in the patch or commit message. For a binary, use the accompanying documentation, licence file or in-app credits.
+
+This is a fan project and isn't affiliated with or endorsed by Microsoft, Xbox Game Studios, Bungie or 343 Industries. Halo is a trademark of Microsoft.

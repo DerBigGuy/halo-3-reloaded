@@ -102,9 +102,6 @@ typedef struct waves_state {
 
 static waves_state g_states[WAVES_MAX_STATES];
 static volatile int g_state_count;
-static void *(PORT_MS_ABI *g_allocate)(int size);
-static void (PORT_MS_ABI *g_free)(void *pointer);
-static void *(PORT_MS_ABI *g_reallocate)(void *pointer, int size);
 
 static int name_is(const char *name, const char *suffix)
 {
@@ -491,9 +488,10 @@ static PORT_MS_ABI void waves_process(void *object, int in_channels, int in_samp
 static PORT_MS_ABI void waves_set_memory_procedures(void *(PORT_MS_ABI *allocate)(int size), void (PORT_MS_ABI *release)(void *pointer),
     void *(PORT_MS_ABI *reallocate)(void *pointer, int size))
 {
-    g_allocate = allocate;
-    g_free = release;
-    g_reallocate = reallocate;
+    // The replacement uses the fixed g_states pool. Keep the export's calling convention.
+    (void)allocate;
+    (void)release;
+    (void)reallocate;
 }
 
 // the exports with no caller in the game

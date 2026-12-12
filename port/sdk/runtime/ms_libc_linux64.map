@@ -85,3 +85,10 @@ tanf __ms_tanf
 tolower __ms_tolower
 toupper __ms_toupper
 towlower __ms_towlower
+wcschr __ms_wcschr
+wcscmp __ms_wcscmp
+wcslen __ms_wcslen
+wcsncmp __ms_wcsncmp
+wcsstr __ms_wcsstr
+wcstol __ms_wcstol
+wcstoul __ms_wcstoul

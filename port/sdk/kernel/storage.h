@@ -13,6 +13,11 @@ extern "C" {
 
 enum { PORT_STORAGE_READ, PORT_STORAGE_WRITE };
 
+typedef void (PORT_MS_ABI *port_mod_info_callback)(const char *, const unsigned char *, unsigned int, int);
+void PORT_MS_ABI port_mod_enumerate_info(port_mod_info_callback visit);
+int PORT_MS_ABI port_mod_map_exists(const char *stem);
+int PORT_MS_ABI port_mod_map_is_overlay(const char *xbox_path);
+
 // Translates an Xbox path ("d:\maps\shared.map") to a host path. access is PORT_STORAGE_WRITE for anything that
 // creates, changes or removes. Returns 1, or 0 with the Win32 error in *error: no such drive or not mounted
 // (ERROR_PATH_NOT_FOUND), writing to the disc (ERROR_WRITE_PROTECT) or to a read-only drive (ERROR_ACCESS_DENIED), a

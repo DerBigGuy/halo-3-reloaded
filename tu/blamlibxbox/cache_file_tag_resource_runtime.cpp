@@ -23,6 +23,11 @@
 
 
 #include "cache/cache_file_globals.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_mods.h"
+extern "C" int __cdecl port_mod_map_is_overlay(const char *xbox_path);
+static bool g_local_mod_resources;
+#endif
 #include "tag_files/files.h"
 #include "tag_files/files_windows.h"
 #include "text/font_cache.h"
@@ -3229,6 +3234,11 @@ extern "C" void tag_resource_initialize_map_definitions(c_cache_file_tag_resourc
     }
     definition->tag_data = (s_cache_file_tag_resource_file_header *)tag_data;
     cache_file_tag_resource_handles(manager)[0] = index;
+#if !defined(_XBOX) || defined(__clang__)
+    // Slot -1 is the active map. The other slots can be signed shared files.
+    g_local_mod_resources = bound && port_mod_map_is_overlay(
+        xenon_game_state_globals.files[xenon_game_state_globals.active_file_index].header.source_path);
+#endif
 
     for (long i = 0; i < block->count(); i++)
     {
@@ -3744,6 +3754,12 @@ bool c_cache_file_tag_resource_runtime_window_allocator_storage::get_page_locati
 
     if (element->shared_page_index == NONE)
     {
+#if !defined(_XBOX) || defined(__clang__)
+        // An imported page can retain its original digest. Keep all shared
+        // page checks, and the normal read, decompression and conversion path.
+        if (g_local_mod_resources && element->slot == -1)
+            location->validate_hash = false;
+#endif
         location->uncompressed_size = element->size;
         long file_index = element->file_index;
         location->hash_source_index = file_index != NONE ? file_index & 0x7fffffff : NONE;

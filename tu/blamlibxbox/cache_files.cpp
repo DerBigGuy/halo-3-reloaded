@@ -529,10 +529,6 @@ extern "C" unsigned char cache_file_header_verify_signature(const s_cache_file_h
         const s_cache_file_digest *expected = &header->digest;
         if (text_group_verify_digest(&copy, sizeof(copy), true, &expected->hashes[0], 0))
         {
-#if !defined(_XBOX) || defined(__clang__)
-            if (port_config_modded_maps())
-                return cache_file_mod_layout_valid(*header);
-#endif
             s_network_http_request_hash hash;
             security_calculate_hash((const char *)expected, 60, true, &hash);
             unsigned char signature[256];
@@ -642,6 +638,18 @@ bool cache_file_header_verify(const s_cache_file_header *game_state_header, cons
                     maximum_size = (long)cache_file_get_max_file_size(game_state_header->scenario_type);
                     if (game_state_header->file_size > maximum_size)
                         message.print("was too large for its scenario type (%d, should be within [0, %d])", game_state_header->file_size, maximum_size);
+#if !defined(_XBOX) || defined(__clang__)
+                    else if (port_config_modded_maps())
+                    {
+                        // Assembly updates the body XOR at 0x2c4, which also changes the
+                        // salted header digest. scenario_tags_load hashes the edited bytes.
+                        const char *reason = cache_file_mod_layout_error(*game_state_header);
+                        if (reason)
+                            message.print("%s", reason);
+                        else
+                            result = true;
+                    }
+#endif
                     else if (strlen(game_state_header->name) >= 32)
                         message.print("had a corrupt name");
                     else if ((unsigned char)cache_file_header_verify_signature(game_state_header) == 0)
@@ -658,6 +666,10 @@ bool cache_file_header_verify(const s_cache_file_header *game_state_header, cons
     }
     else
         message.print("tag memory size invalid (%d, should be within [0, %d]", tag_memory_size, g_cache_tag_memory_end - g_cache_tag_memory_base);
+#if !defined(_XBOX) || defined(__clang__)
+    if (!result && port_config_modded_maps())
+        cache_file_mod_log(file_name, message.get_string());
+#endif
     return result;
 }
 
@@ -709,6 +721,25 @@ static __forceinline void loading_basic_progress_phase_end()
 static __forceinline bool cache_file_header_verify_and_version(const s_cache_file_header *header, const char *path, bool fail_fatally)
 {
     bool valid = false;
+#if !defined(_XBOX) || defined(__clang__)
+    if (port_config_modded_maps())
+    {
+        if (!cache_file_header_verify(header, path, fail_fatally))
+            return false;
+        if (!header->tracked_build || !shell_build_string_is_compatible(header->build))
+        {
+            cache_file_mod_log(path, "untracked or incompatible cache build");
+            return false;
+        }
+        const unsigned int table = address_from_pointer((s_cache_file_tags_header *)header->tags_header);
+        if (!cache_file_mod_table_in_range(*header, table))
+        {
+            cache_file_mod_log(path, "tag table outside the allocated section");
+            return false;
+        }
+        return true;
+    }
+#endif
     if (cache_file_header_verify(header, path, fail_fatally)
         && header->tracked_build
         && shell_build_string_is_compatible(header->build) != 0)
@@ -810,6 +841,10 @@ bool scenario_tags_load(const char *scenario_path)
                     cache_file_round_up_read_size(cache_file_globals_get_header()->total_tags_size), g_cache_file_globals.tag_cache_base_address);
                 loading_basic_progress_phase_end();
             }
+#if !defined(_XBOX) || defined(__clang__)
+            if (!success)
+                cache_file_mod_log(scenario_path, "could not allocate or read the tag section");
+#endif
             if (success)
             {
                 main_update_idle_tasks();
@@ -876,7 +911,12 @@ bool scenario_tags_load(const char *scenario_path)
                 }
             }
             if (success && !cache_file_tags_to_host(cache_file_globals_get_header(), g_cache_file_globals.tag_cache_base_address))
+            {
+#if !defined(_XBOX) || defined(__clang__)
+                cache_file_mod_log(scenario_path, "tag table conversion failed (check injected blocks and pointers)");
+#endif
                 success = false;
+            }
             if (success)
             {
                 s_cache_file_tags_header *tags_header = cache_file_globals_get_header()->tags_header;
@@ -884,6 +924,10 @@ bool scenario_tags_load(const char *scenario_path)
                 success = success && tag_header_get_instances(tags_header) != 0;
                 success = success && tags_header->instance_count > 0;
                 success = success && tags_header->signature == 'tags';
+#if !defined(_XBOX) || defined(__clang__)
+                if (!success)
+                    cache_file_mod_log(scenario_path, "invalid tag table signature, pointer or instance count");
+#endif
                 if (success)
                     g_cache_file_globals.tags_header = tags_header;
             }
@@ -907,6 +951,11 @@ bool scenario_tags_load(const char *scenario_path)
     }
     if (!success)
     {
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_config_modded_maps())
+            cache_file_mod_log(scenario_path, "scenario load failed");
+        else
+#endif
         if (file_opened)
             global_preferences_invalidate_maps();
         if (g_cache_file_globals.tag_cache_base_address != 0)

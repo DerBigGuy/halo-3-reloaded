@@ -8,6 +8,10 @@
 #include <string.h>
 
 #include "cache/cache_files.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_mods.h"
+#include "cache/cache_file_byte_swap.h"
+#endif
 #include "saved_games/game_state_xenon.h"
 #include "cache/cache_files_windows.h"
 #include "cseries/cseries.h"
@@ -47,7 +51,12 @@ static __forceinline bool game_state_xenon_header_matches(long file_index)
     bool result = true;
     if (!game_state_xenon_compare_file_times(
             &xenon_game_state_globals.files[file_index].header, &mismatch_mask))
+    {
+#if !defined(_XBOX) || defined(__clang__)
+        cache_file_mod_log(xenon_game_state_globals.files[file_index].header.name, "shared map timestamp mismatch");
+#endif
         result = false;
+    }
     return result;
 }
 
@@ -64,6 +73,9 @@ extern "C" bool game_state_xenon_open_file(long file_index, const char *path)
     // TU2: an external map's content package is mounted before the map is opened
     if (cache_files_windows_is_external_map_path(clean_path))
         content_catalogue_make_ready_for_path(clean_path, true);
+#if !defined(_XBOX) || defined(__clang__)
+    cache_file_mod_log(clean_path, "opening direct");
+#endif
     if (cached_map_file_open((s_file_handle *)&file->file_handle, clean_path) && game_state_read_from_file(file_index) &&
         game_state_xenon_header_matches(file_index))
     {
@@ -74,6 +86,9 @@ extern "C" bool game_state_xenon_open_file(long file_index, const char *path)
     }
     else
     {
+#if !defined(_XBOX) || defined(__clang__)
+        cache_file_mod_log(clean_path, "could not open or validate map");
+#endif
         cached_map_file_close(file_index);
     }
     if (success)
@@ -147,6 +162,29 @@ bool game_state_read_from_file(long file_index)
     async_read_position(file->file_handle, file->buffer, sizeof(file->buffer), 0, _async_category_none,
         _async_priority_blocking_below_sound, &bytes_read, &done);
     async_block_until_done(&done, simple_yield_function, false, false, 0, 0);
+#if !defined(_XBOX) || defined(__clang__)
+    if (port_config_modded_maps())
+    {
+        if (bytes_read.peek() != sizeof(file->buffer))
+            return false;
+        // The normal copy path swaps the disk header before verifying it.
+        // A direct load reads into the session slot itself.
+        cache_file_header_to_host(&file->header);
+        s_file_handle handle = { file->file_handle };
+        c_synchronized_long size_done(0);
+        unsigned long length = 0;
+        if (async_get_file_size(handle, &length, _async_category_none,
+                _async_priority_blocking_below_sound, &size_done) == -1)
+            return false;
+        async_block_until_done(&size_done, simple_yield_function, false, false, 0, 0);
+        if (length == 0xffffffffu || length < (unsigned long)file->header.file_size)
+        {
+            cache_file_mod_log("direct read", "file shorter than declared size");
+            return false;
+        }
+        return cache_file_header_verify(&file->header, "direct read", false);
+    }
+#endif
     if (bytes_read.peek() == sizeof(file->buffer) &&
         ::cache_file_header_verify((s_cache_file_header const *)file->buffer, (char const *)(file_name), false))
         success = true;

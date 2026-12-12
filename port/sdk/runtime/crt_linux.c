@@ -1,11 +1,10 @@
 // port/sdk/runtime (Linux host): the MSVC C runtime the game's code expects, where 32-bit glibc lacks it or means
 // something else. The game is compiled with the MS ABI, so:
-//   wchar_t is 16 bits (glibc's is 32): every wide-string function the game calls is defined here, so glibc's never
-//     binds;
+//   wchar_t is 16 bits (glibc's is 32): the game's wide-string functions are defined here;
 //   rand() is MSVC's 15-bit generator (RAND_MAX 0x7fff), which the game's arithmetic assumes;
 //   printf formats are MSVC's (%I64d, %S, three-digit exponents): ms_printf_linux.c formats them;
 //   the stack probe, _errno, the _s functions and the 64-bit time functions are MSVC names (_purecall: crt_purecall.c).
-// Host code, compiled for i686-linux-gnu: it never sees the XDK headers.
+// Host code: it never sees the XDK headers.
 #include "port_runtime.h"
 
 #include <errno.h>
@@ -219,9 +218,16 @@ char *PORT_MS_ABI _ctime64(const long long *when)
     return ctime_r(&seconds, port_ctime_text);
 }
 
-// 16-bit wide strings. Use asm labels on names that clang recognizes as C library builtins
-// (wcslen/wcschr/wcscmp/wcsncmp) so clang does not ignore ms_abi on builtin functions.
-size_t PORT_MS_ABI port_ms_wcslen(const port_wchar *text) __asm__("wcslen");
+// Only game/SDK objects go through ms_libc_linux64.map. Keep the native names
+// free for statically linked SDL3, which passes 32-bit wchar_t strings via SysV.
+// Use asm labels to avoid clang's builtins and preserve the original i686 names.
+#ifdef __x86_64__
+#define PORT_WIDE_SYMBOL(name) __asm__("__ms_" #name)
+#else
+#define PORT_WIDE_SYMBOL(name) __asm__(#name)
+#endif
+
+size_t PORT_MS_ABI port_ms_wcslen(const port_wchar *text) PORT_WIDE_SYMBOL(wcslen);
 size_t PORT_MS_ABI port_ms_wcslen(const port_wchar *text)
 {
     size_t length = 0;
@@ -230,7 +236,7 @@ size_t PORT_MS_ABI port_ms_wcslen(const port_wchar *text)
     return length;
 }
 
-port_wchar *PORT_MS_ABI port_ms_wcschr(const port_wchar *text, port_wchar character) __asm__("wcschr");
+port_wchar *PORT_MS_ABI port_ms_wcschr(const port_wchar *text, port_wchar character) PORT_WIDE_SYMBOL(wcschr);
 port_wchar *PORT_MS_ABI port_ms_wcschr(const port_wchar *text, port_wchar character)
 {
     for (;; text++) {
@@ -241,7 +247,7 @@ port_wchar *PORT_MS_ABI port_ms_wcschr(const port_wchar *text, port_wchar charac
     }
 }
 
-int PORT_MS_ABI port_ms_wcscmp(const port_wchar *first, const port_wchar *second) __asm__("wcscmp");
+int PORT_MS_ABI port_ms_wcscmp(const port_wchar *first, const port_wchar *second) PORT_WIDE_SYMBOL(wcscmp);
 int PORT_MS_ABI port_ms_wcscmp(const port_wchar *first, const port_wchar *second)
 {
     while (*first != 0 && *first == *second)
@@ -249,7 +255,7 @@ int PORT_MS_ABI port_ms_wcscmp(const port_wchar *first, const port_wchar *second
     return (int)*first - (int)*second;
 }
 
-int PORT_MS_ABI port_ms_wcsncmp(const port_wchar *first, const port_wchar *second, size_t count) __asm__("wcsncmp");
+int PORT_MS_ABI port_ms_wcsncmp(const port_wchar *first, const port_wchar *second, size_t count) PORT_WIDE_SYMBOL(wcsncmp);
 int PORT_MS_ABI port_ms_wcsncmp(const port_wchar *first, const port_wchar *second, size_t count)
 {
     for (; count > 0; count--, first++, second++) {
@@ -259,7 +265,8 @@ int PORT_MS_ABI port_ms_wcsncmp(const port_wchar *first, const port_wchar *secon
     return 0;
 }
 
-port_wchar *PORT_MS_ABI wcsstr(const port_wchar *text, const port_wchar *pattern)
+port_wchar *PORT_MS_ABI port_ms_wcsstr(const port_wchar *text, const port_wchar *pattern) PORT_WIDE_SYMBOL(wcsstr);
+port_wchar *PORT_MS_ABI port_ms_wcsstr(const port_wchar *text, const port_wchar *pattern)
 {
     if (*pattern == 0)
         return (port_wchar *)text;
@@ -312,12 +319,14 @@ static unsigned long long port_wide_to_integer(const port_wchar *text, port_wcha
     return value;
 }
 
-long PORT_MS_ABI wcstol(const port_wchar *text, port_wchar **end, int base)
+long PORT_MS_ABI port_ms_wcstol(const port_wchar *text, port_wchar **end, int base) PORT_WIDE_SYMBOL(wcstol);
+long PORT_MS_ABI port_ms_wcstol(const port_wchar *text, port_wchar **end, int base)
 {
     return (long)port_wide_to_integer(text, end, base, 1);
 }
 
-unsigned long PORT_MS_ABI wcstoul(const port_wchar *text, port_wchar **end, int base)
+unsigned long PORT_MS_ABI port_ms_wcstoul(const port_wchar *text, port_wchar **end, int base) PORT_WIDE_SYMBOL(wcstoul);
+unsigned long PORT_MS_ABI port_ms_wcstoul(const port_wchar *text, port_wchar **end, int base)
 {
     return (unsigned long)port_wide_to_integer(text, end, base, 0);
 }

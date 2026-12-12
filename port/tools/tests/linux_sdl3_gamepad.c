@@ -1,10 +1,12 @@
 // Run with no physical devices. Exercise the production mapping and snapshot
 // code using SDL3's virtual driver, with deterministic updates in place of the worker.
-// clang -I/opt/sdl3/include port/tools/tests/linux_sdl3_gamepad.c /opt/sdl3/lib/libSDL3.a -pthread -lm -ldl -o /tmp/pads
+// Link the game's CRT too: otherwise the test misses symbol collisions with static SDL.
+// clang -fno-builtin -I/opt/sdl3/include port/tools/tests/linux_sdl3_gamepad.c port/sdk/runtime/crt_linux.c /opt/sdl3/lib/libSDL3.a -pthread -lm -ldl -o /tmp/pads
 #define HALO3_SDL3_GAMEPAD 1
 #include "../../sdk/runtime/gamepad_sdl_linux.c"
 
 void PORT_MS_ABI port_write_error(const char *text) { fputs(text, stderr); }
+void PORT_MS_ABI port_exit(int code) { exit(code); }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, SDL_GetError()); return 1; } } while (0)
 
 static Uint16 low, high;
@@ -34,6 +36,12 @@ static SDL_JoystickID attach(const char *name, Uint16 vendor, Uint16 product)
 int main(void)
 {
     port_input_gamepad pad;
+    // SDL's HID enumeration duplicates native wide strings before any device
+    // is opened. Virtual gamepads alone don't exercise this path.
+    const wchar_t name[] = L"Pad \U0001F3AE";
+    wchar_t *copy = SDL_wcsdup(name);
+    CHECK(copy && SDL_wcslen(copy) == 5 && SDL_wcscmp(copy, name) == 0);
+    SDL_free(copy);
     CHECK(setenv("SteamDeck", "1", 1) == 0);
     CHECK(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
     update_devices();

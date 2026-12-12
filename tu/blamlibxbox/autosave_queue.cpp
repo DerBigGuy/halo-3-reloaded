@@ -1,4 +1,7 @@
 #include "main/levels_enumeration_task.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void __cdecl levels_enumerate_local_mods();
+#endif
 // blamlibxbox/autosave_queue.obj: from the records 0x1e5bf0 0x1e5cd0 0x1e5e18 0x1e61c0 0x1e62f8 0x1e64c8 0x2219b8 0x221a38 0x221f68 0x222208 0x2222d8 0x222338 0x222538 0x2225e8 0x2226f8 0x222978 0x222a98 0x228288 0x2283f0 0x2284d0 0x2286f8 0x228790 0x228cc0 0x228f08 0x2290f8 0x4eeb68 0x4eebb0
 // @address 0x980668 main_game_globals
 // @flags /TP /O2 /Oc
@@ -345,6 +348,9 @@ extern "C" e_async_completion levels_enumerate_info_files(s_levels_enumeration_t
         else
         {
             find_files_end(task->find_file_data);
+#if !defined(_XBOX) || defined(__clang__)
+            levels_enumerate_local_mods();
+#endif
             task->state++;
         }
         break;

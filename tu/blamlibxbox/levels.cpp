@@ -856,3 +856,83 @@ extern "C" void levels_add_map(const s_levels_map_source *source, bool byte_swap
 
     levels_critical_section_leave(22);
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_mods.h"
+#include "cache/map_mod_catalog.h"
+
+extern "C" void __cdecl port_mod_enumerate_info(
+    void (__cdecl *visit)(const char *, const unsigned char *, unsigned int, int));
+extern "C" int __cdecl port_mod_map_exists(const char *stem);
+
+// Called on the level enumeration worker, after the signed disc catalog.
+// Keep local records out of the downloaded-content and network BLF paths.
+static bool levels_mod_campaign_exists(unsigned long id)
+{
+    c_data_iterator<levels_campaign_datum> iterator;
+    iterator.begin(g_level_globals.campaign_levels);
+    while (iterator.next())
+        if ((unsigned long)iterator.get_datum()->unique_id == id)
+            return true;
+    return false;
+}
+
+static void __cdecl levels_read_local_mod(const char *name, const unsigned char *data, unsigned int size, int campaign)
+{
+    unsigned int length = 0;
+    const unsigned char *chunk = map_mod_blf(data, size, campaign != 0, &length);
+    if (!chunk || length < (campaign ? sizeof(s_levels_campaign_source) : offsetof(s_levels_map_source, insertions)))
+        return cache_file_mod_log(name, "invalid or truncated Xbox 360 BLF");
+    const unsigned long id = map_mod_be32(chunk + 12);
+    if (id == 0xffffffffu || id == 0x10231971)
+        return cache_file_mod_log(name, "reserved ID");
+
+    if (campaign)
+    {
+        internal_critical_section_enter(22);
+        const bool duplicate = levels_mod_campaign_exists(id);
+        if (!duplicate)
+            levels_add_campaign((const s_levels_campaign_source *)chunk, true, "", false);
+        const bool added = levels_mod_campaign_exists(id);
+        levels_critical_section_leave(22);
+        return cache_file_mod_log(name, duplicate ? "duplicate campaign ID" :
+            (added ? "registered campaign" : "campaign catalog full"));
+    }
+
+    const s_levels_map_source *source = (const s_levels_map_source *)chunk;
+    const unsigned int kind = map_mod_be32(chunk + 16) & 0x70;
+    if (kind != 0x20 && kind != 0x40)
+        return cache_file_mod_log(name, "expected a campaign or multiplayer level");
+    if (kind == 0x20)
+    {
+        if (length < sizeof(*source))
+            return cache_file_mod_log(name, "missing campaign insertion data");
+        for (unsigned int i = 0; i < 4; ++i)
+            if (chunk[offsetof(s_levels_map_source, insertions) + i * sizeof(s_levels_insertion_source)] > 1)
+                return cache_file_mod_log(name, "invalid campaign insertion flag");
+    }
+    if (!map_mod_stem_valid(source->scenario_file) || !map_mod_stem_valid(source->image_file_base, true))
+        return cache_file_mod_log(name, "invalid map or image filename stem");
+    if (!port_mod_map_exists(source->scenario_file))
+        return cache_file_mod_log(name, "matching file missing from mods/maps");
+    s_datum existing;
+    internal_critical_section_enter(22);
+    const bool duplicate = levels_try_and_get_datum(g_level_globals.multiplayer_levels, id, &existing) ||
+        levels_try_and_get_datum(g_level_globals.map_levels, id, &existing);
+    if (!duplicate)
+        levels_add_map(source, true, "", false);
+    const bool added = levels_try_and_get_datum(kind == 0x20 ? g_level_globals.map_levels :
+        g_level_globals.multiplayer_levels, id, &existing);
+    levels_critical_section_leave(22);
+    c_static_string<256> result;
+    result.print("%s (ID %u, %s)", duplicate ? "duplicate map ID" : (added ? "registered" : "catalog full"),
+        id, source->scenario_file);
+    cache_file_mod_log(name, result.get_string());
+}
+
+extern "C" void __cdecl levels_enumerate_local_mods()
+{
+    if (port_config_modded_maps())
+        port_mod_enumerate_info(levels_read_local_mod);
+}
+#endif

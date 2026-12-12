@@ -22,7 +22,9 @@ static void repair_complete(int changed) {
 // Recover an interrupted directory swap while holding the setup lock.
 static int repair_recover_disc(const setup_char *disc) {
     setup_char backup[PATH_CAP];
-    if (!join_path(backup, PATH_CAP, g_cfg.data_dir, SETUP_TEXT("disc.bak"))) return 0;
+    if (setup_len(disc) + 4 >= PATH_CAP) return 0;
+    setup_copy(backup, disc);
+    setup_copy(backup + setup_len(disc), SETUP_TEXT(".bak"));
     return dir_exists(disc) || !dir_exists(backup) || move_setup_path(backup, disc);
 }
 

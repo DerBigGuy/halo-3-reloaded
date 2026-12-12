@@ -112,8 +112,19 @@ endif()
 set(halo3_includes
     "${HALO3_PORT}/sdk/include"
     "${HALO3_REPO}/include")
+set(halo3_compat "${HALO3_PORT}/sdk/xdk-compat")
+if(CMAKE_HOST_WIN32)
+  # On a Windows host PPCIntrinsics.h also matches ppcintrinsics.h, so the
+  # case forwarders recurse through the port's #include_next overrides.
+  # Keep the relative CRT override without putting those forwarders on the path.
+  # Linux hosts still need them even when cross-compiling for Windows.
+  set(halo3_compat "${CMAKE_CURRENT_BINARY_DIR}/xdk-compat-win")
+  file(MAKE_DIRECTORY "${halo3_compat}/include/xbox")
+  configure_file("${HALO3_PORT}/sdk/xdk-compat/Source/crt/intrin.h"
+                 "${halo3_compat}/Source/crt/intrin.h" COPYONLY)
+endif()
 set(halo3_system_includes
-    "${HALO3_PORT}/sdk/xdk-compat/include/xbox"
+    "${halo3_compat}/include/xbox"
     "${HALO3_REPO}/metadata/judge-inputs"
     "${halo3_sdk_headers}")
 

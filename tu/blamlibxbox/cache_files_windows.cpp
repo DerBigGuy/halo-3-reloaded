@@ -1,6 +1,7 @@
 // blamlibxbox/cache_files_windows.obj: from the records 0x81ac8 0x81c70 0x81dc8 0x81e90 0x81f88 0x84310 0x1b3790 0x1f3018 0x1f31c0 0x1f3228 0x1f33e8 0x1f3500 0x1f36d8 0x1f3828 0x1f38b8 0x1f39b8 0x1f3a00 0x1f3b00 0x1f3bf8 0x1f3df8 0x1f43d0 0x1f4460 0x1f44c8 0x1f4530 0x1f4698 0x1f46e8 0x1f4778 0x1f5280 0x1f5390 0x1f54c8 0x1f5750 0x1f5828 0x1f5970 0x1f5aa0 0x1f5af0 0x1f5c40 0x1f5ca8 0x1f5d50 0x70b8c0 0x1f4848
 #include "cache/cache_files_windows_async.h"
 #include "cache/cache_file_byte_swap.h"
+#include "cache/cache_file_mods.h"
 #include "memory/basic_buffer.h"
 #include "memory/tls_globals.h"
 #include "main/thread_globals_lock.h"
@@ -253,6 +254,10 @@ extern "C" long cached_map_file_read_header(long index, long offset, long size, 
 // @address 0x203de0 ?cached_map_files_delete@@YAXW4e_map_file_index@@0@Z
 void cached_map_files_delete(enum e_map_file_index first_index, enum e_map_file_index last_index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (port_config_modded_maps())
+        return;
+#endif
 bool deleted=false;
 int index=((int)first_index);
 if(index<((int)last_index)) {
@@ -914,6 +919,12 @@ bool s_cache_files_windows_stream_state::read(c_basic_buffer<void> source, c_bas
 extern "C" void cache_files_windows_initialize(void)
 {
     CACHE_FILES_OVERRIDE = !CACHE_FILES_ENABLED || !g_utility_drive_mounted;
+#if !defined(_XBOX) || defined(__clang__)
+    // Use the engine's read-only direct-file path and session-local handles.
+    // Never import unsigned maps into the signed cache slots or reuse retail copies.
+    if (port_config_modded_maps())
+        CACHE_FILES_OVERRIDE = true;
+#endif
     memset(&xenon_game_state_globals, 0, sizeof(xenon_game_state_globals));
     memset(&g_cache_files_windows_pending_load, 0, sizeof(g_cache_files_windows_pending_load));
     xenon_game_state_globals.active_file_index = -1;
@@ -951,6 +962,10 @@ extern "C" bool cache_files_windows_set_active_map(const char *path, s_cache_fil
         if (file_index == -1)
         {
             file_index = 3;
+#if !defined(_XBOX) || defined(__clang__)
+            if (port_config_modded_maps())
+                cached_map_file_close(file_index);
+#endif
             if (!game_state_xenon_open_file(file_index, path))
                 file_index = -1;
         }

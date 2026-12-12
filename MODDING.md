@@ -1,0 +1,63 @@
+# Offline Xbox 360 map mods
+
+Use a build that includes the local mods directory. Earlier builds with the Modded Maps switch still checked the header digest and did not scan this directory. This feature handles Xbox 360 Halo 3 cache files. Forge variants use the game's saved-content system.
+
+## Try a replacement first
+
+1. Make a copy of a map from your own extracted disc and edit the copy. Keep the original filename.
+2. Put the edited file in the folder for your installation. Create the folders if needed.
+
+   | Installation | Map directory |
+   | --- | --- |
+   | Windows portable | `data\mods\maps` beside `Halo3.exe` |
+   | Windows installed | `%LOCALAPPDATA%\halo3\mods\maps` |
+   | Linux | `~/.local/share/halo3/mods/maps` |
+   | Custom data directory | `<HALO3_DATA>/mods/maps` |
+
+3. Turn on **Start Menu → Settings → Network → Modded Maps** and restart. For a single launch, set `HALO3_MODDED_MAPS=1`. Check startup output for `port: modded maps enabled for offline play` and the printed metadata directory.
+4. Select the original level. Look for `modded maps: selected` followed by the edited file's path. Quit before replacing it with another revision. The game keeps open map handles during a session.
+
+Use trusted maps only. Local edits run through native game code with relaxed authentication. Online play and System Link are disabled for the session. Turn the switch off, clear any environment override and restart to return to retail play. The game ignores the mods directory in retail mode. Disc files changed in place must be restored separately.
+
+## Add a level
+
+For example, a new multiplayer level named `harbor` needs both of these files under the data directory.
+
+```text
+mods/
+  maps/
+    harbor.map
+    info/
+      harbor.mapinfo
+```
+
+- Use big-endian Xbox 360 BLF metadata with a version 1 start chunk, a version 3 level chunk and a complete version 1 end chunk. A local file may have an unsigned footer or a stale signature. Keep the footer's data length correct. Downloaded packages still use their own verification.
+- Set the scenario filename field to `harbor`, without a path or extension. The scenario and image stems allow up to 95 ASCII letters, digits, spaces, underscores and hyphens. Omit the image stem if unused. This loader does not install preview images.
+- Use a unique map ID matching the scenario and set one level type, multiplayer or campaign. Avoid IDs used by disc levels, DLC and other mods. Duplicate IDs already in the catalog are skipped. A replacement uses the original metadata and needs no new entry.
+- For a new campaign, put a `.campaign` BLF with a version 1 campaign chunk in the same info folder. Use a distinct campaign ID, list the correct level IDs, and supply the campaign insertion records in each level's metadata. The original limits of 4 campaigns, 64 campaign maps and 50 multiplayer maps still apply, including installed content.
+
+## What the loader accepts
+
+The offline loader opens maps directly, with session-local handles. It leaves retail map copies alone. It accepts edited body checksums, stale header digests and missing retail RSA signatures. Saves and films still use hashes computed from the loaded sections. Keep the matching map revision for playback.
+
+The loader still requires cache version 11, XDK field `0x17F4`, a tracked Halo 3 build string (11855, 11902, 12065 or 12070), matching shared file timestamps, and a complete file. Expanded tag sections must end at `0xBFC00000`, have a 4 KiB aligned total size, and describe six ranges whose nonempty entries cover the section in order. Tag addresses must remain valid after injection. Unknown tag layouts, new shader programs, other games and MCC caches are outside this compatibility target.
+
+For an override in `mods/maps`, a resource page stored in the active map can have a stale hash. Shared and external pages retain their checks. Imported resources still need valid offsets, compression, sizes and supported data layouts. Language tables have separate digests. A package path may select DLC instead of a disc map. Check the logged path before debugging an import.
+
+## Diagnose a failure
+
+| Symptom | Check first |
+| --- | --- |
+| No startup message | Confirm the build, environment override, setting and restart. |
+| Original map loads | Check the selected path and filename. Confirm the launcher uses the expected data folder. |
+| New level missing | Check metadata size (maximum 0x5300 bytes), chunk versions, filename stem, duplicate ID and catalog capacity. |
+| Load fails before the match | Look for `modded maps:` messages about the declared file length, header, build, dependencies or tag table. |
+| Only a particular asset fails | Compare against a tag-only edit. Check where the page is stored, its format and shared data dependencies. |
+
+For a bug report, include the build, OS, editor version, original level, replacement or new ID, smallest edit that fails, and relevant log lines. Remove personal paths. Keep retail files, extracted assets and proprietary headers out of issues and commits.
+
+## Contributor checks
+
+The synthetic tests in [modded_maps.cpp](port/tools/tests/modded_maps.cpp) and [modded_storage.c](port/tools/tests/modded_storage.c) exercise layout bounds, BLF framing, filename validation, offline selection and retail fallback. Use the game target's C++ flags for the former and a host C compiler for the latter. Both return zero on success or the failing line number.
+
+On a suitable test machine, compare a stock level, an unchanged editor resave, a single tag change, an expanded tag section, an imported resource, a new multiplayer ID and a campaign entry. Change maps repeatedly and restart with mods disabled to check retail isolation. Verify saves and films with the exact edited map and confirm both network modes remain unavailable while mods are active.

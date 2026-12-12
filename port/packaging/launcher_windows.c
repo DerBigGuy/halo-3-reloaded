@@ -5,8 +5,8 @@
 //   - Its own window (launcher_windows_ui.h): add the Halo 3 disc image and the DLC by button or by
 //     drag-and-drop, a live progress bar reading `PROGRESS <pct> <msg>` from xiso.exe and shaderpack.exe,
 //     then Play, with the gamertag and "Check for update" along the top
-//   - Stores all user game data in %LOCALAPPDATA%\halo3 (OS-standard; matches storage_windows.c)
-//     and config in %APPDATA%\Halo3\halo3.ini (matches config_windows.c)
+//   - New installs extract the disc into data\disc beside Halo3.exe. Installed user data stays in
+//     %LOCALAPPDATA%\halo3 and config in %APPDATA%\Halo3\halo3.ini.
 //   - Keeps a player's profile, sign-in and settings when they reinstall or move between the installed and the
 //     portable game: carried over by itself, or brought in with "Import saves" (launcher_saves_windows.h)
 //   - Hold Shift while launching (or pass --setup) to open Setup / Maintenance anytime
@@ -84,6 +84,7 @@ typedef struct {
     wchar_t here_dir[PATH_CAP];
     wchar_t bin_dir[PATH_CAP];
     wchar_t data_dir[PATH_CAP];
+    wchar_t install_data[PATH_CAP];  // optional disc-only location for default installed copies
     wchar_t iso_path[PATH_CAP];
     wchar_t disc_path[PATH_CAP];
     wchar_t saved_disc_path[PATH_CAP];
@@ -711,7 +712,7 @@ static void print_help(void) {
         "  --iso PATH              Retail Halo 3 Xbox 360 .iso (XGD2/Redump/raw XISO)\r\n"
         "  --disc PATH             Extracted Halo 3 disc directory\r\n"
         "  --dlc PATH              DLC map packs directory (STFS LIVE/PIRS/CON)\r\n"
-        "  --data PATH             Save/cache directory (default: %LOCALAPPDATA%\\halo3)\r\n"
+        "  --data PATH             Override user data and extract the disc into PATH\\disc\r\n"
         "  --config PATH           Path to halo3.ini config file\r\n"
 #ifndef HALO3_RELEASE_BUILD
         "  --shader-pack PATH      Override Pack v3 shader pack path\r\n"
@@ -850,20 +851,37 @@ done:
     return abi;
 }
 
+// Only choose between launcher-owned destinations. A selected folder or a
+// saved disc_path is a source, never a path to rename or delete.
+static const wchar_t *managed_disc_root(void) {
+    if (!g_cfg.install_data[0] || g_cfg.data_chosen) return g_cfg.data_dir;
+    wchar_t path[PATH_CAP];
+    if (join_path(path, PATH_CAP, g_cfg.install_data, L"disc") &&
+        !_wcsicmp(path, g_cfg.saved_disc_path)) return g_cfg.install_data;
+    // A missing mainmenu.map can mean damage. Repair the existing extraction
+    // in place, including a swap interrupted after the backup rename.
+    if ((join_path(path, PATH_CAP, g_cfg.data_dir, L"disc") && dir_exists(path)) ||
+        (join_path(path, PATH_CAP, g_cfg.data_dir, L"disc.bak") && dir_exists(path)))
+        return g_cfg.data_dir;
+    return g_cfg.install_data;
+}
+
 static int select_setup_disc(void) {
     if (g_cfg.disc_path[0])
         return normalize_disc_dir(g_cfg.disc_path, g_cfg.disc_path);
     if (g_cfg.saved_disc_path[0] && normalize_disc_dir(g_cfg.disc_path, g_cfg.saved_disc_path))
         return 1;
     wchar_t cached[PATH_CAP];
-    if (join_path(cached, PATH_CAP, g_cfg.data_dir, L"disc") && normalize_disc_dir(g_cfg.disc_path, cached))
+    if (join_path(cached, PATH_CAP, managed_disc_root(), L"disc") && normalize_disc_dir(g_cfg.disc_path, cached))
         return 1;
     if (join_path(cached, PATH_CAP, g_cfg.here_dir, L"disc") && normalize_disc_dir(g_cfg.disc_path, cached))
         return 1;
     return 0;
 }
 
-static const wchar_t *external_disc_path(const wchar_t *disc) {
+// An empty preference has always meant data_dir\disc. Record the installed
+// path explicitly so a later AppData extraction cannot silently take priority.
+static const wchar_t *disc_preference(const wchar_t *disc) {
     wchar_t cached[PATH_CAP];
     join_path(cached, PATH_CAP, g_cfg.data_dir, L"disc");
     return _wcsicmp(disc, cached) == 0 ? L"" : disc;
@@ -910,7 +928,7 @@ static int check_setup_ready(wchar_t *reason_out, size_t reason_cap) {
     join_path(pe, PATH_CAP, g_cfg.data_dir, L"default.pe");
     join_path(xex, PATH_CAP, g_cfg.disc_path, L"default.xex");
     if (!valid_pe(pe) || file_is_newer(xex, pe) ||
-        _wcsicmp(external_disc_path(g_cfg.disc_path), external_disc_path(g_cfg.saved_disc_path)) != 0) {
+        _wcsicmp(disc_preference(g_cfg.disc_path), disc_preference(g_cfg.saved_disc_path)) != 0) {
         if (reason_out) format_wide(reason_out, reason_cap, L"Updating retail executable data...");
         return 0;
     }
@@ -1228,6 +1246,59 @@ finish:
 #include "launcher_prepare.h"
 #include "launcher_repair.h"
 
+// The per-user setup lock does not protect an installation shared between
+// accounts. Use the same lock name as a portable copy in this directory.
+static HANDLE lock_install_disc(void) {
+    wchar_t path[PATH_CAP];
+    if (!join_path(path, PATH_CAP, g_cfg.install_data, L".setup.lock")) return INVALID_HANDLE_VALUE;
+    return CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+// Test the directory operations needed for publication before extracting several
+// GB. Reuse a fixed staging name so an interrupted extraction can be cleaned up
+// on retry under the setup lock.
+static int stage_disc_at(const wchar_t *root, wchar_t *dest, wchar_t *stage, wchar_t *backup) {
+    wchar_t probe[PATH_CAP], tmp[PATH_CAP];
+    if (!join_path(dest, PATH_CAP, root, L"disc") ||
+        file_exists(dest) ||
+        !game_path_supported(dest, sizeof("\\maps\\mainmenu.map") - 1) ||
+        !join_path(backup, PATH_CAP, root, L"disc.bak") ||
+        !format_wide(probe, PATH_CAP, L"%ls\\.disc-%lu-%lu", root, GetCurrentProcessId(), GetTickCount()) ||
+        !join_path(tmp, PATH_CAP, root, root == g_cfg.install_data ? L".halo3-disc.tmp" : L"disc.tmp") ||
+        !CreateDirectoryW(probe, NULL)) return 0;
+    remove_disc_tree(tmp, 32);
+    if (!MoveFileW(probe, tmp)) {
+        RemoveDirectoryW(probe);
+        return 0;
+    }
+    wcscpy(stage, tmp);
+    return 1;
+}
+
+static int stage_base_disc(const wchar_t *root, wchar_t *dest, wchar_t *stage, wchar_t *backup,
+                           HANDLE *disc_lock, int *fallback) {
+    if (root == g_cfg.install_data) {
+        if (!join_path(dest, PATH_CAP, root, L"disc") || !join_path(backup, PATH_CAP, root, L"disc.bak")) return 0;
+        int recorded = !_wcsicmp(dest, g_cfg.saved_disc_path);
+        int existing = dir_exists(dest) || dir_exists(backup) || recorded;
+        // The new default may overlap an unrelated folder. Only replace a
+        // recognizable disc or an extraction already recorded by setup.
+        if (!recorded && dir_exists(dest) && !is_valid_disc_dir(dest)) return 0;
+        if (CreateDirectoryW(root, NULL) || dir_exists(root)) {
+            *disc_lock = lock_install_disc();
+            if (*disc_lock != INVALID_HANDLE_VALUE) {
+                if (stage_disc_at(root, dest, stage, backup)) return 1;
+                CloseHandle(*disc_lock);
+                *disc_lock = INVALID_HANDLE_VALUE;
+            } else if (GetLastError() == ERROR_SHARING_VIOLATION) return 0;
+        }
+        // Never fork an existing installation into two copies on a failed repair.
+        if (existing) return 0;
+        *fallback = 1;
+    }
+    return stage_disc_at(g_cfg.data_dir, dest, stage, backup);
+}
+
 static DWORD WINAPI setup_worker_proc(LPVOID param) {
     (void)param;
     SetupFile files[7] = {0};
@@ -1236,12 +1307,13 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     wchar_t pack_manifest[PATH_CAP] = {0}, last_err[512] = {0};
     int ok = 0, rc = 0;
     HANDLE lock = INVALID_HANDLE_VALUE, log_file = INVALID_HANDLE_VALUE;
+    HANDLE disc_lock = INVALID_HANDLE_VALUE;
+    int fallback = 0;
 
     ensure_dir_recursive(g_cfg.data_dir);
     wchar_t lock_path[PATH_CAP], log_path[PATH_CAP];
     if (!join_path(lock_path, PATH_CAP, g_cfg.data_dir, L".setup.lock") ||
-        !join_path(log_path, PATH_CAP, g_cfg.data_dir, L"setup.log") ||
-        !join_path(publish_dir, PATH_CAP, g_cfg.data_dir, L"disc"))
+        !join_path(log_path, PATH_CAP, g_cfg.data_dir, L"setup.log"))
         goto staging_failed;
     lock = CreateFileW(lock_path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (lock == INVALID_HANDLE_VALUE) {
@@ -1259,7 +1331,17 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         goto finish;
     }
 
-    if (repair_mode == REPAIR_SCAN && !repair_recover_disc(publish_dir)) goto staging_failed;
+    const wchar_t *disc_root = managed_disc_root();
+    if (!join_path(publish_dir, PATH_CAP, disc_root, L"disc")) goto staging_failed;
+    if (repair_mode == REPAIR_SCAN && !dir_exists(publish_dir) &&
+        !is_valid_disc_dir(g_cfg.disc_path) && !is_valid_disc_dir(g_cfg.saved_disc_path)) {
+        if (!join_path(backup_dir, PATH_CAP, disc_root, L"disc.bak")) goto staging_failed;
+        if (dir_exists(backup_dir)) {
+            if (disc_root == g_cfg.install_data && (disc_lock = lock_install_disc()) == INVALID_HANDLE_VALUE)
+                goto staging_failed;
+            if (!repair_recover_disc(publish_dir)) goto staging_failed;
+        }
+    }
     int has_base = select_setup_disc();
     int need_extract = g_cfg.iso_path[0] != 0;
     if (has_base && !need_extract && !game_path_supported(g_cfg.disc_path, sizeof("\\maps\\mainmenu.map") - 1)) {
@@ -1344,16 +1426,13 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             ui_set_status(0, 1, L"That disc image could not be opened", L"Choose an .iso file the launcher can read.");
             goto finish;
         }
-        wchar_t xiso[PATH_CAP], disc_tmp[PATH_CAP];
+        wchar_t xiso[PATH_CAP];
         if (!join_path(xiso, PATH_CAP, g_cfg.bin_dir, L"xiso.exe") ||
-            !join_path(disc_tmp, PATH_CAP, g_cfg.data_dir, L"disc.tmp") ||
-            !join_path(backup_dir, PATH_CAP, g_cfg.data_dir, L"disc.bak"))
+            !stage_base_disc(disc_root, publish_dir, staged_dir, backup_dir, &disc_lock, &fallback))
             goto staging_failed;
-        remove_disc_tree(disc_tmp, 32);
-        if (!CreateDirectoryW(disc_tmp, NULL)) goto staging_failed;
-        wcscpy(staged_dir, disc_tmp);
         disc = staged_dir;
-        const wchar_t *label = L"Copying Halo 3 from your disc image";
+        const wchar_t *label = fallback ? L"Install folder unavailable. Extracting to AppData" :
+                                          L"Copying Halo 3 from your disc image";
         ui_set_status(did_odst ? 38 : 1, 0, label, L"Reading the disc image...");
         const wchar_t *argv[] = { xiso, L"extract", L"--progress", g_cfg.iso_path, disc, NULL };
         last_err[0] = 0;
@@ -1375,8 +1454,8 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         goto finish;
     }
 
-    const wchar_t *external = need_extract ? L"" : external_disc_path(disc);
-    int disc_changed = _wcsicmp(external, g_cfg.saved_disc_path) != 0;
+    const wchar_t *preference = disc_preference(need_extract ? publish_dir : disc);
+    int disc_changed = _wcsicmp(preference, g_cfg.saved_disc_path) != 0;
     wchar_t xex[PATH_CAP], active_pe[PATH_CAP];
     if (!join_path(xex, PATH_CAP, disc, L"default.xex") ||
         !join_path(active_pe, PATH_CAP, g_cfg.data_dir, L"default.pe"))
@@ -1462,7 +1541,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     if (disc_changed) {
         SetupFile *prefs = &files[count++];
         if (!prepare_setup_file(prefs, g_cfg.data_dir, L"launcher.ini") ||
-            !write_launcher_prefs(prefs->tmp, external))
+            !write_launcher_prefs(prefs->tmp, preference))
             goto staging_failed;
     }
     if (prepare_only) {
@@ -1487,10 +1566,11 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         g_cfg.iso_path[0] = 0;
         g_cfg.reextract = 0;
     }
-    if (disc_changed) wcscpy(g_cfg.saved_disc_path, external);
+    if (disc_changed) wcscpy(g_cfg.saved_disc_path, preference);
     g_cfg.rebuild_shaders = 0;
     if (repair_mode) repair_complete(1);
     else ui_set_status(prepare_only ? 100 : 0, 0, L"Ready to Play",
+                  fallback ? L"The install folder was unavailable. Disc files were saved in AppData." :
                   did_odst ? L"The extra maps are added." : L"");
     ok = 1;
     goto finish;
@@ -1514,6 +1594,7 @@ finish:
     if (prepare_only && !ok) launcher_error(g_ui.detail_text, g_ui.stage_text);
     else if (g_cfg.headless && !ok) fwprintf(stderr, L"%ls: %ls\n", g_ui.stage_text, g_ui.detail_text);
     if (log_file != INVALID_HANDLE_VALUE) CloseHandle(log_file);
+    if (disc_lock != INVALID_HANDLE_VALUE) CloseHandle(disc_lock);
     if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
     if (g_ui.hwnd) PostMessageW(g_ui.hwnd, WM_APP_DONE, (WPARAM)ok, 0);
     return ok ? 0 : 1;
@@ -2047,6 +2128,7 @@ static int init_defaults(void) {
             if (len >= PATH_CAP ||
                 !join_path(g_cfg.data_dir, PATH_CAP, len ? local_app : g_cfg.here_dir, len ? L"halo3" : L"data"))
                 return 0;
+            if (len) join_path(g_cfg.install_data, PATH_CAP, g_cfg.here_dir, L"data");
         }
     }
 
