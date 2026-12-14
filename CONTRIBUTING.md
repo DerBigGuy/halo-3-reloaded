@@ -85,6 +85,12 @@ If you touch `server/`, run the end-to-end smoke test:
 node server/test/smoke.js
 ```
 
+### Private release checks
+
+Before publishing, test the exact installer and portable packages privately on each supported platform. Check a fresh install and an upgrade from the previous release. Record the package hashes and results, then repeat the affected checks if a package changes.
+
+On Windows, choose **Upgrade to Halo Reloaded** and leave the new window open. Verify that the standalone window closes on its own, only one Halo Reloaded window opens, and the expected game and profile are selected. Run `python port/packaging/tests/test_windows_handoff.py` for the offline regression checks.
+
 ---
 
 ## Pull Request Checklist

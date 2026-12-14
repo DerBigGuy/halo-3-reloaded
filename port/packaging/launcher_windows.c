@@ -1826,13 +1826,50 @@ static void update_install_said(const char *line, void *ctx) {
     }
 }
 
+#define UPDATE_LINE_CAP (64 * 1024)
+
+// Halo Reloaded can inherit the progress pipe and keep it open for its entire
+// session. Wait for PowerShell, then drain only the bytes queued at its exit.
+static void read_update_reports(HANDLE process, HANDLE pipe, char *line,
+                                void (*said)(const char *line, void *ctx), void *ctx) {
+    char chunk[4096];
+    size_t len = 0;
+    for (;;) {
+        // Check for exit before peeking so we never miss the script's final write.
+        DWORD state = WaitForSingleObject(process, 0);
+        DWORD available;
+        if (state == WAIT_FAILED || !PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) return;
+        if (!available && state == WAIT_TIMEOUT) {
+            WaitForSingleObject(process, 25);
+            continue;
+        }
+        while (available) {
+            DWORD count = available < sizeof(chunk) ? available : (DWORD)sizeof(chunk);
+            DWORD got;
+            if (!ReadFile(pipe, chunk, count, &got, NULL) || !got) return;
+            available -= got;
+            for (DWORD i = 0; i < got; ++i) {
+                if (chunk[i] == '\r') continue;
+                if (chunk[i] == '\n') {
+                    line[len] = 0;
+                    said(line, ctx);
+                    len = 0;
+                } else if (len < UPDATE_LINE_CAP - 1) {
+                    line[len++] = chunk[i];
+                }
+            }
+        }
+        if (state == WAIT_OBJECT_0) return;
+    }
+}
+
 // Runs the updater script and waits until it is over. Returns the script's answer: 10 = a newer version
 // was installed, 0 = nothing to do. With `report` the script tells more apart: 11 = the release list could
 // not be read, 12 = a newer version exists but could not be installed, 13 = this copy is a test build,
 // which is never updated, 14 = cancelled; and with `check_only` it installs nothing and answers 20 when a
 // newer version is there to install. `said` is given each line the script prints. `cancel_event` names the
 // event that asks the script to stop, or is NULL. A copy that follows the beta is told so (-Channel beta).
-#define UPDATE_LINE_CAP (64 * 1024)
+// A successful upgrade to Halo Reloaded returns 23.
 static int run_update_script(int force, int report, int check_only, const wchar_t *repair_script,
                              const wchar_t *version, const wchar_t *cancel_event,
                              void (*said)(const char *line, void *ctx), void *ctx) {
@@ -1915,21 +1952,7 @@ static int run_update_script(int force, int report, int check_only, const wchar_
     }
     if (said) {
         CloseHandle(write_pipe);
-        char chunk[4096];
-        size_t len = 0;
-        DWORD got = 0;
-        while (ReadFile(read_pipe, chunk, sizeof(chunk), &got, NULL) && got > 0) {
-            for (DWORD i = 0; i < got; ++i) {
-                if (chunk[i] == '\r') continue;
-                if (chunk[i] == '\n') {
-                    line[len] = 0;
-                    said(line, ctx);
-                    len = 0;
-                } else if (len < UPDATE_LINE_CAP - 1) {
-                    line[len++] = chunk[i];
-                }
-            }
-        }
+        read_update_reports(pi.hProcess, read_pipe, line, said, ctx);
         CloseHandle(read_pipe);
         free(line);
     }
