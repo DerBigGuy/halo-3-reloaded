@@ -47,8 +47,14 @@ extern "C" VkShaderModule vulkan_pack_shader_module(s_vulkan_backend *backend, s
         }
         // Each pack module is one shader with one entry point (DXC names it after the HLSL function).
         const char *entry = 0;
-        for (uint32_t stage = 0; stage < 3 && entry == 0; stage++)
-            entry = vulkan_spirv_entry_point(code, size, stage);
+        const e_shader_pack_spirv_model models[] = {
+            k_shader_pack_spirv_vertex, k_shader_pack_spirv_fragment, k_shader_pack_spirv_compute
+        };
+        for (const auto model : models) {
+            entry = shader_pack_spirv_entry_point(code, size, model);
+            if (entry)
+                break;
+        }
         if (entry == 0) {
             vulkan_log(backend, "vulkan: shader pack module %u has no entry point", module_index);
             return VK_NULL_HANDLE;

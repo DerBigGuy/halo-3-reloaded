@@ -71,6 +71,10 @@
 #include "networking/network_time_since_access.h"
 #include "networking/online/online_url_name_globals.h"
 extern template char *c_static_string<1024>::append_print(const char *format, ...);
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void __cdecl port_write_error(const char *text);
+#endif
+
 struct s_simulation_view_bitmap_header
 {
     s_blf_header header;
@@ -739,6 +743,20 @@ void c_simulation_view::kill_view(e_simulation_view_reason simulation_view_reaso
 {
     if (!is_dead())
     {
+#if !defined(_XBOX) || defined(__clang__)
+        const game_globals_storage *game = tls_game_globals();
+        if (game && game->options.game_mode == 1 &&
+            (m_world->m_world_type == _simulation_world_type_synchronous_authority ||
+                m_world->m_world_type == _simulation_world_type_synchronous_client))
+        {
+            char text[256];
+            csnzprintf(text, sizeof(text),
+                "port: campaign: simulation view lost reason=%d world=%ld channel=%ld establishment=%d map=%d update=%ld network_ms=%lu\n",
+                (int)simulation_view_reason, m_world->m_world_type, m_observer_channel_index, (int)m_establishment_mode,
+                (int)game->options.map_id, m_world->next_update_number, network_time_get());
+            port_write_error(text);
+        }
+#endif
         set_view_establishment(_simulation_view_establishment_none, -1);
         m_death_reason = simulation_view_reason;
         if (m_world->m_world_type == 3 && tls_game_globals()->options.game_mode == 1)

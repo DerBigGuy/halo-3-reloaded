@@ -50,6 +50,9 @@
 #include "cseries/crt_xdk.h"
 #include "multithreading/synchronization_types.h"
 #include "game/game.h"
+#if defined(PORT_MACOS)
+#include "game/game_simulation_types.h"
+#endif
 #include "interface/gui_screens/scoreboard/gui_screen_scoreboard.h"
 #include "interface/user_interface.h"
 #include "interface/user_interface_controller_globals.h"
@@ -183,16 +186,32 @@ struct s_window_manager_render_snapshot
 class window_manager_render_font_cache_lock
 {
 public:
+#if defined(PORT_MACOS)
+    __forceinline explicit window_manager_render_font_cache_lock(bool wait = true)
+#else
     __forceinline window_manager_render_font_cache_lock()
+#endif
     {
         m_state.active = 0;
         if (g_font_cache_globals == 0) {
+#if defined(PORT_MACOS)
+            if (!wait) {
+                if (!internal_critical_section_try_and_enter(37))
+                    return;
+            } else {
+                window_manager_critical_section_enter(37);
+            }
+#else
             window_manager_critical_section_enter(37);
+#endif
             m_state.active = 1;
             g_font_cache_globals = &g_internal_font_cache_globals;
         }
     }
     __forceinline ~window_manager_render_font_cache_lock() { font_cache_unlock(&m_state); }
+#if defined(PORT_MACOS)
+    __forceinline bool acquired() const { return g_font_cache_globals != 0; }
+#endif
 private:
     s_font_cache_thread_state m_state;
 };
@@ -2178,11 +2197,25 @@ void c_window_manager::update(unsigned long current_milliseconds)
             s_last_ui_render_height = cur_ui_h;
         }
 #endif
+#if defined(PORT_MACOS)
+        const game_options &options = tls_game_globals()->options;
+        const bool wait_for_fonts = options.game_mode != 1 || options.game_playback != 0 ||
+            (options.game_simulation != _game_simulation_synchronous_client &&
+             options.game_simulation != _game_simulation_synchronous_server);
+#endif
         for (long window_index = 0; window_index < k_number_of_windows; window_index++)
         {
             for (long screen_index = 0; screen_index < screenCount(screen_stacks, (e_window_index)window_index); screen_index++)
             {
+#if defined(PORT_MACOS)
+                // Metal pipeline compilation can hold the font cache through a texture lock.
+                // Keep the previous widget render data until the next game frame can refresh it.
+                window_manager_render_font_cache_lock font_lock(wait_for_fonts);
+                if (!font_lock.acquired())
+                    continue;
+#else
                 window_manager_render_font_cache_lock font_lock;
+#endif
                 screen_stacks->m_screens[window_index][screen_index]->update_animation(current_milliseconds);
                 screen_stacks->m_screens[window_index][screen_index]->update_render_state(current_milliseconds);
                 c_gui_screen_widget *screen = screen_stacks->m_screens[window_index][screen_index];

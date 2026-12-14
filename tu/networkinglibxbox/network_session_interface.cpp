@@ -55,6 +55,10 @@
 #include "cseries/language_types.h"
 #include "cseries/cseries.h"
 #include "cseries/crt_xdk.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/network_time_access.h"
+extern "C" void port_write_error(const char *text);
+#endif
 #include "scenario/scenario_tag.h"
 #include "networking/network_configuration_types.h"
 #include "cache/cache_file_globals.h"
@@ -3105,8 +3109,16 @@ void network_session_update_properties(c_network_session *session)
       }
       if (remove_player) {
         if (simulation_starting_up() && tls_game_globals()->options.game_mode == 1
-            && (!peer_request || peer_request->a == 0))
+            && (!peer_request || peer_request->a == 0)) {
+#if !defined(_XBOX) || defined(__clang__)
+          char text[160];
+          csnzprintf(text, sizeof(text),
+              "port: campaign: removing local user during startup user=%ld state=%ld add_pending=%d network_ms=%lu\n",
+              user_index, user_state, (int)add_player, network_time_get());
+          port_write_error(text);
+#endif
           network_squad_session_get_matchmaking_tip(3, -1);
+        }
         remove_player_rate_limited(session, user_index);
       } else if (user_state == 1) {
         e_network_join_refuse_reason refuse_reason = _network_join_refuse_reason_player_add_pending;

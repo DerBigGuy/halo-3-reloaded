@@ -296,6 +296,11 @@ static int open_wav(port_audio_sink *sink, const char *path, unsigned channels, 
 
 // ---- the drain ----
 
+int port_audio_stop_requested(void)
+{
+    return __atomic_load_n(&g_stop, __ATOMIC_ACQUIRE);
+}
+
 static void drain_main(void)
 {
     static float buffer[CHUNK_FRAMES * MASTER_CHANNELS];
@@ -303,7 +308,7 @@ static void drain_main(void)
     int recovering = 0;
     unsigned reopen_attempts = 0;
     unsigned long long next_reopen_us = 0;
-    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+    while (!port_audio_stop_requested()) {
         if (g_sink.exact) {
             // a file takes exactly what was rendered
             unsigned n = ring_read(buffer, CHUNK_FRAMES, 0);
@@ -318,6 +323,8 @@ static void drain_main(void)
         // a device (or the clock) takes a chunk every 5.3 ms whether or not the engine kept up
         ring_read(buffer, CHUNK_FRAMES, 1);
         if (!g_sink.write(buffer, CHUNK_FRAMES)) {
+            if (port_audio_stop_requested())
+                break;
             g_sink.close();
             open_null(&g_sink, g_sink.channels);
             __atomic_store_n(&g_sink_name, g_sink.name, __ATOMIC_RELEASE);

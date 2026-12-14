@@ -233,3 +233,168 @@ helper_rect_gs :: proc(locations: u32, allocator := context.allocator) -> []u32 
 	builder_destroy(&b)
 	return words
 }
+
+// Rectangle lists without a geometry stage (MoltenVK has none): the same four corners from a tessellator. The draw is
+// a patch list of three control points (the guest's three vertices run through the translated vertex shader as they
+// do for helper_rect_gs); the tessellation control stage passes them on with every level 1; the evaluation stage
+// (quad domain: one quad, its corners (u, v) = (0,0) (1,0) (0,1) (1,1)) places each corner as A + u (B - A) + v (C - A),
+// where A is the right-angle vertex, the one the longest edge does not touch (helper_rect_gs's vi[0]), and B, C the
+// others, so (1,1) is B - A + C, the mirrored fourth vertex. Position, clip distances and every interpolator are
+// affine in the corner, as in the geometry shader. One module for both stages (two entry points, both "main"), per set
+// of vertex shader outputs.
+helper_rect_tess :: proc(locations: u32, allocator := context.allocator) -> []u32 {
+	b: Builder
+	builder_init(&b, allocator)
+	capability(&b, 1)
+	capability(&b, 3) // Tessellation
+	capability(&b, 32) // ClipDistance
+	emit(&b.memory_model, .MemoryModel, 0, 1)
+	v4 := b.t_vec[4]
+	f := b.t_float
+	i := b.t_int
+	cd_t := type_array(&b, f, SYS_CLIP_PLANES)
+	// stage inputs (the vertex shader's outputs, per control point): the control stage reads them, the evaluation stage
+	// reads what the control stage writes (a separate output set, three control points)
+	in_pos := global_var(&b, .Input, type_array(&b, v4, 32))
+	decorate(&b, in_pos, .BuiltIn, u32(BuiltIn.Position))
+	in_cd := global_var(&b, .Input, type_array(&b, cd_t, 32))
+	decorate(&b, in_cd, .BuiltIn, 3)
+	tcs_pos := global_var(&b, .Output, type_array(&b, v4, 3))
+	decorate(&b, tcs_pos, .BuiltIn, u32(BuiltIn.Position))
+	tcs_cd := global_var(&b, .Output, type_array(&b, cd_t, 3))
+	decorate(&b, tcs_cd, .BuiltIn, 3)
+	invocation := global_var(&b, .Input, i)
+	decorate(&b, invocation, .BuiltIn, 8) // InvocationId
+	outer := global_var(&b, .Output, type_array(&b, f, 4))
+	inner := global_var(&b, .Output, type_array(&b, f, 2))
+	decorate(&b, outer, .BuiltIn, 11); decorate(&b, outer, Decoration(15)) // TessLevelOuter, Patch
+	decorate(&b, inner, .BuiltIn, 12); decorate(&b, inner, Decoration(15)) // TessLevelInner, Patch
+	tcs_interface := make([dynamic]u32, context.temp_allocator)
+	append(&tcs_interface, in_pos, in_cd, tcs_pos, tcs_cd, invocation, outer, inner)
+	// evaluation stage: its own inputs (the control stage's outputs) and outputs
+	te_pos := global_var(&b, .Input, type_array(&b, v4, 32))
+	decorate(&b, te_pos, .BuiltIn, u32(BuiltIn.Position))
+	te_cd := global_var(&b, .Input, type_array(&b, cd_t, 32))
+	decorate(&b, te_cd, .BuiltIn, 3)
+	coord := global_var(&b, .Input, b.t_vec[3])
+	decorate(&b, coord, .BuiltIn, 13) // TessCoord
+	out_pos := global_var(&b, .Output, v4)
+	decorate(&b, out_pos, .BuiltIn, u32(BuiltIn.Position))
+	out_cd := global_var(&b, .Output, cd_t)
+	decorate(&b, out_cd, .BuiltIn, 3)
+	tes_interface := make([dynamic]u32, context.temp_allocator)
+	append(&tes_interface, te_pos, te_cd, coord, out_pos, out_cd)
+	tcs_in, tcs_out, tes_in, tes_out: [32]u32
+	for l in u32(0) ..< 32 {
+		if locations & (1 << l) == 0 {continue}
+		tcs_in[l] = global_var(&b, .Input, type_array(&b, v4, 32))
+		decorate(&b, tcs_in[l], .Location, l)
+		tcs_out[l] = global_var(&b, .Output, type_array(&b, v4, 3))
+		decorate(&b, tcs_out[l], .Location, l)
+		tes_in[l] = global_var(&b, .Input, type_array(&b, v4, 32))
+		decorate(&b, tes_in[l], .Location, l)
+		tes_out[l] = global_var(&b, .Output, v4)
+		decorate(&b, tes_out[l], .Location, l)
+		append(&tcs_interface, tcs_in[l], tcs_out[l])
+		append(&tes_interface, tes_in[l], tes_out[l])
+	}
+	ft := type_get(&b, .TypeFunction, b.t_void)
+	ci :: proc(b: ^Builder, v: i32) -> u32 {return const_i32(b, v)}
+
+	// ---- tessellation control: pass the control point through, every level 1 ----
+	tcs := id(&b)
+	op0(&b, .Function, b.t_void, tcs, 0, ft)
+	label(&b, id(&b))
+	piv4 := type_ptr(&b, .Input, v4)
+	pov4 := type_ptr(&b, .Output, v4)
+	picd := type_ptr(&b, .Input, cd_t)
+	pocd := type_ptr(&b, .Output, cd_t)
+	inv := load(&b, i, invocation)
+	store(&b, access(&b, pov4, tcs_pos, inv), load(&b, v4, access(&b, piv4, in_pos, inv)))
+	store(&b, access(&b, pocd, tcs_cd, inv), load(&b, cd_t, access(&b, picd, in_cd, inv)))
+	for l in u32(0) ..< 32 {
+		if tcs_in[l] == 0 {continue}
+		store(&b, access(&b, pov4, tcs_out[l], inv), load(&b, v4, access(&b, piv4, tcs_in[l], inv)))
+	}
+	pof := type_ptr(&b, .Output, f)
+	one := const_f32(&b, 1)
+	for k in u32(0) ..< 4 {store(&b, access(&b, pof, outer, const_u32(&b, k)), one)}
+	for k in u32(0) ..< 2 {store(&b, access(&b, pof, inner, const_u32(&b, k)), one)}
+	op0(&b, .Return)
+	op0(&b, .FunctionEnd)
+
+	// ---- tessellation evaluation: the four corners ----
+	tes := id(&b)
+	op0(&b, .Function, b.t_void, tes, 0, ft)
+	label(&b, id(&b))
+	edge: [3]u32 // squared edge lengths: [0] 12, [1] 20, [2] 01
+	for k in 0 ..< 3 {
+		p0 := load(&b, v4, access(&b, piv4, te_pos, ci(&b, i32((1 + k) % 3))))
+		p1 := load(&b, v4, access(&b, piv4, te_pos, ci(&b, i32((2 + k) % 3))))
+		dx := arith(&b, .FSub, f, extract(&b, f, p1, 0), extract(&b, f, p0, 0))
+		dy := arith(&b, .FSub, f, extract(&b, f, p1, 1), extract(&b, f, p0, 1))
+		edge[k] = arith(&b, .FAdd, f, arith(&b, .FMul, f, dx, dx), arith(&b, .FMul, f, dy, dy))
+	}
+	gt :: proc(b: ^Builder, x, y: u32) -> u32 {return op1(b, .FOrdGreaterThan, b.t_bool, x, y)}
+	first := select(&b, i, op1(&b, .LogicalAnd, b.t_bool, gt(&b, edge[0], edge[1]), gt(&b, edge[0], edge[2])), ci(&b, 0),
+		select(&b, i, gt(&b, edge[1], edge[2]), ci(&b, 1), ci(&b, 2)))
+	vi: [3]u32
+	vi[0] = first
+	for k in 1 ..< 3 {
+		n := op1(&b, .IAdd, i, first, ci(&b, i32(k)))
+		vi[k] = select(&b, i, op1(&b, .SLessThan, b.t_bool, n, ci(&b, 3)), n, op1(&b, .ISub, i, n, ci(&b, 3)))
+	}
+	tc := load(&b, b.t_vec[3], coord)
+	u := extract(&b, f, tc, 0)
+	v := extract(&b, f, tc, 1)
+	// A + u (B - A) + v (C - A) for a vec4
+	corner4 :: proc(b: ^Builder, t: u32, a, c, d, u, v: u32) -> u32 {
+		ab := op1(b, .VectorTimesScalar, t, arith(b, .FSub, t, c, a), u)
+		ac := op1(b, .VectorTimesScalar, t, arith(b, .FSub, t, d, a), v)
+		return arith(b, .FAdd, t, a, arith(b, .FAdd, t, ab, ac))
+	}
+	for l in u32(0) ..< 32 {
+		if tes_in[l] == 0 {continue}
+		a := load(&b, v4, access(&b, piv4, tes_in[l], vi[0]))
+		c := load(&b, v4, access(&b, piv4, tes_in[l], vi[1]))
+		d := load(&b, v4, access(&b, piv4, tes_in[l], vi[2]))
+		store(&b, tes_out[l], corner4(&b, v4, a, c, d, u, v))
+	}
+	{
+		a := load(&b, v4, access(&b, piv4, te_pos, vi[0]))
+		c := load(&b, v4, access(&b, piv4, te_pos, vi[1]))
+		d := load(&b, v4, access(&b, piv4, te_pos, vi[2]))
+		store(&b, out_pos, corner4(&b, v4, a, c, d, u, v))
+		pf := type_ptr(&b, .Input, f)
+		po := type_ptr(&b, .Output, f)
+		for k in u32(0) ..< SYS_CLIP_PLANES {
+			ca := load(&b, f, access(&b, pf, te_cd, vi[0], const_u32(&b, k)))
+			cc := load(&b, f, access(&b, pf, te_cd, vi[1], const_u32(&b, k)))
+			cdd := load(&b, f, access(&b, pf, te_cd, vi[2], const_u32(&b, k)))
+			ab := arith(&b, .FMul, f, arith(&b, .FSub, f, cc, ca), u)
+			ac := arith(&b, .FMul, f, arith(&b, .FSub, f, cdd, ca), v)
+			store(&b, access(&b, po, out_cd, const_u32(&b, k)), arith(&b, .FAdd, f, ca, arith(&b, .FAdd, f, ab, ac)))
+		}
+	}
+	op0(&b, .Return)
+	op0(&b, .FunctionEnd)
+
+	ep := str_words("main")
+	head := make([dynamic]u32, context.temp_allocator)
+	append(&head, 1, tcs) // TessellationControl
+	append(&head, ..ep[:])
+	append(&head, ..tcs_interface[:])
+	emitv(&b.entry_points, .EntryPoint, {}, head[:])
+	head2 := make([dynamic]u32, context.temp_allocator)
+	append(&head2, 2, tes) // TessellationEvaluation
+	append(&head2, ..ep[:])
+	append(&head2, ..tes_interface[:])
+	emitv(&b.entry_points, .EntryPoint, {}, head2[:])
+	emit(&b.exec_modes, .ExecutionMode, tcs, 26, 3) // OutputVertices 3
+	emit(&b.exec_modes, .ExecutionMode, tes, 24) // Quads
+	emit(&b.exec_modes, .ExecutionMode, tes, 1) // SpacingEqual
+	emit(&b.exec_modes, .ExecutionMode, tes, 4) // VertexOrderCw
+	words := builder_finish(&b, allocator)
+	builder_destroy(&b)
+	return words
+}

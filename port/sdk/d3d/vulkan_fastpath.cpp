@@ -292,7 +292,11 @@ s_gpu_fp_buffer *gpu_fp_create_upload_storage_buffer(s_gpu_fastpath *fp, uint64_
 
 void gpu_fp_destroy_buffer(s_gpu_fastpath *fp, s_gpu_fp_buffer *buffer)
 {
+#ifdef __APPLE__
+    vulkan_buffer_retire(vk_of(fp), reinterpret_cast<s_vulkan_buffer *>(buffer)); // see op_buffer_destroy
+#else
     vulkan_buffer_destroy(vk_of(fp), reinterpret_cast<s_vulkan_buffer *>(buffer));
+#endif
 }
 
 void gpu_fp_color_snapshot_sampleable(s_gpu_fastpath *fp, s_gpu_image *image)

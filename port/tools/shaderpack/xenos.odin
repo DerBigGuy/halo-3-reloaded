@@ -201,7 +201,8 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 	rect_table: [dynamic]u8
 	for mask in rect_masks {
 		put32(&rect_table, mask)
-		put32(&rect_table, u32(add_module(&modules, &by_hash, xenos.helper_rect_gs(mask))))
+		rect_words := opts.xenos_rect_tess ? xenos.helper_rect_tess(mask) : xenos.helper_rect_gs(mask)
+		put32(&rect_table, u32(add_module(&modules, &by_hash, rect_words)))
 	}
 
 	// optimize unique SPIR-V modules offline with spirv-opt --target-env=vulkan1.3 -O (preserving SpecId 0 and module indices)

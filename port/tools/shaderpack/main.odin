@@ -149,6 +149,7 @@ Options :: struct {
 	xenos_abi: u32, // --xenos-abi 5|6
 	xenos_modules: string, // --xenos-modules DIR: also write each unique module as DIR/<index>.spv (spirv-val)
 	xenos_no_opt: bool, // --no-opt: skip spirv-opt -O on --xenos modules
+	xenos_rect_tess: bool, // --rect-tess: rectangle lists through tessellation (hosts without geometry shaders, MoltenVK)
 	dxil:      bool, // --dxil: the version 4 pack, the retail microcode translated to HLSL and compiled to DXIL (dxil.odin)
 	dxil_work: string, // --dxil-work DIR
 	out_given: bool,
@@ -192,6 +193,7 @@ main :: proc() {
 			opts.xenos = true
 		case "--xenos-modules": opts.xenos_modules = value(args, &i)
 		case "--no-opt": opts.xenos_no_opt = true
+		case "--rect-tess": opts.xenos_rect_tess = true
 		case "--dxil": opts.dxil = true
 		case "--dxil-work": opts.dxil_work = value(args, &i)
 		case "--progress": opts.progress = true

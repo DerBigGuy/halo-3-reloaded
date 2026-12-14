@@ -3,7 +3,8 @@
 #define PORT_AUDIO_HOST_H
 
 // A sink takes interleaved float frames of `channels` channels. write blocks until the device has room (that is the
-// pacing) and returns 0 if the device failed. exact: a file, which takes only rendered frames (no padding).
+// pacing) and returns 0 if the device failed or shutdown interrupted it. exact: a file, which takes only rendered
+// frames (no padding).
 typedef struct port_audio_sink {
     const char *name;
     unsigned channels;
@@ -14,6 +15,9 @@ typedef struct port_audio_sink {
 
 // Opens a device sink: the backend named (`forced`: "pulse", "alsa", "pipe", "wasapi", "winmm"), or the first that works.
 int port_audio_host_open(const char *forced, unsigned channels, port_audio_sink *sink);
+
+// Device sinks can poll this from a blocking write so the drain can be joined before the sink is closed.
+int port_audio_stop_requested(void);
 
 void port_audio_host_thread_start(void (*main)(void));
 void port_audio_host_thread_join(void);

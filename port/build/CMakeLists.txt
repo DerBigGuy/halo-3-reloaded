@@ -172,9 +172,9 @@ target_include_directories(halo3_game PRIVATE ${halo3_includes})
 target_include_directories(halo3_game SYSTEM PRIVATE ${halo3_system_includes})
 
 # The port's own code (port/sdk): host code for the toolchain's target, never the Xbox SDK headers. A file named
-# *_windows.c or *_linux.c builds for that target only; any other .c builds for both.
+# *_windows.c, *_linux.c or *_macos.c builds only for its own platform.
 file(GLOB halo3_runtime_sources CONFIGURE_DEPENDS "${HALO3_PORT}/sdk/*/*.c")
-list(FILTER halo3_runtime_sources EXCLUDE REGEX "_(windows|linux)\\.c$")
+list(FILTER halo3_runtime_sources EXCLUDE REGEX "_(windows|linux|macos)\\.c$")
 file(GLOB halo3_runtime_target_sources CONFIGURE_DEPENDS "${HALO3_PORT}/sdk/*/*_${HALO3_PORT_TARGET}.c")
 list(APPEND halo3_runtime_sources ${halo3_runtime_target_sources})
 add_library(halo3_runtime OBJECT ${halo3_runtime_sources})

@@ -26,8 +26,8 @@ Chat with other players, find games and get help on our **[Discord](https://disc
 
 ### What you need
 
-- **Windows 10 or 11** (64-bit), or **64-bit Linux**
-- **A graphics card that supports Vulkan 1.3**. Most cards from the last several years do. Update your graphics drivers first.
+- **Windows 10 or 11** (64-bit), **64-bit Linux**, or **macOS 14.4 or later**
+- **A graphics card that supports Vulkan 1.3** on Windows or Linux. The Mac app includes MoltenVK for rendering through Metal.
 - **Your Halo 3 disc image**: a `.iso` file, or a folder with the disc's files in it
 - **About 12 GB** of free space
 - *Optional:* the **Halo 3: ODST Disc 2** `.iso`. It adds the 13 extra multiplayer maps, which many online playlists need.
@@ -58,6 +58,12 @@ On a new Windows setup, the launcher extracts your ISO to `data\disc` beside `Ha
 3. Open it and choose your Halo 3 `.iso`, the same as on Windows.
 
 The AppImage updates itself too. A Flatpak and a plain `.tar.gz` are also on the [release page](https://github.com/madebyjordan/halo-3-reloaded/releases/latest). Linux needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11, Fedora 32 or later).
+
+### Install on macOS
+
+Build the Mac app or disk image using the [macOS build instructions](port/build/macos/README-macos.md).
+If you built a disk image, open it and drag **Halo 3** into Applications. Open the app, choose your retail ISO or extracted disc folder in **Game Setup**, then click **Set Up and Play**. You can add ODST Disc 2 from the same window.
+Your saves and prepared game data are in `~/Library/Application Support/Halo 3 macOS`.
 
 ### Check for updates
 

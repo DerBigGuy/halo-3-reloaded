@@ -1,0 +1,2 @@
+# The host entry calls the game's main() on the game thread.
+main __real_main

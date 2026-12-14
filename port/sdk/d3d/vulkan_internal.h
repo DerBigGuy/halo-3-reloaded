@@ -430,6 +430,9 @@ struct s_vulkan_backend {
     uint32_t deferred_uploads;  /* uploads recorded into a frame's upload command buffer instead (no CPU stall) */
 
     struct s_vulkan_pooled_buffer buffer_pool[VULKAN_BUFFER_POOL_CAPACITY]; /* oldest first */
+    struct s_vulkan_retire_list buffer_graveyard; /* macOS: retired buffers awaiting a batched GPU idle before destruction */
+    uint32_t buffer_graveyard_frames;
+    uint64_t buffer_graveyard_bytes;
     uint32_t buffer_pool_count;
     uint32_t buffer_pool_bytes;
     uint32_t buffers_reused;    /* vulkan_buffer_create calls served from the pool (HALO3_FRAME_STATS) */

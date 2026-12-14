@@ -50,6 +50,11 @@
 #include "networking/messages/network_message_queue.h"
 #include "networking/delivery/network_link.h"
 #include "networking/logic/network_join.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cseries/cseries.h"
+#include "networking/network_time_access.h"
+extern "C" void port_write_error(const char *text);
+#endif
 class c_network_session;
 // @address 0x3f1a60 ?established@c_network_channel@@QBA_NXZ
 // @address 0x40e148 ?handle_join_abort@c_network_message_handler@@AAAXPBUtransport_address@@PBUs_network_message_join_abort@@@Z
@@ -501,7 +506,19 @@ void c_network_message_handler::handle_out_of_band_message(
         c_network_channel *channel = c_network_link::get_associated_channel(address);
         const s_network_message_connect_closed *message = (const s_network_message_connect_closed *)message_storage;
         if (channel && !channel->closed() && channel->m_identifier == message->remote_identifier)
+        {
+#if !defined(_XBOX) || defined(__clang__)
+            if (channel->simulation_attached())
+            {
+                char text[160];
+                csnzprintf(text, sizeof(text),
+                    "port: simulation channel: remote close reason=%d id=%lu peer_id=%lu network_ms=%lu\n",
+                    (int)message->closure_reason, message->remote_identifier, message->identifier, network_time_get());
+                port_write_error(text);
+            }
+#endif
             channel->close(_network_channel_closure_reason_remote_closure);
+        }
         break;
     }
     default:

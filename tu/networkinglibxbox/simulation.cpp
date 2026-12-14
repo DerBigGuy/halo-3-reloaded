@@ -97,6 +97,9 @@
 #include "networking/network_time_access.h"
 #include "cseries/cseries.h"
 #include "game/game_simulation_predicates.h"
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_write_error(const char *text);
+#endif
 class c_async_double_buffer;
 class c_simulation_watcher;
 class c_simulation_type_collection;
@@ -516,6 +519,28 @@ c_simulation_view *simulation_get_remote_view_by_channel(c_network_channel *chan
     return view;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+bool simulation_campaign_starting_on_channel(c_network_channel *channel)
+{
+    const game_globals_storage *game = tls_game_globals();
+    if (!game || game->options.game_mode != 1 || simulation_aborted())
+        return false;
+
+    const c_simulation_view *view = simulation_get_remote_view_by_channel(channel);
+    if (!view || view->is_dead())
+        return false;
+
+    const c_simulation_world *world = view->get_world();
+    const e_simulation_world_type type = world->get_world_type();
+    if (type != _simulation_world_type_synchronous_authority && type != _simulation_world_type_synchronous_client)
+        return false;
+
+    // Initial updates can arrive before the other peer finishes loading the first scene.
+    return world->is_joining() ||
+        (world->is_active() && world->get_next_update_number() <= game->options.game_tick_rate);
+}
+#endif
+
 // The distributed-view storage network_memory owns (the vtable members its constructors set).
 
 
@@ -907,6 +932,19 @@ void simulation_abort_immediate(e_simulation_abort_reason reason)
         g_simulation_globals.abort_reason = reason;
         g_simulation_globals.abort_time = network_time_get();
         c_simulation_world *world = (c_simulation_world *)g_simulation_globals.world;
+#if !defined(_XBOX) || defined(__clang__)
+        const game_globals_storage *game = tls_game_globals();
+        if (game && game->options.game_mode == 1 &&
+            (world->m_world_type == _simulation_world_type_synchronous_authority ||
+                world->m_world_type == _simulation_world_type_synchronous_client)) {
+            char text[256];
+            csnzprintf(text, sizeof(text),
+                "port: campaign: simulation abort reason=%d world=%ld state=%d map=%d update=%ld network_ms=%lu\n",
+                (int)reason, world->m_world_type, (int)world->m_world_state, (int)game->options.map_id,
+                world->next_update_number, g_simulation_globals.abort_time);
+            port_write_error(text);
+        }
+#endif
         if (world->m_world_state != _simulation_world_state_dead) {
             world->disconnect();
             world->change_state_internal(_simulation_world_state_dead);

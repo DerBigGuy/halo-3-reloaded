@@ -30,6 +30,11 @@
 #include "networking/session/network_session_parameter_observer.h"
 #include "networking/messages/network_message_gateway.h"
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "cseries/cseries.h"
+extern "C" void port_write_error(const char *text);
+#endif
+
 namespace {
 static __forceinline unsigned long network_channel_time_get()
 {
@@ -146,6 +151,18 @@ void c_network_channel::establish(unsigned long remote_channel_identifier)
 
 void c_network_channel::close(e_network_channel_closure_reason closure_reason)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (simulation_attached() && !closed())
+    {
+        unsigned long now = network_channel_time_get();
+        char text[192];
+        csnzprintf(text, sizeof(text),
+            "port: simulation channel: close reason=%d id=%lu peer_id=%lu last_receive_ms=%lu network_ms=%lu\n",
+            (int)closure_reason, get_identifier(), get_remote_identifier(),
+            now - last_activity_time(_network_channel_activity_receive_packet), now);
+        port_write_error(text);
+    }
+#endif
     if (connected() && closure_reason != _network_channel_closure_reason_connect_reinitiate)
     {
         s_network_message_connect_closed message;

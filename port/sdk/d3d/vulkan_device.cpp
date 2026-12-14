@@ -30,6 +30,10 @@ extern "C" int PORT_MS_ABI QueryPerformanceFrequency(long long *frequency);
 extern "C" uint32_t PORT_MS_ABI GetCurrentThreadId(void);
 extern "C" void PORT_MS_ABI Sleep(uint32_t milliseconds);
 extern "C" PORT_MS_ABI unsigned int port_config_anisotropy(void);
+#if defined(__APPLE__)
+extern "C" bool PORT_MS_ABI port_campaign_can_service_network();
+extern "C" void PORT_MS_ABI port_campaign_service_network();
+#endif
 
 static_assert(sizeof(void *) != 8 || sizeof(s_xenos_texture_desc) == 28, "ABI size mismatch");
 static_assert(sizeof(void *) != 8 || (sizeof(s_port_d3d_texture_source) == 72 &&
@@ -550,6 +554,7 @@ s_gpu_buffer *storage_buffer_of(const s_port_vk_storage *storage, uint32_t *out_
 // A version 3 pack (translated Xenos microcode) is open: draws, memexport and tessellation take the "shader pack
 // version 3" path below instead of the DX11 shaders'.
 bool g_xenos;
+bool g_xe_rect_tess; // the selected shader pack supplies control and evaluation stages for rectangles
 bool xenos_startup();
 void xenos_shutdown();
 // pipeline libraries and their prewarm (shader pack version 3)
@@ -1035,7 +1040,7 @@ void record_enqueue_request(s_record_request *r)
     port_gpu_monitor_broadcast(g_record.monitor);
 }
 
-template<class F> void record_sync(const F &f)
+template<class F> void record_sync(const F &f, [[maybe_unused]] bool service_campaign = false)
 {
     auto cmd = record_command(f);
     if (record_owner()) return record_wait(record_publish(cmd), "drain");
@@ -1044,7 +1049,20 @@ template<class F> void record_sync(const F &f)
     port_gpu_monitor_lock(g_record.monitor);
     s_record_request r = {cmd, record_head(), nullptr, false};
     record_enqueue_request(&r);
-    while (!r.done) port_gpu_monitor_wait(g_record.monitor);
+    while (!r.done) {
+#if defined(__APPLE__)
+        if (service_campaign) {
+            port_gpu_monitor_wait_for(g_record.monitor, 32);
+            if (!r.done) {
+                port_gpu_monitor_unlock(g_record.monitor);
+                port_campaign_service_network();
+                port_gpu_monitor_lock(g_record.monitor);
+            }
+            continue;
+        }
+#endif
+        port_gpu_monitor_wait(g_record.monitor);
+    }
     port_gpu_monitor_unlock(g_record.monitor);
 }
 
@@ -6087,7 +6105,7 @@ void desired_swapchain_extent(uint32_t *out_w, uint32_t *out_h, unsigned long *o
     *out_h = sh != 0u ? sh : 1u;
 }
 
-void create_swapchain()
+gpu_result create_swapchain(bool allow_offscreen = true)
 {
     g_swapchain_revision = port_config_revision();
     const uint32_t fifo = swapchain_fifo();
@@ -6099,8 +6117,10 @@ void create_swapchain()
         device_log_text("swapchain creation failed: ");
         port_write_error(gpu_result_string(result));
         port_write_error("\n");
-        g_window = 0;
+        if (allow_offscreen)
+            g_window = 0;
     }
+    return result;
 }
 
 // ---- the persistent pipeline cache ----
@@ -6237,15 +6257,50 @@ const char *module_format_name(uint32_t format)
          : format == SHADER_PACK_MODULE_FORMAT_SPIRV ? "SPIR-V" : "unknown";
 }
 
+const char *xe_rectangle_pack_error(s_shader_pack *pack, const s_gpu_caps &caps, bool &rect_tess)
+{
+    const e_shader_pack_rect_stages stages = shader_pack_xenos_rect_stages(pack);
+    if (stages == k_shader_pack_rect_invalid)
+        return "rectangle modules have invalid or inconsistent SPIR-V stages; rebuild the shader pack";
+    if (!caps.geometry && !caps.tessellation)
+        return 0; // The renderer can run on this device with rectangle lists disabled.
+    if (stages == k_shader_pack_rect_geometry && !caps.geometry)
+        return "rectangle modules require geometry shaders; rebuild the shader pack with --rect-tess";
+    if (stages == k_shader_pack_rect_tessellation && !caps.tessellation)
+        return "rectangle modules require tessellation shaders; rebuild the shader pack without --rect-tess";
+    rect_tess = stages == k_shader_pack_rect_tessellation;
+    return 0;
+}
+
+bool desktop_window_required()
+{
+#ifdef __APPLE__
+    const char *app = getenv("HALO3_MAC_APP");
+    const char *window = getenv("HALO3_WINDOW");
+    const char *headless = getenv("HALO3_HEADLESS");
+    return app && strcmp(app, "1") == 0 && window && strcmp(window, "1") == 0 &&
+           (!headless || strcmp(headless, "1") != 0);
+#else
+    return false;
+#endif
+}
+
 int fail(const char *what, const char *why)
 {
     log_text("");
     port_write_error(what);
     port_write_error(": ");
     port_write_error(why);
-    port_write_error("; staying on the null device\n");
+    const bool desktop = desktop_window_required();
+    port_write_error(desktop ? "\n" : "; staying on the null device\n");
     port_vulkan_device_shutdown();
     __atomic_store_n(&g_started, -1, __ATOMIC_RELEASE);
+#ifdef __APPLE__
+    if (desktop) {
+        port_macos_show_renderer_error(what, why);
+        port_exit(1);
+    }
+#endif
     return 0;
 }
 
@@ -6549,7 +6604,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     const uint32_t kind_count = gpu_backend_candidates(gpu_renderer_requested(), kinds);
     if (kind_count == 0) {
         g_log_name = "renderer";
-        return fail("HALO3_RENDERER", "no renderer can start (see above)");
+        return fail("HALO3_RENDERER", "no renderer is available");
     }
     g_log_name = gpu_backend_name(kinds[0]);
     const char *window = getenv("HALO3_WINDOW");
@@ -6562,8 +6617,11 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         else
             log_text("HALO3_RES is not WxH; using the back buffer size\n");
     }
+    const bool desktop = desktop_window_required();
     g_window = window != 0 && window[0] == '1' && window[1] == '\0';
     if (g_window && !port_window_open("Halo 3 Reloaded", g_window_width, g_window_height)) {
+        if (desktop)
+            return fail("Game window", "macOS could not open the game window");
         log_text("no window (see above); rendering offscreen\n");
         g_window = 0;
     }
@@ -6733,6 +6791,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 continue;
             }
             s_gpu_fastpath *vk = gpu_fp_from_device(g_gpu);
+            bool rect_tess = false;
             if (g_gpu->caps.shader_module_format != shader_pack_module_format(g_pack)) {
                 log_text("the shader pack holds ");
                 port_write_error(module_format_name(shader_pack_module_format(g_pack)));
@@ -6740,6 +6799,13 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 port_write_error(module_format_name(g_gpu->caps.shader_module_format));
                 port_write_error(" (HALO3_SHADER_PACK or HALO3_SHADER_PACK_DXIL)\n");
                 why = "the shader pack is for another renderer";
+            } else if (const char *rect_error = xe_rectangle_pack_error(g_pack, g_gpu->caps, rect_tess)) {
+                why = rect_error;
+                what = "shader pack";
+                if (discover_abi6 && attempt == 0) {
+                    log_text(rect_error);
+                    port_write_error("\n");
+                }
             } else if (abi6 && !gpu_fp_supports_xenos_abi6(vk)) {
                 why = "the device lacks ABI 6 buffer address or descriptor indexing support";
             } else {
@@ -6748,6 +6814,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                               xe_v6_allocate_arenas(vk))) {
                     g_vk = vk;
                     g_xe_abi6 = abi6;
+                    g_xe_rect_tess = rect_tess;
                     break;
                 }
                 why = "the device could not create the ABI 6 Xenos layout";
@@ -6837,10 +6904,14 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
         const gpu_result surface = gpu_surface_create(g_gpu, (uint32_t)port_window_system(), port_window_native_display(),
                                                       (uintptr_t)port_window_native_window());
         if (surface != k_gpu_ok) {
+            if (desktop)
+                return fail("Window surface", gpu_result_string(surface));
             log_text("window surface creation failed; rendering offscreen\n");
             g_window = 0;
         } else {
-            create_swapchain();
+            const gpu_result swapchain = create_swapchain(!desktop);
+            if (desktop && swapchain != k_gpu_ok)
+                return fail("Display buffers", gpu_result_string(swapchain));
         }
     }
 
@@ -7026,6 +7097,7 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     g_gpu = 0;
     g_vk = 0;
     g_xe_abi6 = false;
+    g_xe_rect_tess = false;
     g_active_query = 0;
     g_pipelines.release();
     g_compute_pipelines.release();
@@ -8030,10 +8102,15 @@ void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
     if (record_remote()) {
         resource_touch_changed();
         record_drop_export_hints();
-        return record_dispatch([=] {
+        const auto invalidate = [=] {
             port_vk_memory_streamed(base, size);
             record_finish_export_invalidation();
-        });
+        };
+#if defined(__APPLE__)
+        if (!record_owner() && port_campaign_can_service_network())
+            return record_sync(invalidate, true);
+#endif
+        return record_dispatch(invalidate);
     }
     if (g_started <= 0 || base == 0 || size == 0)
         return;
@@ -11500,12 +11577,12 @@ struct s_xe_pipeline_key {
 };
 enum e_xe_pipeline_kind {
     k_xe_pipeline_vertex = 0,       // VS (+ FS)
-    k_xe_pipeline_rectangles = 1,   // VS + rectangle-list GS (+ FS); extra: the GS module
+    k_xe_pipeline_rectangles = 1,   // VS + rectangle helper stages (+ FS); extra: the helper module
     k_xe_pipeline_tessellated = 2,  // helper VS + helper TCS + translated TES (+ FS)
     k_xe_pipeline_points = 3,       // VS + the pack's point-sprite GS (+ FS); extra: the GS module (caps.point_sprites 0)
 };
 // The kinds with a geometry stage (`extra`, the module).
-inline bool xe_kind_has_geometry(uint32_t kind)
+inline bool xe_kind_has_extra_shader(uint32_t kind)
 {
     return kind == k_xe_pipeline_rectangles || kind == k_xe_pipeline_points;
 }
@@ -12200,7 +12277,7 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
     xe_rows_of_module(vs->module_index, memo.rows);
     if (ps != 0)
         xe_rows_of_module(ps->module_index, memo.rows);
-    if (xe_kind_has_geometry(kind))
+    if (xe_kind_has_extra_shader(kind))
         xe_rows_of_module(extra, memo.rows);
     if (kind == k_xe_pipeline_tessellated)
         for (uint32_t helper = 0; helper < 2; helper++)
@@ -12301,7 +12378,9 @@ bool xenos_startup()
         log_text("the device has no clip distances: the Xenos shader pack cannot be used\n");
         return false;
     }
-    if (!caps.geometry)
+    if (g_xe_rect_tess)
+        log_text("rectangle lists are drawn through the tessellator (shader pack built with --rect-tess)\n");
+    else if (!caps.geometry)
         log_text("no geometry shaders: rectangle lists are skipped with the Xenos shader pack\n");
     if (!caps.tessellation)
         log_text("no tessellation shaders: tessellated water is skipped with the Xenos shader pack\n");
@@ -15271,15 +15350,20 @@ gpu_pipeline_handle xe_library_build(const s_xe_library &library)
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(tess_vs), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_eval, xe_module(vs), 0 };
+        } else if (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) {
+            stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(vs), 0 };
+            stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_control, xe_module(extra), 0 };
+            stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_tess_eval, xe_module(extra), 0 };
         } else {
             stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_vertex, xe_module(vs), 0 };
-            if (xe_kind_has_geometry(kind))
+            if (xe_kind_has_extra_shader(kind))
                 stages[n++] = s_gpu_shader_stage{ (uint32_t)k_gpu_stage_geometry, xe_module(extra), 0 };
         }
         s_gpu_graphics_state state = {};
         state.polygon_mode = library.key[3];
-        return gpu_pipeline_library_pre_rasterization(g_gpu, stages, n, g_xe_layout, &state,
-                                                      kind == k_xe_pipeline_tessellated ? 3u : 0u);
+        return gpu_pipeline_library_pre_rasterization(
+            g_gpu, stages, n, g_xe_layout, &state,
+            kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) ? 3u : 0u);
     }
     case k_xe_part_fragment_shader: {
         gpu_shader module = GPU_NULL_HANDLE;
@@ -15670,10 +15754,10 @@ void xe_prewarm_shader(uint32_t xenos)
 void xe_pipeline_parts(uint32_t kind, uint32_t vs, uint32_t ps, uint32_t extra, const s_gpu_graphics_state &state,
                        s_xe_library *parts[4])
 {
-    const uint32_t patch = kind == k_xe_pipeline_tessellated ? 3u : 0u;
+    const uint32_t patch = kind == k_xe_pipeline_tessellated || (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) ? 3u : 0u;
     parts[0] = xe_library(k_xe_part_vertex_input, patch != 0 ? (uint32_t)k_gpu_topology_patch_list : state.topology,
                           state.primitive_restart, patch, 0);
-    parts[1] = xe_library(k_xe_part_pre_rasterization, kind, vs, xe_kind_has_geometry(kind) ? extra : 0u,
+    parts[1] = xe_library(k_xe_part_pre_rasterization, kind, vs, xe_kind_has_extra_shader(kind) ? extra : 0u,
                           state.polygon_mode);
     parts[2] = xe_library(k_xe_part_fragment_shader, ps,
                           ps != SHADER_PACK_NOT_FOUND && state.fragcoord_offset[0] != 0 ? 1u : 0u, 0, 0);
@@ -15753,9 +15837,13 @@ s_gpu_pipeline *xe_pipeline_monolithic(uint32_t kind, uint32_t vs, uint32_t ps, 
         stages[n++] = { k_gpu_stage_vertex, xe_module(tess_vs), 0 };
         stages[n++] = { k_gpu_stage_tess_control, xe_module(tess_tcs), 0 };
         stages[n++] = { k_gpu_stage_tess_eval, xe_module(vs), 0 };
+    } else if (kind == k_xe_pipeline_rectangles && g_xe_rect_tess) {
+        stages[n++] = { k_gpu_stage_vertex, xe_module(vs), 0 };
+        stages[n++] = { k_gpu_stage_tess_control, xe_module(extra), 0 };
+        stages[n++] = { k_gpu_stage_tess_eval, xe_module(extra), 0 };
     } else {
         stages[n++] = { k_gpu_stage_vertex, xe_module(vs), 0 };
-        if (xe_kind_has_geometry(kind))
+        if (xe_kind_has_extra_shader(kind))
             stages[n++] = { k_gpu_stage_geometry, xe_module(extra), 0 };
     }
     if (ps != SHADER_PACK_NOT_FOUND)
@@ -15841,10 +15929,14 @@ bool xe_replay_shaders(const s_xe_pipeline_key &key, s_shader_pack_xenos *vs, s_
     } else if (vs->model != k_shader_pack_xenos_vertex) {
         return false;
     }
-    if (xe_kind_has_geometry(key.kind)) {
+    if (xe_kind_has_extra_shader(key.kind)) {
         const uint32_t module = key.kind == k_xe_pipeline_rectangles ? shader_pack_xenos_rect_gs(g_pack, vs->vs_outputs)
                                                                      : shader_pack_xenos_point_gs(g_pack);
-        if (!caps.geometry || module == SHADER_PACK_NOT_FOUND || module != key.extra)
+        const bool host_stage = caps.geometry || (key.kind == k_xe_pipeline_rectangles && g_xe_rect_tess);
+        if (!host_stage || module == SHADER_PACK_NOT_FOUND || module != key.extra)
+            return false;
+        if (key.kind == k_xe_pipeline_rectangles &&
+            state.topology != (g_xe_rect_tess ? k_gpu_topology_patch_list : k_gpu_topology_triangle_list))
             return false;
     }
     return key.pixel == SHADER_PACK_NOT_FOUND ||
@@ -15969,7 +16061,7 @@ void xe_queue_portable_seed()
             if (key.pixel == SHADER_PACK_NOT_FOUND)
                 continue;
         }
-        if (xe_kind_has_geometry(key.kind))
+        if (xe_kind_has_extra_shader(key.kind))
             key.extra = key.kind == k_xe_pipeline_rectangles ? shader_pack_xenos_rect_gs(g_pack, vs.vs_outputs)
                                                              : shader_pack_xenos_point_gs(g_pack);
         memcpy(&key.state, states + e.state * sizeof(key.state), sizeof(key.state));
@@ -15991,8 +16083,8 @@ void xe_key_cache_load()
     if (file == 0)
         return;
     const char *pack = getenv("HALO3_SHADER_PACK");
-    char beside_pack[PORT_STORAGE_PATH], beside_exe[PORT_STORAGE_PATH], exe[PORT_STORAGE_PATH];
-    beside_pack[0] = beside_exe[0] = '\0';
+    char beside_pack[PORT_STORAGE_PATH], beside_exe[PORT_STORAGE_PATH], bundle_resources[PORT_STORAGE_PATH], exe[PORT_STORAGE_PATH];
+    beside_pack[0] = beside_exe[0] = bundle_resources[0] = '\0';
     if (pack != 0 && *pack != '\0') {
         const char *name = pack;
         for (const char *c = pack; *c != '\0'; c++)
@@ -16004,10 +16096,17 @@ void xe_key_cache_load()
             memcpy(beside_pack + prefix, shipped, key_name_bytes);
         }
     }
-    if (port_host_executable_directory(exe, sizeof(exe)) &&
-        strlen(exe) + 1 + key_name_bytes <= sizeof(beside_exe))
-        snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, shipped);
-    const char *paths[] = { beside_pack, beside_exe, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
+    if (port_host_executable_directory(exe, sizeof(exe))) {
+        const size_t exe_bytes = strlen(exe);
+        if (exe_bytes + 1 + key_name_bytes <= sizeof(beside_exe))
+            snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, shipped);
+#ifdef __APPLE__
+        constexpr char bundle_suffix[] = "/../Resources/";
+        if (exe_bytes + sizeof(bundle_suffix) - 1 + key_name_bytes <= sizeof(bundle_resources))
+            snprintf(bundle_resources, sizeof(bundle_resources), "%s%s%s", exe, bundle_suffix, shipped);
+#endif
+    }
+    const char *paths[] = { beside_pack, beside_exe, bundle_resources, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
                             g_xe_abi6 ? "" : "shaders/pipeline_keys.bin", g_xe_abi6 ? "" : "port/data/pipeline_keys.bin" };
     for (const char *path : paths) {
         uint32_t size = 0;
@@ -16859,10 +16958,12 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     case PORT_VK_PT_RECTLIST:
         topology = k_gpu_topology_triangle_list;
         extra = shader_pack_xenos_rect_gs(g_pack, vs->vs_outputs);
-        if (!g_gpu->caps.geometry || extra == SHADER_PACK_NOT_FOUND) {
-            report(vs->vs_outputs ^ 0x72656374u, "a rectangle list without its geometry shader (skipped)", vs->name);
+        if ((!g_gpu->caps.geometry && !g_xe_rect_tess) || extra == SHADER_PACK_NOT_FOUND) {
+            report(vs->vs_outputs ^ 0x72656374u, "a rectangle list without a supported shader module (skipped)", vs->name);
             return;
         }
+        if (g_xe_rect_tess)
+            topology = k_gpu_topology_patch_list; // three control points a rectangle, the tessellator makes the corners
         kind = k_xe_pipeline_rectangles;
         break;
     default:

@@ -143,6 +143,9 @@ public:
 #include "networking/logic/network_session_interface.h"
 #include "networking/online/online_file_manager.h"
 #include "networking/delivery/network_observer_globals.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "simulation/simulation.h"
+#endif
 enum
 {
     _observer_qos_attempted_bit = 3,
@@ -2550,8 +2553,15 @@ void c_network_observer::update_observer_timeout(long observer_index)
                         time_since_receive >= m_configuration->receive_timeout)
                         timed_out = true;
                 }
-                if (timed_out)
+                if (timed_out) {
+#if !defined(_XBOX) || defined(__clang__)
+                    // Give a campaign peer the simulation join window during map startup.
+                    if (time_since_receive < g_network_configuration.simulation_join_timeout &&
+                        simulation_campaign_starting_on_channel(channel))
+                        return;
+#endif
                     channel->close(_network_channel_closure_reason_timeout);
+                }
             }
         }
         if (!active)

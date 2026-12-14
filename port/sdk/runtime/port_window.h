@@ -19,6 +19,7 @@ extern "C" {
 #define PORT_WINDOW_SYSTEM_WIN32 1
 #define PORT_WINDOW_SYSTEM_XLIB 2
 #define PORT_WINDOW_SYSTEM_WAYLAND 5
+#define PORT_WINDOW_SYSTEM_METAL 6 /* macOS: native window = CAMetalLayer *, native display = NULL (window_macos.m) */
 
 /* The window system this build opens windows with. */
 int port_window_system(void);
@@ -45,6 +46,10 @@ int port_window_key_code(__UINTPTR_TYPE__ host_key, __INTPTR_TYPE__ host_flags);
 /* Returns 1 when no OS window is open (headless) or when the open OS window is currently active/focused; 0 when unfocused. */
 int port_window_is_focused(void);
 void port_window_close(void);
+
+#ifdef __APPLE__
+void port_macos_show_renderer_error(const char *what, const char *why);
+#endif
 
 #ifdef __linux__
 /* Native Wayland clipboard access through the active window's wl_data_device. Set returns 1 on success, <= 0 if

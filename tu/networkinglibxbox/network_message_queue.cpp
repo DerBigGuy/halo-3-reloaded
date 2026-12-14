@@ -47,6 +47,22 @@ static void network_message_queue_missing_fragment(c_network_message_queue *queu
 }
 #endif
 
+enum { k_message_fragment_sequence_tolerance = 384 };
+
+static __forceinline long network_message_queue_send_limit(const c_sliding_window &window)
+{
+    const long newest = window.newest_sequence_number();
+#if !defined(_XBOX) || defined(__clang__)
+    // A stock peer closes the channel if a retransmission is more than 384 fragments behind its receive window.
+    // Hold newer fragments until the oldest unacknowledged fragment retires so it can still be retransmitted.
+    // The peer may have seen only the last acknowledged fragment. Include at most 384 newer ones.
+    const long trailing = window.trailing_edge();
+    if (newest - trailing > k_message_fragment_sequence_tolerance)
+        return trailing + k_message_fragment_sequence_tolerance;
+#endif
+    return newest;
+}
+
 __forceinline void c_network_message_queue::free_first_incoming_fragment()
 {
     s_incoming_fragment_record *fragment = m_first_incoming_fragment;
@@ -148,8 +164,8 @@ e_network_read_result c_network_message_queue::read_from_packet(long *packet_seq
                     else if (delta <= -512)
                         delta += 1024;
                     sequence = m_incoming_window.newest_sequence_number() + delta;
-                    if (sequence - m_incoming_window.newest_sequence_number() > 384 ||
-                        m_incoming_window.m_trailing_sequence_number - sequence > 384) {
+                    if (sequence - m_incoming_window.newest_sequence_number() > k_message_fragment_sequence_tolerance ||
+                        m_incoming_window.m_trailing_sequence_number - sequence > k_message_fragment_sequence_tolerance) {
                         result = _network_read_result_discard;
                         m_connection_lost = true;
                     }
@@ -222,7 +238,7 @@ bool c_network_message_queue::has_data_to_transmit(bool *urgent) const {
     if (!m_outgoing_window.empty()) {
         const s_outgoing_fragment_record *fragment = get_first_outgoing_fragment();
         for (long sequence = m_outgoing_window.oldest_sequence_number();
-             sequence <= m_outgoing_window.newest_sequence_number(); ++sequence) {
+             sequence <= network_message_queue_send_limit(m_outgoing_window); ++sequence) {
 #if !defined(_XBOX) || defined(__clang__)
             // Never acknowledge or skip a gap in a reliable stream. Retire the
             // channel via the same path as a failed fragment allocation.
@@ -597,7 +613,7 @@ bool c_network_message_queue::write_to_packet(long packet_sequence_number, c_bit
             long previous_sequence = -1;
             s_outgoing_fragment_record *fragment = m_first_outgoing_fragment;
             for (long sequence = m_outgoing_window.oldest_sequence_number();
-                 sequence <= m_outgoing_window.newest_sequence_number(); ++sequence) {
+                 sequence <= network_message_queue_send_limit(m_outgoing_window); ++sequence) {
                 if (!m_connected && sequence != 1)
                     break;
 #if !defined(_XBOX) || defined(__clang__)

@@ -69,6 +69,7 @@ enum e_vulkan_window_system {
     k_vulkan_window_system_xcb = 3,      /* VK_KHR_xcb_surface */
     k_vulkan_window_system_headless = 4, /* VK_EXT_headless_surface: a swapchain with no window (testing) */
     k_vulkan_window_system_wayland = 5,  /* VK_KHR_wayland_surface */
+    k_vulkan_window_system_metal = 6,    /* VK_EXT_metal_surface (macOS, MoltenVK) */
 };
 
 struct s_vulkan_backend_create_info {
@@ -255,9 +256,6 @@ void vulkan_sampler_destroy(s_vulkan_backend *backend, VkSampler sampler);
 
 VkShaderModule vulkan_shader_module_create(s_vulkan_backend *backend, const uint32_t *code, size_t size_bytes);
 void vulkan_shader_module_destroy(s_vulkan_backend *backend, VkShaderModule module);
-/* The name of the module's OpEntryPoint for a stage (e_shader_pack_stage), a pointer into the code; NULL if the
- * module has none. */
-const char *vulkan_spirv_entry_point(const uint32_t *code, size_t size_bytes, uint32_t stage);
 /* The color output locations a fragment shader writes (bit L: Location L), for the attachments it leaves alone. */
 uint32_t vulkan_spirv_output_mask(const uint32_t *code, size_t size_bytes);
 /* A pack fragment shader with the specialization constants graphics pipelines set: its color outputs scaled by
@@ -740,6 +738,7 @@ VkResult vulkan_surface_create_win32(s_vulkan_backend *backend, void *hinstance,
 VkResult vulkan_surface_create_xlib(s_vulkan_backend *backend, void *display, unsigned long window);
 VkResult vulkan_surface_create_xcb(s_vulkan_backend *backend, void *connection, uint32_t window);
 VkResult vulkan_surface_create_wayland(s_vulkan_backend *backend, void *display, void *surface);
+VkResult vulkan_surface_create_metal(s_vulkan_backend *backend, void *layer); /* layer: CAMetalLayer * */
 VkResult vulkan_surface_create_headless(s_vulkan_backend *backend);
 void vulkan_surface_destroy(s_vulkan_backend *backend);
 /* Creates (or re-creates, after VK_ERROR_OUT_OF_DATE_KHR) the swapchain; width and height are used when the surface

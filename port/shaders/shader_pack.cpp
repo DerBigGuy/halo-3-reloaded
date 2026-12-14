@@ -277,7 +277,7 @@ bool validate_v3(s_shader_pack *pack, uint32_t version)
     for (uint32_t i = 0; i < h->rect_gs_count; ++i) {
         if (pack->xenos_rect_gs[i].module_index >= h->module_count ||
             (i > 0 && pack->xenos_rect_gs[i - 1].locations >= pack->xenos_rect_gs[i].locations))
-            return fail("shader pack: bad rectangle-list geometry shader table");
+            return fail("shader pack: bad rectangle-list shader table");
     }
     pack->mask_grid = k_shader_pack_mask_grid_display;
     for (uint32_t i = 0; i < h->xenos_count; ++i) {
@@ -725,6 +725,30 @@ const uint32_t *shader_pack_module_code(s_shader_pack *pack, uint32_t module_ind
     return pack->module_code[module_index];
 }
 
+const char *shader_pack_spirv_entry_point(const uint32_t *code, size_t size_bytes, e_shader_pack_spirv_model model)
+{
+    const uint32_t k_op_entry_point = 15;
+    if (!code || size_bytes < 20 || size_bytes % 4 != 0 || code[0] != 0x07230203u)
+        return NULL;
+    const size_t word_count = size_bytes / 4;
+    for (size_t i = 5; i < word_count;) {
+        const uint32_t length = code[i] >> 16, opcode = code[i] & 0xffffu;
+        if (length == 0 || length > word_count - i)
+            return NULL;
+        // OpEntryPoint contains the execution model, entry point id, and NUL-terminated name.
+        if (opcode == k_op_entry_point && length >= 4 && code[i + 1] == (uint32_t)model) {
+            const char *name = (const char *)&code[i + 3];
+            const size_t limit = (length - 3) * 4;
+            for (size_t c = 0; c < limit; c++)
+                if (name[c] == 0)
+                    return name;
+            return NULL;
+        }
+        i += length;
+    }
+    return NULL;
+}
+
 uint32_t shader_pack_find(const s_shader_pack *pack, uint32_t kind, const char *name, uint32_t entry_point,
                           uint32_t stage, uint32_t vertex_type)
 {
@@ -1116,6 +1140,31 @@ uint32_t shader_pack_xenos_rect_gs(const s_shader_pack *pack, uint32_t vs_output
     }
     return lo < pack->xheader->rect_gs_count && pack->xenos_rect_gs[lo].locations == vs_outputs
                ? pack->xenos_rect_gs[lo].module_index : SHADER_PACK_NOT_FOUND;
+}
+
+e_shader_pack_rect_stages shader_pack_xenos_rect_stages(s_shader_pack *pack)
+{
+    if (!shader_pack_is_xenos(pack) || pack->module_format != SHADER_PACK_MODULE_FORMAT_SPIRV)
+        return k_shader_pack_rect_none;
+    e_shader_pack_rect_stages stages = k_shader_pack_rect_none;
+    for (uint32_t i = 0; i < pack->xheader->rect_gs_count; i++) {
+        size_t size = 0;
+        const uint32_t *code = shader_pack_module_code(pack, pack->xenos_rect_gs[i].module_index, &size);
+        const char *geometry = shader_pack_spirv_entry_point(code, size, k_shader_pack_spirv_geometry);
+        const char *control = shader_pack_spirv_entry_point(code, size, k_shader_pack_spirv_tess_control);
+        const char *eval = shader_pack_spirv_entry_point(code, size, k_shader_pack_spirv_tess_eval);
+        e_shader_pack_rect_stages current;
+        if (geometry && !control && !eval && compare_names(geometry, "main") == 0)
+            current = k_shader_pack_rect_geometry;
+        else if (!geometry && control && eval && compare_names(control, "main") == 0 && compare_names(eval, "main") == 0)
+            current = k_shader_pack_rect_tessellation;
+        else
+            return k_shader_pack_rect_invalid;
+        if (stages != k_shader_pack_rect_none && stages != current)
+            return k_shader_pack_rect_invalid;
+        stages = current;
+    }
+    return stages;
 }
 
 } // extern "C"

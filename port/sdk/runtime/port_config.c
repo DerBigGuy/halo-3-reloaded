@@ -71,6 +71,12 @@ static const char *const k_controller_aimings[] = { "original", "modern", 0 };
 static const char *const k_crosshair_positions[] = { "lowered", "centered", 0 };
 static const char *const k_audio_channels[] = { "2", "6", 0 };
 
+#ifdef __APPLE__
+#define PORT_CONFIG_DEFAULT_WINDOW_MODE "windowed"
+#else
+#define PORT_CONFIG_DEFAULT_WINDOW_MODE "fullscreen"
+#endif
+
 typedef struct {
     int section;
     const char *key, *variable;
@@ -82,7 +88,7 @@ typedef struct {
 } config_setting;
 
 static const config_setting k_settings[PORT_SETTING_COUNT] = {
-    { k_section_display, "window_mode", "HALO3_WINDOW_MODE", k_kind_choice, 1, 0, 0, k_window_modes, "fullscreen",
+    { k_section_display, "window_mode", "HALO3_WINDOW_MODE", k_kind_choice, 1, 0, 0, k_window_modes, PORT_CONFIG_DEFAULT_WINDOW_MODE,
       "windowed, borderless (no frame, filling the screen's work area) or fullscreen" },
     { k_section_display, "aspect_ratio", "HALO3_ASPECT_RATIO", k_kind_choice, 1, 0, 0, k_aspect_ratios, "auto",
       "the shape of the Resolution presets in the Settings menu: auto (match your display), 16:9, 16:10, or 21:9\n"

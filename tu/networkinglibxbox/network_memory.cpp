@@ -565,6 +565,13 @@ extern "C" bool network_memory_initialize(c_network_link **, c_network_message_t
         &network_globals_gateway_storage(), &network_globals_handler_storage(), &network_life_cycle_observer_storage(),
         &network_life_cycle_session_storage(), &network_life_cycle_manager_storage());
     network_shared_memory_globals.heap_size = g_network_configuration.network_heap_large_size;
+#if defined(PORT_MACOS)
+    // While a campaign frame waits for Metal, the main thread can receive
+    // synchronous updates without applying them. Leave room for that backlog.
+    constexpr long k_macos_network_heap_minimum = 8 * 1024 * 1024;
+    if (network_shared_memory_globals.heap_size < k_macos_network_heap_minimum)
+        network_shared_memory_globals.heap_size = k_macos_network_heap_minimum;
+#endif
     long view_size = data_allocation_size(15, sizeof(view), 0);
     network_shared_memory_globals.views = static_cast<s_data_array *>(
         _physical_memory_malloc((memory_stage)1, 0, view_size, 0, 0, -1));

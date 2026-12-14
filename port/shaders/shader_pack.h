@@ -330,6 +330,17 @@ uint32_t shader_pack_explicit_count(const s_shader_pack *pack);
  * (CRC, magic) on first use and cached until close. NULL on failure. */
 const uint32_t *shader_pack_module_code(s_shader_pack *pack, uint32_t module_index, size_t *out_size_bytes);
 
+enum e_shader_pack_spirv_model {
+    k_shader_pack_spirv_vertex = 0,
+    k_shader_pack_spirv_tess_control = 1,
+    k_shader_pack_spirv_tess_eval = 2,
+    k_shader_pack_spirv_geometry = 3,
+    k_shader_pack_spirv_fragment = 4,
+    k_shader_pack_spirv_compute = 5
+};
+/* The first entry point for an execution model, or NULL if no such entry point can be read. */
+const char *shader_pack_spirv_entry_point(const uint32_t *code, size_t size_bytes, enum e_shader_pack_spirv_model model);
+
 /* Shader lookups; return a shader index or SHADER_PACK_NOT_FOUND. SHADER_PACK_ANY matches any entry point or
  * vertex type (the first match in table order). */
 uint32_t shader_pack_find_explicit(const s_shader_pack *pack, uint32_t explicit_index, uint32_t stage);
@@ -567,8 +578,7 @@ struct s_shader_pack_file_xenos_element {
     uint8_t reserved;
 };
 
-/* The host geometry shader drawing D3DPT_RECTLIST with vertex shaders of these interface outputs (the fourth corner
- * mirrored across the diagonal, as the Xenos does; xenos_spirv helpers.odin helper_rect_gs). */
+/* The geometry or tessellation module that expands D3DPT_RECTLIST for these vertex shader outputs. */
 struct s_shader_pack_file_xenos_rect_gs {
     uint32_t locations;           /* the vertex shader's vs_outputs */
     uint32_t module_index;
@@ -622,8 +632,17 @@ int shader_pack_get_xenos(const s_shader_pack *pack, uint32_t index, struct s_sh
 /* The module index of the adaptive tessellation helpers (0 vertex shader, 1 tessellation control shader), or
  * SHADER_PACK_NOT_FOUND. */
 uint32_t shader_pack_xenos_helper(const s_shader_pack *pack, uint32_t which);
-/* The rectangle-list geometry shader module for a vertex shader's interface outputs, or SHADER_PACK_NOT_FOUND. */
+/* The rectangle-list module for a vertex shader's interface outputs, or SHADER_PACK_NOT_FOUND. */
 uint32_t shader_pack_xenos_rect_gs(const s_shader_pack *pack, uint32_t vs_outputs);
+
+enum e_shader_pack_rect_stages {
+    k_shader_pack_rect_none,
+    k_shader_pack_rect_geometry,
+    k_shader_pack_rect_tessellation,
+    k_shader_pack_rect_invalid
+};
+/* Reads the rectangle helpers' SPIR-V entry points. Call before the pack is shared with pipeline workers. */
+enum e_shader_pack_rect_stages shader_pack_xenos_rect_stages(s_shader_pack *pack);
 
 /* ---- version 4: the same retail Xenos microcode translated to HLSL and compiled to DXIL, for Direct3D 12 ----
  *

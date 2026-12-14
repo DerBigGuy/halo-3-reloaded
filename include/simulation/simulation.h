@@ -22,6 +22,9 @@ void simulation_reset_world_for_authority(void);
 void simulation_player_joined_game(long player_index);
 void simulation_stop(void);
 c_simulation_view *simulation_get_remote_view_by_channel(c_network_channel *channel);
+#if !defined(_XBOX) || defined(__clang__)
+bool simulation_campaign_starting_on_channel(c_network_channel *channel);
+#endif
 void simulation_build_player_updates(void);
 void simulation_notify_channel_closure(void *channel);
 void simulation_remove_view_from_world(c_simulation_view *view);

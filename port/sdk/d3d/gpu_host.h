@@ -18,6 +18,9 @@ void port_gpu_monitor_lock(s_port_gpu_monitor *monitor);
 void port_gpu_monitor_unlock(s_port_gpu_monitor *monitor);
 /* Waits (the lock held) until port_gpu_monitor_broadcast; may also return spuriously. */
 void port_gpu_monitor_wait(s_port_gpu_monitor *monitor);
+#if defined(__APPLE__)
+void port_gpu_monitor_wait_for(s_port_gpu_monitor *monitor, unsigned int milliseconds);
+#endif
 void port_gpu_monitor_broadcast(s_port_gpu_monitor *monitor);
 /* A thread running entry(parameter); NULL on failure. port_gpu_thread_join waits for it and releases it. */
 void *port_gpu_thread_start(void (*entry)(void *parameter), void *parameter);

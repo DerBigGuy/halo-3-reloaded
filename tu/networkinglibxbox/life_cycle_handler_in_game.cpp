@@ -45,6 +45,10 @@ enum e_controller_index;
 #include "saved_games/saved_film_description.h"
 #include "networking/session/network_session_parameter_variant_types.h"
 #include "saved_games/saved_film_globals.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/game_simulation_types.h"
+extern "C" void port_write_error(const char *text);
+#endif
 class c_network_session_parameters;
 class c_network_session;
 namespace {
@@ -319,10 +323,26 @@ e_life_cycle_state_transition_type c_life_cycle_state_handler_in_game::update_fo
         case _network_session_mode_in_game:
             transition = _life_cycle_state_transition_continue;
             break;
-        default:
+        default: {
+#if !defined(_XBOX) || defined(__clang__)
+            const game_options *options = life_cycle_in_game_options_try_get();
+            if (options && options->game_mode == 1 && !options->game_playback &&
+                (options->game_simulation == _game_simulation_synchronous_client ||
+                    options->game_simulation == _game_simulation_synchronous_server)) {
+                const auto &parameter = session->get_session_parameters()->m_parameters.request_campaign_quit;
+                const auto *quit = parameter.get_allowed() ? parameter.get() : nullptr;
+                char text[256];
+                csnzprintf(text, sizeof(text),
+                    "port: campaign: session left game mode=%d host=%d quit_type=%d map=%d network_ms=%lu\n",
+                    (int)mode, (int)session->is_host(), quit ? (int)quit->quit_request_type : -1,
+                    (int)options->map_id, life_cycle_in_game_network_time_get());
+                port_write_error(text);
+            }
+#endif
             manager->request_state_change(_life_cycle_state_end_game_write_stats, 0, 0);
             transition = _life_cycle_state_transition_change;
             break;
+        }
         }
     }
     return transition;

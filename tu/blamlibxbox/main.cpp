@@ -772,6 +772,52 @@ static __forceinline void main_m1_critical_section_leave(int lock)
     RtlLeaveCriticalSection(&g_synch_globals.critical_sections[lock].critical_section);
 }
 
+#if defined(PORT_MACOS)
+static bool g_main_can_receive_during_render_wait;
+constexpr unsigned long k_render_wait_network_interval_ms = 32;
+constexpr long k_render_wait_max_pending_updates = 900;
+
+extern "C" bool port_campaign_can_service_network()
+{
+    if (g_thread_system_initialized.peek() == 0 || get_current_thread_index() != 1 ||
+        !g_main_can_receive_during_render_wait || !g_restricted_address[1] ||
+        main_globals.recursion_count != 0 || network_globals.entered)
+        return false;
+
+    const game_globals_storage *game = tls_game_globals();
+    if (!game || game->options.game_mode != 1 || game->options.game_playback)
+        return false;
+
+    const s_simulation_globals *simulation = simulation_globals_get();
+    if (!simulation->initialized || simulation->aborted || !simulation->world)
+        return false;
+
+    const c_simulation_world *world = simulation->world;
+    return (world->m_world_type == _simulation_world_type_synchronous_client ||
+            world->m_world_type == _simulation_world_type_synchronous_authority) &&
+        world->m_world_state == _simulation_world_state_active && !world->m_immediate_update &&
+        !world->synchronous_gamestate_write_in_progress() &&
+        world->update_queue_length < k_render_wait_max_pending_updates;
+}
+
+extern "C" void port_campaign_service_network()
+{
+    if (!port_campaign_can_service_network())
+        return;
+    const unsigned long now = GetTickCount();
+    if (now - main_globals.last_idle_tick < k_render_wait_network_interval_ms)
+        return;
+    main_globals.last_idle_tick = now;
+
+    // Keep the connection and reliable queue moving. The normal main-loop
+    // update still applies simulation ticks after the renderer is ready.
+    ++main_globals.recursion_count;
+    network_receive();
+    network_send();
+    --main_globals.recursion_count;
+}
+#endif
+
 unsigned long _internal_halt_render_thread_and_lock_resources(char const * file, long line)
 {
     int result = 0;
@@ -783,7 +829,15 @@ unsigned long _internal_halt_render_thread_and_lock_resources(char const * file,
             rasterizer_main_wake_render_thread();
         if (!g_restricted_address[2])
         {
-            ::restricted_region_lock_primary(2);
+#if defined(PORT_MACOS)
+            while (port_campaign_can_service_network() && !restricted_region_try_and_lock_primary(2))
+            {
+                port_campaign_service_network();
+                Sleep(1);
+            }
+#endif
+            if (!g_restricted_address[2])
+                ::restricted_region_lock_primary(2);
             ::restricted_region_lock_primary(4);
             ::c_rasterizer::rasterizer_device_acquire_thread();
             result |= 1;
@@ -2852,8 +2906,14 @@ void main_loop_body()
         (intptr_t)entry < (intptr_t)(g_game_state_procs.entries + NUMBEROF(g_game_state_procs.entries)); ++entry, ++listener_index)
         if ((1 << (listener_index & 31)) & g_game_state_procs.active[listener_index >> 5])
             entry->handler->update(entry->buffer);
+#if defined(PORT_MACOS)
+    g_main_can_receive_during_render_wait = true;
+#endif
     main_loop_process_global_state_changes();
     tag_resource_update(g_geometry_globals.manager);
+#if defined(PORT_MACOS)
+    g_main_can_receive_during_render_wait = false;
+#endif
     if (!shell_application_is_paused())
     {
         float seconds_elapsed = 0.0f;

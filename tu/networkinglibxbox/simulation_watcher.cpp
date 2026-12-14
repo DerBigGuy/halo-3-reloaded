@@ -61,6 +61,10 @@ struct s_network_globals;
 #include "simulation/simulation_world_types.h"
 #include "networking/session/network_session_parameters.h"
 #include "simulation/simulation_services.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/network_time_access.h"
+extern "C" void port_write_error(const char *text);
+#endif
 
 enum { _gamestate_reset_machines_bit = 1 };
 
@@ -401,6 +405,14 @@ void c_simulation_watcher::handle_player_leave_game(long player_index)
                     if (peer_index != NONE)
                         observer_channel_index = membership->get_observer_channel_index(peer_index);
                 }
+#if !defined(_XBOX) || defined(__clang__)
+                char text[256];
+                csnzprintf(text, sizeof(text),
+                    "port: campaign: simulation player removed player=%ld session_player=%ld channel=%ld map=%d update=%ld network_ms=%lu\n",
+                    player_index, session_player_index, observer_channel_index, (int)watcher_game_options_get()->map_id,
+                    m_world->next_update_number, network_time_get());
+                port_write_error(text);
+#endif
                 ::network_squad_session_get_matchmaking_tip(3, observer_channel_index);
             }
         }

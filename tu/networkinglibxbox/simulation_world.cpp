@@ -91,6 +91,10 @@
 #include "game/game_simulation_predicates.h"
 #include "networking/messages/network_message_handler_types.h"
 #include "networking/network_time_since_access.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cseries/cseries.h"
+extern "C" void port_write_error(const char *text);
+#endif
 // @flags /TP /O2 /Oc
 // @address 0x8295e0 g_simulation_globals
 // @address 0xa7e98 ?iterator_next@c_simulation_world@@QBA_NPAUs_simulation_world_view_iterator@@PAPAVc_simulation_view@@@Z
@@ -319,6 +323,19 @@ struct s_owner;
 extern "C" void simulation_world_set_out_of_sync(c_simulation_world *world, bool determinism_failure)
 {
     if (!world->m_out_of_sync) {
+#if !defined(_XBOX) || defined(__clang__)
+        const game_globals_storage *game = tls_game_globals();
+        if (game && game->options.game_mode == 1 &&
+            (world->m_world_type == _simulation_world_type_synchronous_authority ||
+                world->m_world_type == _simulation_world_type_synchronous_client)) {
+            char text[256];
+            csnzprintf(text, sizeof(text),
+                "port: campaign: simulation out of sync determinism=%d world=%ld state=%d map=%d update=%ld network_ms=%lu\n",
+                (int)determinism_failure, world->m_world_type, (int)world->m_world_state,
+                (int)game->options.map_id, world->next_update_number, network_time_get());
+            port_write_error(text);
+        }
+#endif
         s_network_session_parameter_synchronous_out_of_sync out_of_sync;
         out_of_sync.report_out_of_sync = true;
         out_of_sync.out_of_sync = determinism_failure;
