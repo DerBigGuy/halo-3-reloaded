@@ -1,13 +1,12 @@
-// port/sdk/runtime/libc_msabi_linux.c: Win64 ms_abi -> SysV AMD64 libc/libm forwarders for Linux x86_64.
-// Game/SDK objects are compiled with --target=x86_64-pc-windows-msvc-elf (Win64 ms_abi, 32-bit long).
-// Their undefined libc/libm references are renamed foo -> __ms_foo at link time via llvm-objcopy so that
-// host runtime/data/gpu objects and glibc/libm continue to call native SysV libc/libm directly.
-#ifdef __x86_64__
+// Win64 ms_abi to Darwin libc/libm forwarders. The game and SDK call the renamed __ms_* symbols.
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "port_abi.h"
 
 #include <ctype.h>
+#ifdef __x86_64__
 #include <emmintrin.h>
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -260,11 +259,15 @@ PORT_MS_ABI double __ms_pow(double x, double y) { return pow(x, y); }
 PORT_MS_ABI double __ms_sin(double x) { return sin(x); }
 PORT_MS_ABI double __ms_sqrt(double x)
 {
+#ifdef __x86_64__
     uint64_t bits;
     __builtin_memcpy(&bits, &x, sizeof(bits));
     if (bits > UINT64_C(0x8000000000000000))
         return sqrt(x); // preserve the host's domain error handling
     return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+#else
+    return sqrt(x);
+#endif
 }
 PORT_MS_ABI double __ms_tan(double x) { return tan(x); }
 PORT_MS_ABI float __ms_acosf(float x) { return acosf(x); }
@@ -283,14 +286,19 @@ PORT_MS_ABI float __ms_powf(float x, float y) { return powf(x, y); }
 PORT_MS_ABI float __ms_sinf(float x) { return sinf(x); }
 PORT_MS_ABI float __ms_sqrtf(float x)
 {
+#ifdef __x86_64__
     uint32_t bits;
     __builtin_memcpy(&bits, &x, sizeof(bits));
     if (bits > 0x80000000u)
         return sqrtf(x);
     return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+#else
+    return sqrtf(x);
+#endif
 }
 PORT_MS_ABI float __ms_tanf(float x) { return tanf(x); }
 
+#ifdef __x86_64__
 /* Clang emits libatomic calls when -fmax-type-align=4 makes 8-byte atomic
  * accesses appear potentially under-aligned. They are libcalls the backend makes, which use the target's own calling
  * convention: System V here (the Linux build lowers for a Windows triple, where it is Win64). */
@@ -336,4 +344,5 @@ void port_ms_atomic_load(size_t size, const void *ptr, void *ret, int memorder)
     }
 }
 
+#endif
 #endif

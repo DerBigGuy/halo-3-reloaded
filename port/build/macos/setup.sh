@@ -23,4 +23,4 @@ if [ -f "$game" ]; then game_args=(--game "$game"); fi
 "$tools/shaderpack" ${game_args[@]+"${game_args[@]}"} --xenos --xenos-abi 6 --rect-tess --all --progress --maps-dir "$disc/maps" --executable "$data/default.pe" \
   ${dlc_args[@]+"${dlc_args[@]}"} --out "$data/shaders/halo3_shaders_macos.pack" -j "$(sysctl -n hw.ncpu)"
 mkdir -p "$repo/build-pc/macos/lib"
-echo "setup: done. Put an x86_64 libMoltenVK.dylib in build-pc/macos/lib (Homebrew's is arm64-only; see README-macos.md)."
+echo "setup: done. Put a universal or matching-architecture libMoltenVK.dylib in build-pc/macos/lib."

@@ -3865,7 +3865,11 @@ extern "C" void main_halt_and_spin_forever(void)
     if (!g_main_halt_exit_spin_disabled)
     {
         for (;;)
+#if defined(__clang__) && defined(_M_ARM64)
+            __asm__ volatile("nop");
+#else
             __asm nop;
+#endif
     }
     abort();
     main_set_idle_recursion(false);

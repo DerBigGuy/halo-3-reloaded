@@ -10,6 +10,9 @@
 #include <xtl.h>
 #include "memory/static_arrays.h"
 #include "cseries/long_sort.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cseries/pointer_utilities.h"
+#endif
 #include "tag_files/tag_index.h"
 #include "tag_files/tag_groups.h"
 #include "math/matrix_math_types.h"
@@ -1257,7 +1260,11 @@ __forceinline unsigned short *c_rasterizer_index_buffer::write_lock()
     unsigned short *locked = 0;
     if (c_rasterizer::get_device()) {
         if (g_restricted_address[2]) locked = (unsigned short *)D3DIndexBuffer_Lock(m_d3d_buffer, 0, 0, 0);
+#if !defined(_XBOX) || defined(__clang__)
+        else locked = static_cast<unsigned short *>(pointer_from_address(m_d3d_buffer->Address));
+#else
         else locked = (unsigned short *)(UINT_PTR)m_d3d_buffer->Address;
+#endif
     }
     return locked;
 }

@@ -41,7 +41,7 @@ static volatile char port_xmem_busy;
 static void port_xmem_lock(void)
 {
     while (__atomic_test_and_set(&port_xmem_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void port_xmem_unlock(void) { __atomic_clear(&port_xmem_busy, __ATOMIC_RELEASE); }
 
@@ -288,7 +288,7 @@ static void *mirror_copy_worker(void *arg)
         uint32_t gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
         if (gen == seen) {
             for (int spin = 0; spin < 256 && gen == seen; ++spin) {
-                __builtin_ia32_pause();
+                port_spin_wait_hint();
                 gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
             }
             if (gen == seen) {
@@ -319,7 +319,7 @@ static void mirror_copy_init(void)
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_mirror_copy.init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&g_mirror_copy.init_state, __ATOMIC_ACQUIRE) != 2)
-            __builtin_ia32_pause();
+            port_spin_wait_hint();
         return;
     }
     int threads = 4;
@@ -372,7 +372,7 @@ static void restricted_memory_copy_parallel(void *destination, const void *sourc
     __builtin_memcpy(destination, source, first_len);
 
     while (__atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0)
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
     __atomic_store_n(&g_mirror_copy.active, 0, __ATOMIC_RELEASE);
 }
 #endif

@@ -23,7 +23,12 @@ public:
     // March asserts m_datum_ref <= MAXIMUM_TEXTURE_REF_HEADER_INDEX here (rasterizer_textures_cache.h:27).
     c_rasterizer_texture_ref(long datum_ref) : m_datum_ref(datum_ref) {}
     // March asserts m_datum_ref > MAXIMUM_TEXTURE_REF_HEADER_INDEX here (rasterizer_textures_cache.h:34).
+#if defined(PORT_MACOS_ARM64) && (!defined(_XBOX) || defined(__clang__))
+    // The font atlas header lives in the loaded image. Store its checked guest address.
+    c_rasterizer_texture_ref(D3DBaseTexture *texture) : m_d3d_texture() { m_d3d_texture = texture; }
+#else
     c_rasterizer_texture_ref(D3DBaseTexture *texture) : m_datum_ref((long)(unsigned long)(unsigned __int64)texture) {}
+#endif
     c_rasterizer_texture_ref(const c_rasterizer_texture_ref &other) : m_datum_ref(other.m_datum_ref) {}
     c_rasterizer_texture_ref &operator=(c_rasterizer_texture_ref other) { m_datum_ref = other.m_datum_ref; return *this; }
 

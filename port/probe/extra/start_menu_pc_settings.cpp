@@ -448,7 +448,7 @@ struct s_map_lock
     s_map_lock()
     {
         while (_InterlockedExchange(&g_map_lock, 1) != 0)
-            _mm_pause();
+            port_spin_wait_hint();
     }
     ~s_map_lock() { _InterlockedExchange(&g_map_lock, 0); }
 };

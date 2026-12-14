@@ -40,7 +40,7 @@ static volatile char port_protected_busy;
 static void port_protected_lock(void)
 {
     while (__atomic_test_and_set(&port_protected_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void port_protected_unlock(void) { __atomic_clear(&port_protected_busy, __ATOMIC_RELEASE); }
 

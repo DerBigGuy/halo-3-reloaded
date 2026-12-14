@@ -42,7 +42,7 @@ __asm__(
     "\tmovq\t8(%rsp), %r11\n"
     "\taddq\t$16, %rsp\n"
     "\tretq\n");
-#else
+#elif !defined(__aarch64__)
 // _chkstk: eax bytes of new stack frame. Linux grows the main thread's stack on demand and gives other threads
 // their whole stack up front, so the probe needs no page order; it still touches each page, as the caller expects.
 __asm__(

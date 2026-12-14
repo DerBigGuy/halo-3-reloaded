@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# port/build/macos/run.sh [game args]: runs the macOS build with the settings MoltenVK needs.
+# port/build/macos/run.sh [--arm64] [game args]: runs the macOS build with the settings MoltenVK needs.
 #   HALO3_DISC   extracted retail disc (default.xex, maps/, bink/); see README-macos.md for ISO extraction
-#   build-pc/macos/halo3 must exist (build.sh); setup.sh makes default.pe and the shader pack.
+#   build-pc/macos/halo3 or build-pc/macos/halo3-arm64 must exist (build.sh).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+exe=$repo/build-pc/macos/halo3
+if [ "${1:-}" = --arm64 ]; then
+  exe=$repo/build-pc/macos/halo3-arm64
+  shift
+fi
 data="${HALO3_DATA:-$HOME/Library/Application Support/halo3}"
 export HALO3_DISC=${HALO3_DISC:?set HALO3_DISC to the extracted Halo 3 disc folder}
 # Metal argument buffers lift MoltenVK's descriptor limits (the bindless ABI 6 layout needs them).
@@ -15,4 +20,4 @@ args=()
 for a in "$@"; do
   case $a in --mute|--no-audio) export HALO3_NO_AUDIO=1;; *) args+=("$a");; esac
 done
-exec "$repo/build-pc/macos/halo3" ${args[@]+"${args[@]}"}
+exec "$exe" ${args[@]+"${args[@]}"}

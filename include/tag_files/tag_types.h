@@ -2,22 +2,37 @@
 #define TAG_FILES_TAG_TYPES_H
 
 #include "memory/wrapped_arrays.h"
+#ifdef PORT_MACOS_ARM64
+#include <port_xbox_address.h>
+#endif
 
 #if defined(_WIN64) || defined(__LP64__)
 // 32-bit tag/cache pointer slot when type-checking on a 64-bit host: keeps on-disk tag layouts at their true 32-bit size.
 template<typename t_target>
 struct s_tag_pointer {
     unsigned long value;
-    __forceinline t_target *get() const { return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(value)); }
-    __forceinline t_target *get() const volatile { return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(value)); }
+    __forceinline t_target *get() const { return decode(value); }
+    __forceinline t_target *get() const volatile { return decode(value); }
     __forceinline operator t_target *() const { return get(); }
     __forceinline operator t_target *() const volatile { return get(); }
     template<typename t_other>
-    __forceinline explicit operator t_other() const { return (t_other)(unsigned __int64)value; }
+    __forceinline explicit operator t_other() const {
+#ifdef PORT_MACOS_ARM64
+        if constexpr (__is_pointer(t_other))
+            return (t_other)get();
+#endif
+        return (t_other)(unsigned __int64)value;
+    }
     __forceinline t_target *operator->() const { return get(); }
     __forceinline bool operator!() const { return value == 0; }
     __forceinline t_target *operator=(t_target *ptr) {
         unsigned __int64 raw = reinterpret_cast<unsigned __int64>(ptr);
+#ifdef PORT_MACOS_ARM64
+        const unsigned long address = port_xbox_address(raw);
+        if (reinterpret_cast<unsigned __int64>(port_xbox_pointer(address)) != raw)
+            __builtin_trap();
+        value = address;
+#else
         if (raw >> 32) {
 #if defined(__clang__) || defined(__GNUC__)
             __builtin_trap();
@@ -26,7 +41,17 @@ struct s_tag_pointer {
 #endif
         }
         value = static_cast<unsigned long>(raw);
+#endif
         return ptr;
+    }
+
+private:
+    static __forceinline t_target *decode(unsigned long address) {
+#ifdef PORT_MACOS_ARM64
+        return static_cast<t_target *>(port_xbox_pointer(address));
+#else
+        return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(address));
+#endif
     }
 };
 #define TAG_POINTER(t_target) s_tag_pointer<t_target >

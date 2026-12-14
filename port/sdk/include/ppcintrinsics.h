@@ -17,7 +17,11 @@ static __attribute__((always_inline)) inline void port_ppc_emit(unsigned int opc
 {
     if (__builtin_constant_p(opcode)) {
         if (opcode == 0x7c2004acu || opcode == 0x7c0006acu) {
+#if defined(_M_ARM64)
+            __atomic_thread_fence(__ATOMIC_ACQ_REL);
+#else
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
             return;
         }
         if (opcode == 0x7c0004acu) {
@@ -25,7 +29,11 @@ static __attribute__((always_inline)) inline void port_ppc_emit(unsigned int opc
             return;
         }
         if (opcode == 0x7ffffb78u) {
+#if defined(_M_ARM64)
+            __builtin_arm_yield();
+#else
             __builtin_ia32_pause();
+#endif
             return;
         }
     }

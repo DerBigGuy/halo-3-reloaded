@@ -9,7 +9,7 @@ struct s_collision_model_region_cursor
     signed char physics_region_index;
     char alignment_bytes[2];
     long permutation_count;
-    s_model_region_permutation *permutations;
+    TAG_POINTER(s_model_region_permutation) permutations;
 };
 
 #endif // PHYSICS_COLLISION_MODEL_BSP_ITERATOR_INTERNALS_H

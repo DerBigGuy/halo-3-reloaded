@@ -931,7 +931,7 @@ void record_worker_main(void *)
         }
         if (spins) {
             --spins;
-            __builtin_ia32_pause();
+            port_spin_wait_hint();
             continue;
         }
         port_gpu_monitor_lock(g_record.monitor);
@@ -951,7 +951,7 @@ void record_wait(uint64_t seq, const char *reason)
 {
     if (record_tail() >= seq) return;
     const long long start = g_record.trace ? frame_stats_now() : 0;
-    for (unsigned i = 0; i < k_record_spin_count && record_tail() < seq; ++i) __builtin_ia32_pause();
+    for (unsigned i = 0; i < k_record_spin_count && record_tail() < seq; ++i) port_spin_wait_hint();
     if (record_tail() < seq) {
         port_gpu_monitor_lock(g_record.monitor);
         while (__atomic_load_n(&g_record.consumed, __ATOMIC_SEQ_CST) < seq) {
@@ -1442,15 +1442,23 @@ inline t_chunk_stamps load_chunk_stamps(const uint32_t *p)
 template<class Predicate>
 inline uint64_t chunk_stamp_mask(const Predicate &changed)
 {
+    uint64_t mask = 0;
+#if defined(__aarch64__)
+    for (unsigned i = 0; i < 64; i += 4) {
+        const auto lanes = changed(i);
+        for (unsigned lane = 0; lane < 4; ++lane)
+            mask |= uint64_t(lanes[lane] != 0) << (i + lane);
+    }
+#else
     using t_i16 = int16_t __attribute__((vector_size(16)));
     using t_i8 = char __attribute__((vector_size(16)));
-    uint64_t mask = 0;
     for (unsigned i = 0; i < 64; i += 16) {
         const t_i16 lo = __builtin_ia32_packssdw128(changed(i), changed(i + 4));
         const t_i16 hi = __builtin_ia32_packssdw128(changed(i + 8), changed(i + 12));
         const t_i8 bytes = (t_i8)__builtin_ia32_packsswb128(lo, hi);
         mask |= uint64_t(uint32_t(__builtin_ia32_pmovmskb128(bytes))) << i;
     }
+#endif
     return mask;
 }
 
@@ -5994,7 +6002,7 @@ uint32_t configured_frame_rate()
         // again under the lock, before the cap, so a rate decided from an older revision never lands after a newer one
         static volatile char deciding;
         while (__atomic_test_and_set(&deciding, __ATOMIC_ACQUIRE))
-            __builtin_ia32_pause();
+            port_spin_wait_hint();
         const unsigned long current = port_config_revision();
         if (current == __atomic_load_n(&g_frame_rate_revision, __ATOMIC_ACQUIRE)) { // another thread decided it
             rate = __atomic_load_n(&g_frame_rate, __ATOMIC_ACQUIRE);

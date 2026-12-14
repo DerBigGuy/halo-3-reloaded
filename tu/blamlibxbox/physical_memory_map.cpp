@@ -92,7 +92,11 @@ void physical_memory_system_malloc(void)
   unsigned long page_size;
   unsigned long flags;
 
+#if !defined(_XBOX) || defined(__clang__)
+  page_size = XMemGetPageSize(physical_memory_map_physical_address(0x05470000));
+#else
   page_size = XMemGetPageSize((const void *)0xa5470000);
+#endif
   if (page_size == 0x1000) {
     flags = 0;
   } else if (page_size == 0x10000) {

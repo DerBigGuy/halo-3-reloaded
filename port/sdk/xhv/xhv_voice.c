@@ -224,7 +224,7 @@ static volatile char g_capture_lock;
 static void capture_lock(void)
 {
     while (__atomic_test_and_set(&g_capture_lock, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void capture_unlock(void) { __atomic_clear(&g_capture_lock, __ATOMIC_RELEASE); }
 

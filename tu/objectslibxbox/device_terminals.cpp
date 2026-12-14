@@ -223,8 +223,17 @@ void terminal_seek_to_zero(long terminal_index, float time)
     bool negative_y = terminal->velocity.j < 0.0f;
     float offset_x = negative_x ? -0.625f : 0.375f;
     float offset_y = negative_y ? -0.625f : 0.375f;
+#if defined(PORT_MACOS_ARM64)
+    // Windows packs the converted dwords with PACKSSDW before the conditional
+    // word negation. A two-lane short store alone would truncate the dwords.
+    long wide_turns_x = (long)(terminal->velocity.i * time * 0.75f);
+    long wide_turns_y = (long)(terminal->velocity.j * time * 0.75f);
+    short turns_x = (short)PIN(wide_turns_x, -32768L, 32767L);
+    short turns_y = (short)PIN(wide_turns_y, -32768L, 32767L);
+#else
     short turns_x = (short)(terminal->velocity.i * time * 0.75f);
     short turns_y = (short)(terminal->velocity.j * time * 0.75f);
+#endif
     if (negative_x) turns_x = -turns_x;
     if (negative_y) turns_y = -turns_y;
     real_point2d destination = { (float)turns_x + offset_x, (float)turns_y + offset_y };

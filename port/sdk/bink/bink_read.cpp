@@ -47,6 +47,7 @@
 #include "bink/radmem.h"
 #include "bink/radcb.h"
 #include "bink/rad_timer.h"
+#include "cseries/pointer_utilities.h"
 #include "bink_codec.h"
 #include "../d3d/vulkan_device.h"
 #include "../audio/port_audio.h"
@@ -201,7 +202,10 @@ inline s_registered_callback *sound_registration(bink_read_state *bink)
 {
     return (s_registered_callback *)&bink->sound_callback;
 }
-inline s_callback_thread *sound_thread() { return (s_callback_thread *)(size_t)g_bink_sound_thread; }
+inline s_callback_thread *sound_thread()
+{
+    return static_cast<s_callback_thread *>(pointer_from_address(static_cast<unsigned int>(g_bink_sound_thread)));
+}
 
 typedef char registration_fits[(sizeof(s_registered_callback) <=
     sizeof(((bink_read_state *)0)->sound_callback) + sizeof(((bink_read_state *)0)->sound_callback_control)) ? 1 : -1];
@@ -760,7 +764,7 @@ extern "C" bink_read_state *BinkOpen(const void *data, unsigned long flags)
             thread = RADCB_allocate_handler(-13);
             if (thread)
                 RADCB_resume_handler(thread);
-            g_bink_sound_thread = (long)(size_t)thread;
+            g_bink_sound_thread = address_from_pointer(thread);
         }
         if (thread) {
             RADCB_register_callback(thread, sound_registration(bink), (void (*)(void *))bink_get_priority_sound,

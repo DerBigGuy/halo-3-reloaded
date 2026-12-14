@@ -7,6 +7,7 @@
 #include "d3d_port_buffer.h"
 #include "d3d_port_texture.h"
 #include "vulkan_device.h"
+#include "cseries/pointer_utilities.h"
 
 namespace {
 
@@ -614,7 +615,7 @@ VOID WINAPI XGSetVertexBufferHeader(UINT Length, DWORD Usage, D3DPOOL Pool, UINT
     // memory D3D did not write: Xenos byte order (d3d_port_buffer.h)
     pVertexBuffer->Identifier = PORT_D3D_BUFFER_ID_XENOS_ORDER;
     if (Offset != 0)
-        port_vk_memory_placed((const void *)(size_t)Offset, Length);
+        port_vk_memory_placed(pointer_from_address(Offset), Length);
 }
 
 VOID WINAPI XGSetIndexBufferHeader(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, UINT Offset,
@@ -630,7 +631,7 @@ VOID WINAPI XGSetIndexBufferHeader(UINT Length, DWORD Usage, D3DFORMAT Format, D
     pIndexBuffer->Size = Length;
     pIndexBuffer->Identifier = PORT_D3D_BUFFER_ID_XENOS_ORDER;
     if (Offset != 0)
-        port_vk_memory_placed((const void *)(size_t)Offset, Length);
+        port_vk_memory_placed(pointer_from_address(Offset), Length);
 }
 
 VOID WINAPI XGSetConstantBufferHeader(UINT VectorCount, DWORD Usage, UINT Offset, IDirect3DConstantBuffer9 *pConstantBuffer)
@@ -648,18 +649,18 @@ VOID WINAPI XGOffsetResourceAddress(IDirect3DResource9 *pResource, VOID *pBaseAd
 {
     if (!pResource)
         return;
-    DWORD base = (DWORD)(size_t)pBaseAddress;
+    DWORD base = address_from_pointer(pBaseAddress);
     switch (pResource->Common & D3DCOMMON_TYPE_MASK) {
     case D3DCOMMON_TYPE_VERTEXBUFFER: {
         D3DVertexBuffer *vb = (D3DVertexBuffer *)pResource;
         vb->Format.BaseAddress += (base >> 2);
-        port_vk_memory_placed((const void *)((size_t)(DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
+        port_vk_memory_placed(pointer_from_address((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
         break;
     }
     case D3DCOMMON_TYPE_INDEXBUFFER: {
         D3DIndexBuffer *ib = (D3DIndexBuffer *)pResource;
         ib->Address += base;
-        port_vk_memory_placed((const void *)(size_t)ib->Address, ib->Size);
+        port_vk_memory_placed(pointer_from_address(ib->Address), ib->Size);
         break;
     }
     case D3DCOMMON_TYPE_TEXTURE: {
@@ -679,9 +680,9 @@ VOID WINAPI XGOffsetBaseTextureAddress(IDirect3DBaseTexture9 *pTexture, VOID *pB
     if (!pTexture)
         return;
     if (pBaseAddress)
-        pTexture->Format.BaseAddress += ((DWORD)(size_t)pBaseAddress >> 12);
+        pTexture->Format.BaseAddress += (address_from_pointer(pBaseAddress) >> 12);
     if (pMipAddress && pTexture->Format.MaxMipLevel > 0)
-        pTexture->Format.MipAddress += ((DWORD)(size_t)pMipAddress >> 12);
+        pTexture->Format.MipAddress += (address_from_pointer(pMipAddress) >> 12);
 }
 
 VOID WINAPI XGOffsetSurfaceAddress(IDirect3DSurface9 *pSurface, INT SurfaceOffset, INT HierarchicalZOffset)
@@ -747,12 +748,12 @@ int port_d3d_texture_get_source(const void *texture_header, s_port_d3d_texture_s
     const DWORD mip_subpage = pair
         ? ((id >> PORT_D3D_TEXTURE_ID_MIP_SUBPAGE_SHIFT) & PORT_D3D_TEXTURE_ID_SUBPAGE_MASK) * PORT_D3D_TEXTURE_ID_SUBPAGE_UNIT : 0;
     if (f.BaseAddress)
-        out->base = (const void *)(size_t)(((DWORD)f.BaseAddress << 12) + base_subpage);
+        out->base = pointer_from_address(((DWORD)f.BaseAddress << 12) + base_subpage);
     if (d.levels > 1) {
         if (pair && (id & PORT_D3D_TEXTURE_ID_MIPS_AT_BASE))
             out->mip = out->base;
         else if (f.MipAddress)
-            out->mip = (const void *)(size_t)(((DWORD)f.MipAddress << 12) + mip_subpage);
+            out->mip = pointer_from_address(((DWORD)f.MipAddress << 12) + mip_subpage);
         // MinMipLevel 1: the GPU never addresses level 0. A texture whose high-resolution level is not loaded is set up
         // this way, with the base left at its unrelocated offset (XGOffsetBaseTextureAddress with no base address), so
         // its base is no memory at all; texture_convert.h starts such a texture at level 1. That holds when the mips

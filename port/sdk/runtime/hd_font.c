@@ -67,7 +67,7 @@ PORT_MS_ABI int port_hd_font_available(void)
         __atomic_store_n(&g_fonts.initialized, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_fonts.initialized, __ATOMIC_ACQUIRE) != 2)
-            __builtin_ia32_pause();
+            port_spin_wait_hint();
     }
     return g_fonts.available;
 }

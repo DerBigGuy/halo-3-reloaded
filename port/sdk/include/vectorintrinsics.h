@@ -103,7 +103,12 @@ static inline port_v4su port_vmx_i32_to_u32(port_v4si s)
 
 static inline unsigned int port_vmx_cr6(port_v4su mask)
 {
+#if defined(_M_ARM64)
+    const port_v4su sign = mask >> 31;
+    const unsigned int m = sign[0] | (sign[1] << 1) | (sign[2] << 2) | (sign[3] << 3);
+#else
     int m = __builtin_ia32_movmskps(port_vmx_u32_to_f32(mask));
+#endif
     return (m == 0xf) ? 0x80u : ((m == 0) ? 0x20u : 0u);
 }
 
@@ -212,8 +217,13 @@ static inline __vector4 port_vmx_vmaxfp(__vector4 VRA, __vector4 VRB)
 {
     port_v4sf a = port_vmx_to_v4sf(VRA);
     port_v4sf b = port_vmx_to_v4sf(VRB);
+#if defined(_M_ARM64)
+    port_v4su m1 = port_vmx_f32_to_u32(a > b ? a : b);
+    port_v4su m2 = port_vmx_f32_to_u32(b > a ? b : a);
+#else
     port_v4su m1 = port_vmx_f32_to_u32(__builtin_ia32_maxps(a, b));
     port_v4su m2 = port_vmx_f32_to_u32(__builtin_ia32_maxps(b, a));
+#endif
     port_v4su res = m1 & m2; /* +0.0 beats -0.0 when a == b */
     port_v4su nan_a = port_vmx_i32_to_u32(a != a);
     port_v4su nan_b = port_vmx_i32_to_u32(b != b);
@@ -229,8 +239,13 @@ static inline __vector4 port_vmx_vminfp(__vector4 VRA, __vector4 VRB)
 {
     port_v4sf a = port_vmx_to_v4sf(VRA);
     port_v4sf b = port_vmx_to_v4sf(VRB);
+#if defined(_M_ARM64)
+    port_v4su m1 = port_vmx_f32_to_u32(a < b ? a : b);
+    port_v4su m2 = port_vmx_f32_to_u32(b < a ? b : a);
+#else
     port_v4su m1 = port_vmx_f32_to_u32(__builtin_ia32_minps(a, b));
     port_v4su m2 = port_vmx_f32_to_u32(__builtin_ia32_minps(b, a));
+#endif
     port_v4su res = m1 | m2; /* -0.0 beats +0.0 when a == b */
     port_v4su nan_a = port_vmx_i32_to_u32(a != a);
     port_v4su nan_b = port_vmx_i32_to_u32(b != b);
@@ -472,12 +487,28 @@ static inline __vector4 port_vmx_vcfsx(__vector4 VRB, unsigned short scale)
 
 static inline __vector4 port_vmx_vctsxs(__vector4 VRB, unsigned int scale)
 {
-    typedef float port_v4sf_a16 __attribute__((vector_size(16)));
     unsigned int fbits = (127u + (scale & 31u)) << 23;
     float factor;
     __builtin_memcpy(&factor, &fbits, 4);
     port_v4sf fvec = { factor, factor, factor, factor };
     port_v4sf s = port_vmx_to_v4sf(VRB) * fvec;
+#if defined(_M_ARM64)
+    // Clamp before casting, since a float-to-int cast outside the signed range has undefined behavior.
+    port_v4si converted;
+    for (unsigned int i = 0; i < 4; ++i) {
+        const float value = s[i];
+        if (value >= 2147483648.0f)
+            converted[i] = 2147483647;
+        else if (value < -2147483648.0f)
+            converted[i] = -2147483647 - 1;
+        else if (value != value)
+            converted[i] = 0;
+        else
+            converted[i] = (int)value;
+    }
+    return port_vmx_from_v4su(port_vmx_i32_to_u32(converted));
+#else
+    typedef float port_v4sf_a16 __attribute__((vector_size(16)));
     port_v4sf max_f = { 2147483648.0f, 2147483648.0f, 2147483648.0f, 2147483648.0f };
     port_v4su ge_max = port_vmx_i32_to_u32(s >= max_f);
     port_v4su not_nan = port_vmx_i32_to_u32(s == s);
@@ -487,6 +518,7 @@ static inline __vector4 port_vmx_vctsxs(__vector4 VRB, unsigned int scale)
     port_v4su int_max = { 0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu };
     res = ((res & ~ge_max) | (int_max & ge_max)) & not_nan;
     return port_vmx_from_v4su(res);
+#endif
 }
 
 #ifndef PORT_VMX128_IMPL

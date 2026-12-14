@@ -37,6 +37,7 @@
 
 #include "bink/binkread.h"
 #include "bink/binkxa.h"
+#include "cseries/pointer_utilities.h"
 #include "bink/radmem.h"
 #include "bink/rad_timer.h"
 #include "bink_xaudio_voice.h"
@@ -91,7 +92,7 @@ typedef char last_position_before_start_time[
     (offsetof(SNDCHANNEL, initial_bytes) + 3 * sizeof(unsigned) <= offsetof(SNDCHANNEL, start_time)) ? 1 : -1];
 
 inline bink_sound_entry *entry_of(BINKSND *sound) { return (bink_sound_entry *)sound; }
-inline void *voice_of(const SNDCHANNEL *channel) { return (void *)(size_t)channel->voice.handle; }
+inline void *voice_of(const SNDCHANNEL *channel) { return pointer_from_address(channel->voice.handle); }
 inline s_channel_private *channel_private(SNDCHANNEL *channel) { return (s_channel_private *)channel->private_data; }
 inline unsigned &chunk_bytes(SNDCHANNEL *channel) { return channel_private(channel)->chunk_bytes; }
 inline unsigned &ring_rate(SNDCHANNEL *channel) { return channel_private(channel)->ring_rate; }
@@ -213,7 +214,7 @@ void start_streaming(SNDCHANNEL *channel)
     BINKSND *sound = (BINKSND *)((char *)channel - offsetof(BINKSND, channel));
     channel->paused = 1;
     bink_xaudio_voice_submit_ring(voice_of(channel), channel->buffer, channel->buffer_size);
-    XAudioSourceVoice_Start(channel->voice.handle, 0);
+    XAudioSourceVoice_Start(bink_voice_arg(channel->voice), 0);
     channel->closing = 0;
     const unsigned align = block_align(sound), begun = RADTimerRead();
     unsigned started = begun;
@@ -227,7 +228,7 @@ void start_streaming(SNDCHANNEL *channel)
         } else if (!moved && RADTimerRead() - started > k_chunk_ms) {
             if (RADTimerRead() - begun > k_start_give_up_ms)
                 break;
-            XAudioSourceVoice_Start(channel->voice.handle, 0);
+            XAudioSourceVoice_Start(bink_voice_arg(channel->voice), 0);
             channel->closing = 0;
             started = RADTimerRead();
             first = bink_xaudio_voice_position(voice_of(channel), align);
@@ -272,7 +273,7 @@ int Open(BINKSND *sound, unsigned int frequency, int bits, int channels, unsigne
     void *voice = bink_xaudio_voice_create(frequency, (unsigned)channels, (unsigned)bits);
     if (voice == 0)
         return 0;
-    channel->voice.handle = (unsigned int)(size_t)voice;
+    channel->voice.handle = address_from_pointer(voice);
     ring_rate(channel) = frequency;
     entry->latency = 0;
     const unsigned bytes_per_second = (unsigned)(bits >> 3) * (unsigned)channels * frequency;
@@ -287,7 +288,7 @@ int Open(BINKSND *sound, unsigned int frequency, int bits, int channels, unsigne
                            movie->frame_rate);
     channel->buffer = (unsigned char *)radmalloc((int)channel->buffer_size, 0, 0, 0, 0, 0);
     if (channel->buffer == 0) {
-        XAudioVoice_Release((int)channel->voice.handle);
+        XAudioVoice_Release(bink_voice_arg(channel->voice));
         channel->voice.handle = 0;
         return 0;
     }

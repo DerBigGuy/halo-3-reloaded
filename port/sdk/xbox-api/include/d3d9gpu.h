@@ -3,6 +3,10 @@
 #ifndef _D3D9GPU_H_
 #define _D3D9GPU_H_
 
+#ifdef PORT_MACOS_ARM64
+#include <port_xbox_address.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,13 +31,17 @@ extern "C" {
 // Physical (GPU) address of a physical-memory CPU pointer: the low 512 MB, plus 4 KB for the 0xE0000000+ range.
 static __forceinline DWORD GPU_CONVERT_CPU_TO_GPU_ADDRESS(CONST void* CpuAddress)
 {
-    UINT_PTR address = (UINT_PTR) CpuAddress;
+    DWORD address = (DWORD)(UINT_PTR)CpuAddress;
     return ((DWORD) address & GPU_ADDRESS_MASK) + (DWORD) (((address >> 20) + 0x200) & 0x1000);
 }
 
 static __forceinline void* GPU_CONVERT_GPU_TO_CPU_CACHED_READONLY_ADDRESS(DWORD GpuAddress)
 {
+#ifdef PORT_MACOS_ARM64
+    return port_xbox_pointer(GpuAddress + GPU_CPU_CACHED_READONLY_VIRTUAL_ADDRESS);
+#else
     return (void*) (UINT_PTR) (GpuAddress + GPU_CPU_CACHED_READONLY_VIRTUAL_ADDRESS);
+#endif
 }
 
 static __forceinline void* GPU_CONVERT_CPU_TO_CPU_CACHED_READONLY_ADDRESS(CONST void* CpuAddress)

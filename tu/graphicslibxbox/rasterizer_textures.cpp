@@ -1,6 +1,9 @@
 // graphicslibxbox/rasterizer_textures.obj: from the records 0x45ed90 0x45ee28
 // @flags /TP /O2
 #include <stddef.h>
+#if !defined(_XBOX) || defined(__clang__)
+#include "cseries/pointer_utilities.h"
+#endif
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_textures.h"
 #include "rasterizer/xenon/rasterizer_xenon_device_caps.h"
@@ -41,7 +44,7 @@ void *rasterizer_texture_lock_bits(D3DTexture **texture_slot, int overwrite, lon
   bool valid = (slot == 0 || slot == -1) ? false : true;
   _D3DLOCKED_RECT locked;
   if (valid) {
-    texture = (D3DTexture *)(unsigned __int64)(unsigned long)slot;
+    texture = static_cast<D3DTexture *>(pointer_from_address((unsigned long)slot));
   }
 #else
   ptrdiff_t slot = (ptrdiff_t)*texture_slot;

@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# port/build/macos/build.sh: builds the Halo 3 PC port for macOS (x86_64; runs natively on Intel, under Rosetta 2 on
-# Apple silicon) -> build-pc/macos/halo3.
+# port/build/macos/build.sh: builds the Halo 3 PC port for macOS. The default target is x86_64.
 #
 # The game code needs the MS C++ ABI and a 4-byte long (the decompiled Xbox code), which clang only offers for
-# windows-msvc triples, whose object format cannot be Mach-O: units compile to LLVM IR for x86_64-pc-windows-msvc-elf,
+# windows-msvc triples, whose object format cannot be Mach-O: units compile to LLVM IR for the Microsoft target.
 # ir2macho.py retargets the IR, and clang lowers it to Mach-O (compile_unit.sh). The repository must be on a
 # case-sensitive volume: the SDK include forwarders (PPCIntrinsics.h / ppcintrinsics.h) collide on a case-insensitive
 # one (hdiutil create -type SPARSEBUNDLE -fs "Case-sensitive APFS" -size 60g -volname halo3-src ...).
 #
-# usage: port/build/macos/build.sh [JOBS]      CLEAN=1 rebuilds everything
+# usage: port/build/macos/build.sh [--arm64 | --arm64-objects] [JOBS]
+# CLEAN=1 rebuilds the requested target. --arm64-objects builds the game and SDK objects only.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+export PORT_MACOS_GAME_ARCH=x86_64
+objects_only=0
+case ${1:-} in
+  --arm64-objects) export PORT_MACOS_GAME_ARCH=arm64; objects_only=1; shift ;;
+  --arm64) export PORT_MACOS_GAME_ARCH=arm64; shift ;;
+esac
 jobs=${1:-$(sysctl -n hw.ncpu)}
 out=${OUT_DIR:-$repo/build-pc/macos}
 min=14.4
-tgt=x86_64-apple-macos$min
+tgt=$PORT_MACOS_GAME_ARCH-apple-macos$min
 cd "$repo"
 probe=$(mktemp -d "$repo/.casecheck.XXXXXX"); touch "$probe/a" "$probe/A"; n=$(ls "$probe" | wc -l); rm -rf "$probe"
 if [ "$n" -ne 2 ]; then
@@ -25,11 +31,16 @@ fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 obj=$out/obj
+exe=$out/halo3
+if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then
+  obj=$out/obj-arm64
+  exe=$out/halo3-arm64
+fi
 if [ "${CLEAN:-}" = 1 ]; then
   rm -rf "$obj"
-  rm -f "$out/halo3" "$out/halo3.tmp"
+  if [ "$objects_only" = 0 ]; then rm -f "$exe" "$exe.tmp"; fi
 fi
-mkdir -p "$obj"/{game,rt,data,gpu,extra}
+mkdir -p "$obj"/{game,extra}
 
 stale_deps=$(python3 "$here/stale.py" "$obj")
 stale() {
@@ -69,10 +80,17 @@ for src in port/probe/extra/*.cpp; do
   if stale_game "$src" "$o"; then "$here/compile_unit.sh" "$repo" "$obj/extra" "$src"; fi
   link_objects+=("$o")
 done
+if [ "$objects_only" = 1 ]; then
+  echo "build.sh: ARM64 game, SDK and probe objects in $obj"
+  exit 0
+fi
 
 # 2. Host code: the runtime (C and Objective-C), data conversion and the renderer, for the native ABI.
-host_c=(-fms-extensions -fno-builtin -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Wall -Wextra -Werror -O2)
-host_cpp=(-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 -mstackrealign -Iinclude -O2)
+mkdir -p "$obj"/{rt,data,gpu}
+host_arch=(-mstackrealign)
+if [ "$PORT_MACOS_GAME_ARCH" = arm64 ]; then host_arch=(-DPORT_MACOS_ARM64=1 -ffp-contract=off); fi
+host_c=(-fms-extensions -fno-builtin -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 "${host_arch[@]}" -Wall -Wextra -Werror -O2)
+host_cpp=(-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -include "$repo/port/sdk/runtime/port_abi.h" -DHALO3_64BIT=1 "${host_arch[@]}" -Iinclude -O2)
 host_jobs=()
 add() {
   local kind=$1 src=$2 o=$obj/$3/${2//\//_}.o
@@ -141,7 +159,13 @@ response_arg() {
 frameworks=(-framework AppKit -framework Foundation -framework QuartzCore -framework Metal -framework CoreAudio -framework AudioToolbox
   -framework AVFoundation -framework CoreFoundation -framework GameController -framework CoreHaptics -framework IOKit
   -framework Carbon -framework CoreGraphics -framework SystemConfiguration -framework Security)
-flags=(--target=$tgt -Wl,-pagezero_size,0x1000 -Wl,-no_pie -Wl,-no_deduplicate -Wl,-w -g)
+flags=(--target=$tgt -Wl,-no_deduplicate -Wl,-w -g)
+if [ "$PORT_MACOS_GAME_ARCH" = x86_64 ]; then
+  flags+=(-Wl,-pagezero_size,0x1000 -Wl,-no_pie)
+else
+  # The game has packed static structures with pointers that are only four-byte aligned.
+  flags+=(-Wl,-no_fixup_chains)
+fi
 flags+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$here/Info.plist")
 link() { clang "${flags[@]}" -o "$1" @"$obj/objects.txt" "${frameworks[@]}" -lc++ ${LINK_EXTRA:-}; }
 lowering() {  # re-lower an object's retained IR with its weak list
@@ -151,10 +175,10 @@ lowering() {  # re-lower an object's retained IR with its weak list
     && clang --target=$tgt -c -x ir "$base.ll" -o "$o.tmp" && mv -f "$o.tmp" "$o" && rm -f "$base.ll"
 }
 for attempt in 1 2 3 4 5; do
-  if link "$out/halo3.tmp" > "$obj/link.log" 2>&1; then
-    codesign --force --sign - --entitlements "$here/entitlements.plist" "$out/halo3.tmp"
-    mv -f "$out/halo3.tmp" "$out/halo3"
-    echo "build.sh: $out/halo3"; exit 0
+  if link "$exe.tmp" > "$obj/link.log" 2>&1; then
+    codesign --force --sign - --entitlements "$here/entitlements.plist" "$exe.tmp"
+    mv -f "$exe.tmp" "$exe"
+    echo "build.sh: $exe"; exit 0
   fi
   progress=0
   if grep -q "^duplicate symbol" "$obj/link.log"; then

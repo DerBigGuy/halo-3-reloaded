@@ -1,7 +1,7 @@
 # macOS port
 
-The game builds for x86_64 and requires macOS 14.4 or later. It runs natively on Intel Macs and uses Rosetta 2 on
-Apple silicon. The asset tools build for the host architecture.
+The game requires macOS 14.4 or later. The default x86_64 build runs on Intel Macs and through Rosetta 2 on
+Apple silicon. Build with `--arm64` to run natively on Apple silicon. The asset tools build for the host architecture.
 
 Status: builds, boots, plays audio (CoreAudio), opens a Cocoa window and renders: the main menu with its 3D background
 and the first campaign level (HUD, weapon, foliage, lighting) through the Vulkan renderer over MoltenVK, checked from
@@ -21,22 +21,29 @@ Linux and Windows drivers tolerate. Untested: gamepad rumble, voice chat, the on
    `port/build/macos/setup.sh /path/to/halo3-disc` (default.pe + the ABI 6 shader pack).
 3. `port/build/macos/build.sh` -> `build-pc/macos/halo3`. Incremental builds track compiler dependencies and the
    link fails on unresolved symbols. `CLEAN=1` rebuilds the game and keeps the installed libraries and tools.
-4. MoltenVK: the game is x86_64, so it needs an **x86_64** `libMoltenVK.dylib` in `build-pc/macos/lib/`
-   (Homebrew's is arm64-only; the Intel bottle's copy works).
-5. On Apple silicon, install Rosetta if needed with `softwareupdate --install-rosetta`.
+4. Install a `libMoltenVK.dylib` with the matching architecture in `build-pc/macos/lib/`.
+   The MoltenVK release's universal macOS dylib works with both builds.
+5. To run the x86_64 build on Apple silicon, install Rosetta if needed with `softwareupdate --install-rosetta`.
    Run `HALO3_DISC=/path/to/halo3-disc port/build/macos/run.sh`.
 
 The build uses the original fonts by default. For optional HD text, add the FreeType include directory to `CPATH`
-when building and put an x86_64-compatible `libfreetype.6.dylib` in `build-pc/macos/lib/`.
+when building and put an architecture-compatible `libfreetype.6.dylib` in `build-pc/macos/lib/`.
 
 Halo 3 Online HTTPS uses the macOS trust store. Set `HALO3_TLS_CA_FILE` when connecting to a server that requires a
 custom CA certificate.
 
 ## Launch from Finder
 
-After building the x86-64 executable and placing MoltenVK in its `lib` directory, run
-`port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"`. Set `TOOLS_DIR` to use existing
-x86-64 or universal tools. The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
+Build the game for the desired architecture and place a matching MoltenVK in its `lib` directory.
+Then package the app for that architecture.
+
+```sh
+port/build/macos/package.sh --x86_64 "$HOME/Applications/Halo 3 Intel.app"
+port/build/macos/package.sh --arm64 "$HOME/Applications/Halo 3 ARM64.app"
+```
+
+Set `TOOLS_DIR` to use existing tools for the requested architecture or universal tools.
+The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
 Use a `.dmg` destination with `package.sh` to make a disk image for installation. Open the image and drag Halo 3
 to Applications. Halo 3 checks for a newer installer for your architecture on launch. You can also choose
@@ -85,19 +92,30 @@ folder. The app imports the maps and includes them in its shader pack. Command-l
 `HALO3_DLC=/path/to/dlc` for both `setup.sh` and `run.sh`.
 
 ## How it works
-- Game units need the MS C++ ABI and a 4-byte `long`; clang offers that only for windows-msvc triples, which cannot be
-  Mach-O. `compile_unit.sh` emits IR for `x86_64-pc-windows-msvc-elf`; `ir2macho.py` strips COMDATs, fixes sections,
-  makes the Win64 calling convention explicit, renames libc references to the `__ms_*` forwarders, and weakens
-  duplicate definitions; clang lowers the result to Mach-O.
+- Game units need the MS C++ ABI and a 4-byte `long`. `compile_unit.sh` emits IR for the corresponding Windows target.
+  `ir2macho.py` strips COMDATs, fixes sections, makes the Win64 calling convention explicit, renames libc references
+  to the `__ms_*` forwarders, and weakens duplicate definitions. Clang lowers the result to Mach-O.
 - The process `main` runs the Cocoa loop; the game's `main` (`__real_main`) runs on its own thread (`entry_macos.c`).
 - Platform layers: `port/sdk/*/*_macos.{c,m}`.
 
 ## Native Apple silicon
 
-The ARM64 compiler can preserve the game's Microsoft C++ ABI and 32-bit `long`. The current runtime still uses
-fixed Xbox memory windows below 4 GiB, where a standard arm64 macOS process cannot map memory. A native build needs
-relocated Xbox memory windows and pointer translation that preserves the 32-bit tag and cache formats. It also needs
-ARM64 implementations of the remaining x86-specific instructions and fiber context switching.
+Run the same asset setup as above, then build and launch with:
+
+```sh
+port/build/macos/build.sh --arm64
+HALO3_DISC=/path/to/halo3-disc port/build/macos/run.sh --arm64
+```
+
+The native executable is `build-pc/macos/halo3-arm64`. Use `--arm64-objects` to compile the game and SDK objects only.
+Both commands use `build-pc/macos/obj-arm64`.
+
+On an Apple M5 Max, the native build opened the main menu in a Cocoa window, initialized CoreAudio, and rendered
+gameplay in Sierra 117 and an offline Valhalla match.
+
+The ARM64 kernel maps Xbox memory in a 4 GiB arena above the low address range reserved by macOS. The physical
+memory and its read-only alias keep their Xbox offsets. Tag and resource pointers still occupy 32 bits, including
+pointers to static resources embedded in the executable.
 
 ## Performance (Apple M3, 10-core GPU, Rosetta 2)
 Measured with `HALO3_FRAME_STATS=300` and `HALO3_GPU_PASS_TRACE=300`: the main menu holds the 30 FPS cap; the first

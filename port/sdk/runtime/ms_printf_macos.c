@@ -14,7 +14,7 @@
 
 extern int snprintf(char *, size_t, const char *, ...);
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 typedef __builtin_ms_va_list port_ms_va_list;
 #else
 typedef va_list port_ms_va_list;

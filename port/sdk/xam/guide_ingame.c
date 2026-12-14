@@ -37,7 +37,7 @@ static struct {
 static void layout_lock(void)
 {
     while (__atomic_test_and_set(&g_ingame.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void layout_unlock(void) { __atomic_clear(&g_ingame.busy, __ATOMIC_RELEASE); }
 
@@ -542,7 +542,7 @@ static struct {
 static void toast_lock(void)
 {
     while (__atomic_test_and_set(&g_toasts.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void toast_unlock(void) { __atomic_clear(&g_toasts.busy, __ATOMIC_RELEASE); }
 

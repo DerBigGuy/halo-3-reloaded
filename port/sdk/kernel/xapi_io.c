@@ -55,7 +55,7 @@ static volatile char port_apc_busy;
 static void port_apc_lock(void)
 {
     while (__atomic_test_and_set(&port_apc_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void port_apc_unlock(void) { __atomic_clear(&port_apc_busy, __ATOMIC_RELEASE); }
 

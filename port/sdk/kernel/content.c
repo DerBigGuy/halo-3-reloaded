@@ -64,7 +64,7 @@ static volatile char port_content_busy;
 static void port_content_lock(void)
 {
     while (__atomic_test_and_set(&port_content_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 
 static void port_content_unlock(void)

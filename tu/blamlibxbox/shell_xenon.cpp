@@ -199,7 +199,11 @@ static __forceinline long shell_xenon_exception_filter(unsigned long exception_c
 // @address 0x1a82a8 main
 int main(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    physical_memory_system_malloc(0x1a790000, physical_memory_map_physical_address(0x05470000), 4);
+#else
     physical_memory_system_malloc(0x1a790000, (void *)0xa5470000, 4);
+#endif
     memset(&g_physical_memory_globals, 0, sizeof(g_physical_memory_globals));
     g_physical_memory_globals.initialized = 1;
     g_physical_memory_globals.current_stage = 0;
@@ -228,7 +232,11 @@ int main(void)
     }
     physical_memory_pop_stage(1);
     memset(&g_physical_memory_globals, 0, sizeof(g_physical_memory_globals));
+#if !defined(_XBOX) || defined(__clang__)
+    XPhysicalFree(physical_memory_map_physical_address(0x05470000));
+#else
     XPhysicalFree((void *)0xa5470000);
+#endif
     return 0;
 }
 

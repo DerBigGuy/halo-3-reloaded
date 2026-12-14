@@ -4,6 +4,11 @@
 
 #include "data_crt.h"
 
+#ifdef PORT_MACOS_ARM64
+#include "../sdk/kernel/guest_memory_macos.h"
+#include <sys/mman.h>
+#endif
+
 // Private tag-load hooks in resource_swap.cpp.
 void port_resource_invalidate_page_index(const void *tag_buffer);
 void port_resource_register_page_index(const void *header, const void *tag_buffer);
@@ -488,11 +493,11 @@ struct s_private_copy {
     uint32_t struct_idx;
     uint32_t count;
 };
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
 #ifdef _WIN32
 extern "C" void *port_low4g_reserve_commit(size_t size);
 extern "C" void port_low4g_release(void *base);
-#else
+#elif !defined(PORT_MACOS_ARM64)
 #include <sys/mman.h>
 #endif
 
@@ -520,6 +525,9 @@ static void *private_low32_alloc(const void *tag_buffer, uint32_t size) {
 #ifdef _WIN32
     void *mem = port_low4g_reserve_commit(map_sz);
     if (!mem) return 0;
+#elif defined(PORT_MACOS_ARM64)
+    void *mem = port_guest_map(0, map_sz, 0x10000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1);
+    if (mem == MAP_FAILED) return 0;
 #else
     void *mem = mmap(0, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
     if (mem == MAP_FAILED) return 0;
@@ -528,6 +536,8 @@ static void *private_low32_alloc(const void *tag_buffer, uint32_t size) {
     if (!a) {
 #ifdef _WIN32
         port_low4g_release(mem);
+#elif defined(PORT_MACOS_ARM64)
+        port_guest_unmap(mem, map_sz);
 #else
         munmap(mem, map_sz);
 #endif
@@ -550,6 +560,8 @@ static void private_low32_release(const void *tag_buffer) {
             *pp = a->next;
 #ifdef _WIN32
             port_low4g_release(a->base);
+#elif defined(PORT_MACOS_ARM64)
+            port_guest_unmap(a->base, a->size);
 #else
             munmap(a->base, a->size);
 #endif
@@ -574,7 +586,7 @@ static void release_private_copies(const void *tag_buffer) {
     uint32_t kept = 0;
     for (uint32_t i = 0; i < g_private_count; ++i) {
         if (g_private_copies[i].tag_buffer == tag_buffer) {
-#if !(defined(__x86_64__) || defined(_M_X64))
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64))
             free(g_private_copies[i].data);
 #endif
         } else {
@@ -582,7 +594,7 @@ static void release_private_copies(const void *tag_buffer) {
         }
     }
     g_private_count = kept;
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
     private_low32_release(tag_buffer);
     private_low32_release(&g_havok_unpack_arena_owner);
 #endif
@@ -599,7 +611,7 @@ static void *private_copy_alloc(
         g_private_copies = grown;
         g_private_capacity = capacity;
     }
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
     void *data = private_low32_alloc(tag_buffer, size);
 #else
     void *data = malloc(size ? size : 1u);

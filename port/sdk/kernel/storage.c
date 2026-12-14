@@ -47,7 +47,7 @@ static char port_cache1_root[PORT_STORAGE_PATH];
 static void port_storage_lock(void)
 {
     while (__atomic_test_and_set(&port_storage_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 
 static void port_storage_unlock(void)

@@ -41,6 +41,7 @@
 #include <math.h>
 #include "vulkan_device.h"
 #include "d3d_port_buffer.h"
+#include "cseries/pointer_utilities.h"
 #include "d3d9/device.h"
 #include "render/render_mesh.h"
 #include "render/render_objects_submission_globals.h"
@@ -938,7 +939,7 @@ bool publish_stream(s_port_device *pd, DWORD index)
     s_port_vk_stream stream = {};
     if (vb) {
         // CPU-created buffers may be persistently mapped and rewritten without another Lock.
-        stream.data = (const void *)((size_t)(DWORD)vb->Format.BaseAddress << 2);
+        stream.data = pointer_from_address((DWORD)vb->Format.BaseAddress << 2);
         stream.key = ((vb->Common & D3DCOMMON_D3DCREATED) || port_vk_buffer_was_mapped(vb, stream.data)) ? 0 : vb;
         stream.size = vb->Format.Size * 4u;
         stream.offset = binding.offset;
@@ -961,7 +962,7 @@ void publish_declaration(s_port_device *pd)
 {
     const s_vertex_shader_binding *binding;
     D3DVertexDeclaration *declaration = draw_declaration(pd->state, &binding);
-    const void *elements = declaration ? (const void *)(size_t)((s_null_object *)declaration)->payload[0] : 0;
+    const void *elements = declaration ? pointer_from_address(((s_null_object *)declaration)->payload[0]) : 0;
     if (pd->draw.declaration != elements) {
         pd->draw.declaration = elements;
         pd->dirty_mask |= PORT_VK_DIRTY_VDECL;
@@ -1017,7 +1018,7 @@ void apply_indices(s_port_device *pd, D3DIndexBuffer *buffer)
         return;
     s_port_vk_indices indices = {};
     if (buffer) {
-        indices.data = (const void *)(size_t)buffer->Address;
+        indices.data = pointer_from_address(buffer->Address);
         indices.key = ((buffer->Common & D3DCOMMON_D3DCREATED) || port_vk_buffer_was_mapped(buffer, indices.data)) ? 0 : buffer;
         indices.size = buffer->Size;
         indices.index_size = (buffer->Common & D3DINDEXBUFFER_INDEX32) ? 4u : 2u;
@@ -1265,9 +1266,9 @@ void register_tag_object(const void *object, uint32_t stage)
     const DWORD *words = (const DWORD *)((const char *)object + container);
     const DWORD identifier = ((const D3DResource *)object)->Identifier;
     if ((words[0] & 0xffffff00u) == k_container_magic)
-        register_shader(object, stage, words, (const void *)(size_t)identifier, true);
+        register_shader(object, stage, words, pointer_from_address(identifier), true);
     else if ((swap32(words[0]) & 0xffffff00u) == k_container_magic)
-        register_shader(object, stage, words, (const void *)(size_t)swap32(identifier), false);
+        register_shader(object, stage, words, pointer_from_address(swap32(identifier)), false);
 }
 
 void forward_render_target(DWORD index, D3DSurface *surface)
@@ -1433,7 +1434,7 @@ void record_sampler(s_port_device *pd, DWORD sampler)
     if (!a)
         return;
     a[0] = sampler;
-    a[1] = (DWORD)(size_t)pd->state.textures[sampler];
+    a[1] = address_from_pointer(pd->state.textures[sampler]);
     __builtin_memcpy(a + 2, fetch_of(pd, sampler), 24);
     for (int i = 0; i < k_row_state_count; i++)
         a[8 + i] = pd->state.sampler_states[sampler][k_row_states[i] / 4];
@@ -1449,12 +1450,12 @@ void capture_pending(s_port_device *pd)
     D3D::CDevice *d = pd->device;
     if (r->force_vertex_shader) {
         if (DWORD *a = record(r, k_op_vertex_shader, 1))
-            a[0] = (DWORD)(size_t)pd->state.vertex_shader;
+            a[0] = address_from_pointer(pd->state.vertex_shader);
         r->force_vertex_shader = false;
     }
     if (r->force_pixel_shader) {
         if (DWORD *a = record(r, k_op_pixel_shader, 1))
-            a[0] = (DWORD)(size_t)pd->state.pixel_shader;
+            a[0] = address_from_pointer(pd->state.pixel_shader);
         r->force_pixel_shader = false;
     }
     for (DWORD i = 0; i < 4; i++) {
@@ -1892,7 +1893,7 @@ void apply_op(s_port_device *pd, DWORD op, const DWORD *a, DWORD args, DWORD sel
         const DWORD sampler = a[0];
         if (sampler >= (DWORD)k_fetch_count)
             break;
-        apply_texture(pd, sampler, (D3DBaseTexture *)(size_t)a[1]);
+        apply_texture(pd, sampler, static_cast<D3DBaseTexture *>(pointer_from_address(a[1])));
         __builtin_memcpy(fetch_of(pd, sampler), a + 2, 24);
         for (int i = 0; i < k_row_state_count; i++)
             st.sampler_states[sampler][k_row_states[i] / 4] = a[8 + i];
@@ -1917,14 +1918,14 @@ void apply_op(s_port_device *pd, DWORD op, const DWORD *a, DWORD args, DWORD sel
             change_flow(pd);
         }
         break;
-    case k_op_vertex_shader: apply_vertex_shader(pd, (D3DVertexShader *)(size_t)a[0]); break;
-    case k_op_pixel_shader: apply_pixel_shader(pd, (D3DPixelShader *)(size_t)a[0]); break;
-    case k_op_declaration: apply_declaration(pd, (D3DVertexDeclaration *)(size_t)a[0]); break;
+    case k_op_vertex_shader: apply_vertex_shader(pd, static_cast<D3DVertexShader *>(pointer_from_address(a[0]))); break;
+    case k_op_pixel_shader: apply_pixel_shader(pd, static_cast<D3DPixelShader *>(pointer_from_address(a[0]))); break;
+    case k_op_declaration: apply_declaration(pd, static_cast<D3DVertexDeclaration *>(pointer_from_address(a[0]))); break;
     case k_op_stream:
         if (a[0] < (DWORD)k_stream_count)
-            apply_stream(pd, a[0], (D3DVertexBuffer *)(size_t)a[1], a[2], a[3]);
+            apply_stream(pd, a[0], static_cast<D3DVertexBuffer *>(pointer_from_address(a[1])), a[2], a[3]);
         break;
-    case k_op_indices: apply_indices(pd, (D3DIndexBuffer *)(size_t)a[0]); break;
+    case k_op_indices: apply_indices(pd, static_cast<D3DIndexBuffer *>(pointer_from_address(a[0]))); break;
     case k_op_viewport: {
         float viewport[6];
         for (int i = 0; i < 6; i++)
@@ -1937,8 +1938,8 @@ void apply_op(s_port_device *pd, DWORD op, const DWORD *a, DWORD args, DWORD sel
         apply_scissor(pd, scissor);
         break;
     }
-    case k_op_render_target: apply_render_target(pd, a[0], (D3DSurface *)(size_t)a[1]); break;
-    case k_op_depth_stencil: apply_depth_stencil(pd, (D3DSurface *)(size_t)a[0]); break;
+    case k_op_render_target: apply_render_target(pd, a[0], static_cast<D3DSurface *>(pointer_from_address(a[1]))); break;
+    case k_op_depth_stencil: apply_depth_stencil(pd, static_cast<D3DSurface *>(pointer_from_address(a[0]))); break;
     case k_op_blend_state:
         if (a[0] < 4)
             write_blend_control(pd, a[0], a[1]);
@@ -1976,20 +1977,20 @@ void apply_op(s_port_device *pd, DWORD op, const DWORD *a, DWORD args, DWORD sel
     case k_op_resolve: {
         float color[4];
         __builtin_memcpy(color, a + 12, 16);
-        apply_resolve(pd, a[0], a[1] ? (const int *)(a + 2) : 0, (D3DBaseTexture *)(size_t)a[6],
+        apply_resolve(pd, a[0], a[1] ? (const int *)(a + 2) : 0, static_cast<D3DBaseTexture *>(pointer_from_address(a[6])),
                       a[7] ? (const int *)(a + 8) : 0, a[10], a[11], color, bits_float(a[16]), a[17]);
         break;
     }
-    case k_op_query: apply_query(pd, (D3DQuery *)(size_t)a[0], a[1]); break;
+    case k_op_query: apply_query(pd, static_cast<D3DQuery *>(pointer_from_address(a[0])), a[1]); break;
     case k_op_tiling_surfaces: {
         D3DSurface *render_targets[4];
         for (DWORD i = 0; i < 4; i++)
-            render_targets[i] = (D3DSurface *)(size_t)a[i];
-        apply_tiling_surfaces(pd, render_targets, (D3DSurface *)(size_t)a[4]);
+            render_targets[i] = static_cast<D3DSurface *>(pointer_from_address(a[i]));
+        apply_tiling_surfaces(pd, render_targets, static_cast<D3DSurface *>(pointer_from_address(a[4])));
         break;
     }
     case k_op_run_command_buffer: {
-        s_port_command_buffer *cb = port_command_buffer((D3DCommandBuffer *)(size_t)a[0]);
+        s_port_command_buffer *cb = port_command_buffer(static_cast<D3DCommandBuffer *>(pointer_from_address(a[0])));
         if (cb)
             run_command_buffer(pd, cb, select & a[1]);
         break;
@@ -2099,7 +2100,7 @@ bool shell_setup_quad(const s_shell_plan &p, DWORD op, const DWORD *a)
     }
     if (!decl) return false;
     const auto *object = (const s_null_object *)decl;
-    const auto *e = (const D3DVERTEXELEMENT9 *)(size_t)object->payload[0];
+    const auto *e = static_cast<const D3DVERTEXELEMENT9 *>(pointer_from_address(object->payload[0]));
     for (unsigned i = 0; e && i < object->payload[1]; ++i)
         if (e[i].Usage == D3DDECLUSAGE_POSITION && !e[i].UsageIndex)
             return !e[i].Stream && !e[i].Offset && e[i].Type == D3DDECLTYPE_FLOAT2;
@@ -2185,7 +2186,7 @@ bool shell_registers(s_shell_plan &p, DWORD op, const DWORD *a, DWORD n, bool fi
 {
     if (op == k_op_sampler) {
         if (n != 8 + k_row_state_count || a[0] >= k_fetch_count) return false;
-        const auto *tex = (const D3DBaseTexture *)(size_t)a[1];
+        const auto *tex = static_cast<const D3DBaseTexture *>(pointer_from_address(a[1]));
         const DWORD bit = 1u << a[0];
         if (tex) {
             p.sampler_pages[a[0]] = tex->Format.BaseAddress;
@@ -2261,12 +2262,13 @@ bool shell_group(s_shell_cursor &c, s_shell_plan &p, bool constants)
                 if ((v->role == 14 && !(p.cleared_roles & (1u << 14))) ||
                     (v->role == 19 && !(p.cleared_roles & (1u << 19))))
                     return false;
+                const auto *resolve = static_cast<const D3DBaseTexture *>(pointer_from_address(a[6]));
                 bool destination = false;
                 for (unsigned i = 0; i < g_shell.count; ++i)
-                    destination |= g_shell.views[i].role == v->role && (size_t)g_shell.views[i].resolve == a[6];
-                if (!destination || !shell_frame_texture(((D3DBaseTexture *)(size_t)a[6])->Format, p))
+                    destination |= g_shell.views[i].role == v->role && g_shell.views[i].resolve == resolve;
+                if (!destination || !shell_frame_texture(resolve->Format, p))
                     return false;
-                const DWORD page = ((D3DBaseTexture *)(size_t)a[6])->Format.BaseAddress;
+                const DWORD page = resolve->Format.BaseAddress;
                 const unsigned family = v->role == 3 ? 0u : v->role == 14 ? 2u : v->role == 19 ? 3u : 1u;
                 for (unsigned i = 0; i < 4; ++i)
                     if (p.resolve_pages[i] && (p.resolve_pages[i] == page) != (i == family)) return false;
@@ -2299,7 +2301,7 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
         case k_op_run_command_buffer: {
             if (child || n != 2)
                 return false;
-            auto *cb = port_command_buffer((D3DCommandBuffer *)(size_t)a[0]);
+            auto *cb = port_command_buffer(static_cast<D3DCommandBuffer *>(pointer_from_address(a[0])));
             if (!cb || !cb->payload || cb->payload_size < 16 || cb->payload[0] != k_payload_magic ||
                 cb->payload[1] != k_payload_version || cb->payload[2] > cb->payload_size / 4 - 4)
                 return false;
@@ -2313,19 +2315,19 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
         case k_op_tiling_surfaces:
             if (child || n != 5) return false;
             for (int i = 0; i < 5; ++i)
-                p.registered[i] = (D3DSurface *)(size_t)a[i];
+                p.registered[i] = static_cast<D3DSurface *>(pointer_from_address(a[i]));
             break;
         case k_op_render_target:
             if (n != 2 || a[0] >= 4) return false;
-            p.bound[a[0]] = (D3DSurface *)(size_t)a[1];
+            p.bound[a[0]] = static_cast<D3DSurface *>(pointer_from_address(a[1]));
             break;
         case k_op_depth_stencil:
             if (n != 1) return false;
-            p.bound[4] = (D3DSurface *)(size_t)a[0];
+            p.bound[4] = static_cast<D3DSurface *>(pointer_from_address(a[0]));
             break;
         case k_op_vertex_shader: case k_op_pixel_shader:
             if (n != 1) return false;
-            (op == k_op_vertex_shader ? p.vs : p.ps) = (const void *)(size_t)a[0];
+            (op == k_op_vertex_shader ? p.vs : p.ps) = static_cast<const void *>(pointer_from_address(a[0]));
             break;
         case k_op_viewport:
             if (n != 6) return false;
@@ -2353,7 +2355,7 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
                 const auto *v = shell_view(p.bound[4]);
                 if (child || n != 18 || roles[4] != 2 || !p.shadow_pending || a[0] != 0x14 ||
                     !a[1] || a[2] || a[3] || a[4] != p.shadow_size || a[5] != p.shadow_size ||
-                    a[6] != (size_t)v->resolve || a[8] || a[9] || a[10] || a[11])
+                    pointer_from_address(a[6]) != v->resolve || a[8] || a[9] || a[10] || a[11])
                     return false;
                 p.shadow_pending = false;
                 p.shadow_ready = true;
@@ -2402,7 +2404,7 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
         }
         case k_op_declaration:
             if (n != 1) return false;
-            p.declaration = (D3DVertexDeclaration *)(size_t)a[0];
+            p.declaration = static_cast<D3DVertexDeclaration *>(pointer_from_address(a[0]));
             break;
         case k_op_indices: if (n != 1) return false; break;
         case k_op_blend_state: if (n != 2) return false; break;
@@ -2808,12 +2810,12 @@ static void wait_resource_storage(D3DResource *resource)
     switch (resource->Common & D3DCOMMON_TYPE_MASK) {
     case D3DCOMMON_TYPE_VERTEXBUFFER: {
         const auto *vb = (D3DVertexBuffer *)resource;
-        port_vk_record_resource_idle(0, (const void *)((size_t)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
+        port_vk_record_resource_idle(0, pointer_from_address((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u);
         break;
     }
     case D3DCOMMON_TYPE_INDEXBUFFER: {
         const auto *ib = (D3DIndexBuffer *)resource;
-        port_vk_record_resource_idle(0, (const void *)(size_t)ib->Address, ib->Size);
+        port_vk_record_resource_idle(0, pointer_from_address(ib->Address), ib->Size);
         break;
     }
     case D3DCOMMON_TYPE_TEXTURE:
@@ -2973,7 +2975,7 @@ D3DVertexDeclaration *WINAPI D3DDevice_CreateVertexDeclaration(CONST D3DVERTEXEL
         memcpy(elements, pVertexElements, (count + 1) * sizeof(D3DVERTEXELEMENT9));
         elements[count].Stream = 0xff;
     }
-    decl->payload[0] = (DWORD)(size_t)elements;
+    decl->payload[0] = address_from_pointer(elements);
     decl->payload[1] = count;
     decl->Common = D3DCOMMON_TYPE_VERTEXDECLARATION | D3DCOMMON_D3DCREATED;
     decl->ReferenceCount = 1;
@@ -3021,7 +3023,7 @@ D3DConstantBuffer *WINAPI D3DDevice_CreateConstantBuffer(UINT VectorCount, DWORD
     if (!cb)
         return 0;
     void *mem = XPhysicalAlloc(VectorCount ? VectorCount * 16u : 16u, ~0ul, 4096u, PAGE_READWRITE);
-    XGSetConstantBufferHeader(VectorCount, Usage, (UINT)(size_t)mem, cb);
+    XGSetConstantBufferHeader(VectorCount, Usage, address_from_pointer(mem), cb);
     return cb;
 }
 
@@ -3097,7 +3099,7 @@ void WINAPI D3DDevice_SetRenderTarget_External(D3DDevice *pDevice, DWORD RenderT
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_render_target, 2)) {
             a[0] = RenderTargetIndex;
-            a[1] = (DWORD)(size_t)pRenderTarget;
+            a[1] = address_from_pointer(pRenderTarget);
         }
     }
     // A new render target 0 (or depth-stencil when RT0 is NULL) resets the viewport and the scissor rectangle to the
@@ -3138,7 +3140,7 @@ void WINAPI D3DDevice_SetDepthStencilSurface(D3DDevice *pDevice, D3DSurface *pZS
     apply_depth_stencil(pd, pZStencilSurface);
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_depth_stencil, 1))
-            a[0] = (DWORD)(size_t)pZStencilSurface;
+            a[0] = address_from_pointer(pZStencilSurface);
     }
     if (pd->state.render_targets[0] == 0 && pZStencilSurface) {
         s_port_vk_surface info;
@@ -3178,8 +3180,8 @@ void WINAPI D3DDevice_SetSurfaces(D3DDevice *pDevice, CONST D3DSURFACES *pSurfac
         if (pd->recording == &g_tiling.recording) {
             if (DWORD *a = record(pd->recording, k_op_tiling_surfaces, 5)) {
                 for (DWORD i = 0; i < 4; i++)
-                    a[i] = (DWORD)(size_t)pSurfaces->pRenderTarget[i];
-                a[4] = (DWORD)(size_t)pSurfaces->pDepthStencilSurface;
+                    a[i] = address_from_pointer(pSurfaces->pRenderTarget[i]);
+                a[4] = address_from_pointer(pSurfaces->pDepthStencilSurface);
             }
         }
     }
@@ -3265,7 +3267,7 @@ void *WINAPI D3DVertexBuffer_Lock(D3DVertexBuffer *pThis, UINT OffsetToLock, UIN
 {
     if (!pThis)
         return 0;
-    char *base = (char *)((size_t)pThis->Format.BaseAddress << 2);
+    char *base = static_cast<char *>(pointer_from_address((DWORD)pThis->Format.BaseAddress << 2));
     if (gpu())
         buffer_lock_gpu(pThis, base, OffsetToLock, lock_size(pThis->Format.Size * 4u, OffsetToLock, SizeToLock), Flags);
     return base + OffsetToLock;
@@ -3275,7 +3277,7 @@ void *WINAPI D3DIndexBuffer_Lock(D3DIndexBuffer *pThis, UINT OffsetToLock, UINT 
 {
     if (!pThis)
         return 0;
-    char *base = (char *)(size_t)pThis->Address;
+    char *base = static_cast<char *>(pointer_from_address(pThis->Address));
     if (gpu())
         buffer_lock_gpu(pThis, base, OffsetToLock, lock_size(pThis->Size, OffsetToLock, SizeToLock), Flags);
     return base + OffsetToLock;
@@ -3297,7 +3299,7 @@ void WINAPI D3DTexture_LockRect(D3DTexture *pThis, UINT Level, D3DLOCKED_RECT *p
         ? (pThis->Format.MipAddress << 12)
         : (pThis->Format.BaseAddress << 12);
     pLockedRect->Pitch = (INT)desc.RowPitch;
-    pLockedRect->pBits = (char *)(size_t)base + XGGetMipLevelOffset(pThis, 0, Level);
+    pLockedRect->pBits = static_cast<char *>(pointer_from_address(base)) + XGGetMipLevelOffset(pThis, 0, Level);
 }
 
 void WINAPI D3DCubeTexture_LockRect(D3DCubeTexture *pThis, D3DCUBEMAP_FACES FaceType, UINT Level,
@@ -3317,7 +3319,7 @@ void WINAPI D3DCubeTexture_LockRect(D3DCubeTexture *pThis, D3DCUBEMAP_FACES Face
         ? (pThis->Format.MipAddress << 12)
         : (pThis->Format.BaseAddress << 12);
     pLockedRect->Pitch = (INT)desc.RowPitch;
-    pLockedRect->pBits = (char *)(size_t)base + XGGetMipLevelOffset(pThis, (UINT)FaceType, Level);
+    pLockedRect->pBits = static_cast<char *>(pointer_from_address(base)) + XGGetMipLevelOffset(pThis, (UINT)FaceType, Level);
 }
 
 void WINAPI D3DArrayTexture_LockRect(D3DArrayTexture *pThis, UINT ArrayIndex, UINT Level,
@@ -3337,7 +3339,7 @@ void WINAPI D3DArrayTexture_LockRect(D3DArrayTexture *pThis, UINT ArrayIndex, UI
         ? (pThis->Format.MipAddress << 12)
         : (pThis->Format.BaseAddress << 12);
     pLockedRect->Pitch = (INT)desc.RowPitch;
-    pLockedRect->pBits = (char *)(size_t)base + XGGetMipLevelOffset(pThis, ArrayIndex, Level);
+    pLockedRect->pBits = static_cast<char *>(pointer_from_address(base)) + XGGetMipLevelOffset(pThis, ArrayIndex, Level);
 }
 
 void WINAPI D3DVolumeTexture_LockBox(D3DVolumeTexture *pThis, UINT Level, D3DLOCKED_BOX *pLockedVolume,
@@ -3358,7 +3360,7 @@ void WINAPI D3DVolumeTexture_LockBox(D3DVolumeTexture *pThis, UINT Level, D3DLOC
         : (pThis->Format.BaseAddress << 12);
     pLockedVolume->RowPitch = (INT)desc.RowPitch;
     pLockedVolume->SlicePitch = (INT)desc.SlicePitch;
-    pLockedVolume->pBits = (char *)(size_t)base + XGGetMipLevelOffset(pThis, 0, Level);
+    pLockedVolume->pBits = static_cast<char *>(pointer_from_address(base)) + XGGetMipLevelOffset(pThis, 0, Level);
 }
 
 void WINAPI D3DSurface_LockRect(D3DSurface *pThis, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags)
@@ -3455,7 +3457,7 @@ void WINAPI D3DQuery_Issue(D3DQuery *pThis, DWORD IssueFlags)
     s_port_device *pd = &g_hal;
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_query, 2)) {
-            a[0] = (DWORD)(size_t)pThis;
+            a[0] = address_from_pointer(pThis);
             a[1] = IssueFlags;
         }
         return;
@@ -3891,7 +3893,7 @@ void WINAPI D3DDevice_Resolve(D3DDevice *pDevice, DWORD Flags, CONST D3DRECT *pS
             a[0] = Flags;
             a[1] = pSourceRect ? 1u : 0u;
             __builtin_memcpy(a + 2, rect, 16);
-            a[6] = (DWORD)(size_t)pDestTexture;
+            a[6] = address_from_pointer(pDestTexture);
             a[7] = pDestPoint ? 1u : 0u;
             a[8] = (DWORD)point[0];
             a[9] = (DWORD)point[1];
@@ -4045,7 +4047,7 @@ void WINAPI D3DDevice_BeginExport(D3DDevice *pDevice, DWORD Index, D3DResource *
         // one 32-bit float an edge into the index buffer the tessellated draw then reads. The Vulkan layer computes
         // them on the CPU (vulkan_device.cpp water_tessellation_factors).
         const D3DIndexBuffer *ib = (const D3DIndexBuffer *)pResource;
-        port_vk_begin_export(Index, (const void *)(size_t)ib->Address, ib->Size, 4u);
+        port_vk_begin_export(Index, pointer_from_address(ib->Address), ib->Size, 4u);
         return;
     }
     if ((pResource->Common & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_TEXTURE) {
@@ -4063,7 +4065,7 @@ void WINAPI D3DDevice_BeginExport(D3DDevice *pDevice, DWORD Index, D3DResource *
     for (int i = 0; i < k_stream_count && stride == 0; i++)
         if (pd->state.streams[i].buffer == vb)
             stride = pd->state.streams[i].stride ? pd->state.streams[i].stride : binding ? binding->strides[i] : 0u;
-    port_vk_begin_export(Index, (const void *)((size_t)(DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u, stride);
+    port_vk_begin_export(Index, pointer_from_address((DWORD)vb->Format.BaseAddress << 2), vb->Format.Size * 4u, stride);
 }
 
 void WINAPI D3DDevice_EndExport(D3DDevice *pDevice, DWORD Index, D3DResource *pResource, DWORD Flags)
@@ -4394,7 +4396,7 @@ void WINAPI D3DCommandBuffer_GetClone(D3DCommandBuffer *pThis, DWORD Flags, D3DC
         memset(clone, 0, sizeof(*clone));
         clone->header.Common = D3DCOMMON_TYPE_COMMANDBUFFER;
         clone->header.ReferenceCount = 1;
-        clone->header.Identifier = (DWORD)(size_t)pPhysicalPart;
+        clone->header.Identifier = address_from_pointer(pPhysicalPart);
         clone->header.m_Inherited = source->header.m_Inherited;
         clone->header.m_Persisted = source->header.m_Persisted;
         clone->magic = k_command_buffer_magic;
@@ -4416,7 +4418,7 @@ void WINAPI D3DDevice_RunCommandBuffer(D3DDevice *pDevice, D3DCommandBuffer *pD3
     }
     if (recording_command(pd)) {
         if (DWORD *a = record(pd->recording, k_op_run_command_buffer, 2)) {
-            a[0] = (DWORD)(size_t)cb;
+            a[0] = address_from_pointer(cb);
             a[1] = PredicationSelect;
         }
         if (pd->hal && g_tiling.active)
@@ -4447,7 +4449,7 @@ void WINAPI D3DVertexShader_Bind(D3DVertexShader *pThis, DWORD Flags, D3DVertexD
     b->declaration = pVertexDeclaration;
     if (pVertexDeclaration && pStreamStrides) {
         const s_null_object *decl = (const s_null_object *)pVertexDeclaration;
-        const D3DVERTEXELEMENT9 *elements = (const D3DVERTEXELEMENT9 *)(size_t)decl->payload[0];
+        const D3DVERTEXELEMENT9 *elements = static_cast<const D3DVERTEXELEMENT9 *>(pointer_from_address(decl->payload[0]));
         DWORD streams = 0;
         for (DWORD e = 0; elements && e < decl->payload[1]; e++)
             if (elements[e].Stream < k_stream_count && elements[e].Stream + 1u > streams)
@@ -4632,7 +4634,7 @@ void WINAPI D3DDevice_SetVertexShader(D3DDevice *pDevice, D3DVertexShader *pShad
     if (pd->recording) {
         pd->recording->force_vertex_shader = false;
         if (DWORD *a = record(pd->recording, k_op_vertex_shader, 1))
-            a[0] = (DWORD)(size_t)pShader;
+            a[0] = address_from_pointer(pShader);
     }
 }
 
@@ -4643,7 +4645,7 @@ void WINAPI D3DDevice_SetPixelShader(D3DDevice *pDevice, D3DPixelShader *pShader
     if (pd->recording) {
         pd->recording->force_pixel_shader = false;
         if (DWORD *a = record(pd->recording, k_op_pixel_shader, 1))
-            a[0] = (DWORD)(size_t)pShader;
+            a[0] = address_from_pointer(pShader);
     }
 }
 
@@ -4653,7 +4655,7 @@ void WINAPI D3DDevice_SetVertexDeclaration(D3DDevice *pDevice, D3DVertexDeclarat
     apply_declaration(pd, pDecl);
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_declaration, 1))
-            a[0] = (DWORD)(size_t)pDecl;
+            a[0] = address_from_pointer(pDecl);
     }
 }
 
@@ -4669,7 +4671,7 @@ void WINAPI D3DDevice_SetStreamSource(D3DDevice *pDevice, UINT StreamNumber, D3D
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_stream, 4)) {
             a[0] = StreamNumber;
-            a[1] = (DWORD)(size_t)pStreamData;
+            a[1] = address_from_pointer(pStreamData);
             a[2] = OffsetInBytes;
             a[3] = Stride;
         }
@@ -4682,7 +4684,7 @@ void WINAPI D3DDevice_SetIndices(D3DDevice *pDevice, D3DIndexBuffer *pIndexData)
     apply_indices(pd, pIndexData);
     if (pd->recording) {
         if (DWORD *a = record(pd->recording, k_op_indices, 1))
-            a[0] = (DWORD)(size_t)pIndexData;
+            a[0] = address_from_pointer(pIndexData);
     }
 }
 

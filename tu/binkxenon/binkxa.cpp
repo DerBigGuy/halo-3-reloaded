@@ -6,6 +6,14 @@
 
 #include "bink/binkxa.h"
 
+#if !defined(_XBOX) || defined(__clang__)
+#define BINK_VOICE_ARG(voice) bink_voice_arg(voice)
+#define BINK_SOURCE_VOICE_ARG(voice) bink_source_voice_arg(voice)
+#else
+#define BINK_VOICE_ARG(voice) ((voice).handle)
+#define BINK_SOURCE_VOICE_ARG(voice) (voice)
+#endif
+
 // @address 0x727878 ?DS_clear@@YAXPAUSNDCHANNEL@@II@Z
 void DS_clear(SNDCHANNEL *channel, unsigned int start, unsigned int length)
 {
@@ -95,14 +103,14 @@ int SetOnOff(BINKSND *sound, int on)
             SNDCHANNEL *channel = &sound->channel;
             XAUDIOPACKETPOSITION position;
             position.Position = 0;
-            if (XAudioSourceVoice_Stop(channel->voice, 1) >= 0) {
+            if (XAudioSourceVoice_Stop(BINK_SOURCE_VOICE_ARG(channel->voice), 1) >= 0) {
                 unsigned char state;
                 do {
                     state = 0;
-                    XAudioVoice_GetVoiceState(channel->voice.handle, &state);
+                    XAudioVoice_GetVoiceState(BINK_VOICE_ARG(channel->voice), &state);
                 } while (state == 1);
             }
-            XAudioSourceVoice_SetPacketPosition(channel->voice.handle, &position);
+            XAudioSourceVoice_SetPacketPosition(BINK_VOICE_ARG(channel->voice), &position);
             DS_clear(channel, 0, sound->channel.buffer_size);
             sound->on = 0;
         }
@@ -112,13 +120,13 @@ int SetOnOff(BINKSND *sound, int on)
 
 static __forceinline void binkxa_start(SNDCHANNEL *channel)
 {
-    XAudioSourceVoice_Start(channel->voice.handle, 0);
+    XAudioSourceVoice_Start(BINK_VOICE_ARG(channel->voice), 0);
     channel->closing = 0;
 }
 
 static __forceinline void binkxa_stop(SNDCHANNEL *channel)
 {
-    XAudioSourceVoice_Stop(channel->voice, 1);
+    XAudioSourceVoice_Stop(BINK_SOURCE_VOICE_ARG(channel->voice), 1);
     channel->closing = 1;
 }
 
@@ -154,9 +162,9 @@ void Close(BINKSND *sound)
     XAUDIOSOURCEVOICE *voice = &sound->channel.voice;
     if (voice->handle)
     {
-        XAudioSourceVoice_Stop(*voice, 1);
+        XAudioSourceVoice_Stop(BINK_SOURCE_VOICE_ARG(*voice), 1);
         sound->channel.closing = 1;
-        XAudioVoice_Release(voice->handle);
+        XAudioVoice_Release(BINK_VOICE_ARG(*voice));
         void *buffer = sound->channel.buffer;
         voice->handle = 0;
         radfree(buffer);

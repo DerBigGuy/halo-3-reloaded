@@ -109,7 +109,7 @@ static unsigned long g_suppressed[PORT_INPUT_USER_COUNT];
 static void listener_lock(void)
 {
     while (__atomic_test_and_set(&g_listener_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void listener_unlock(void) { __atomic_clear(&g_listener_busy, __ATOMIC_RELEASE); }
 

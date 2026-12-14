@@ -266,7 +266,7 @@ static char g_text[CONFIG_TEXT_MAX];
 static void config_lock(void)
 {
     while (__atomic_test_and_set(&g_config.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void config_unlock(void) { __atomic_clear(&g_config.busy, __ATOMIC_RELEASE); }
 
@@ -1400,7 +1400,7 @@ unsigned long port_config_save(void)
     if (!g_config.active)
         return CONFIG_ERROR_NOT_SUPPORTED;
     while (__atomic_test_and_set(&g_save_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
     static char values[PORT_SETTING_COUNT][PORT_CONFIG_VALUE]; // (under g_save_busy)
     config_lock();
     __builtin_memcpy(values, g_config.value, sizeof(values));

@@ -218,7 +218,7 @@ static int focus_has_field(void);
 static void guide_lock(void)
 {
     while (__atomic_test_and_set(&g_guide.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void guide_unlock(void) { __atomic_clear(&g_guide.busy, __ATOMIC_RELEASE); }
 
@@ -356,7 +356,7 @@ static struct { unsigned long hold_delay, repeat_delay, repeat_interval; } g_tim
 static void sounds_lock(void)
 {
     while (__atomic_test_and_set(&g_sounds.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void sounds_unlock(void) { __atomic_clear(&g_sounds.busy, __ATOMIC_RELEASE); }
 
@@ -2542,7 +2542,7 @@ static void trace_view(void)
     static guide_view view; // the trace's (under trace_busy)
     static volatile char trace_busy;
     while (__atomic_test_and_set(&trace_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
     guide_view_get(&view);
     static char line[GUIDE_TEXT * 4];
     if (!view.open) {
@@ -2737,7 +2737,7 @@ static void run_effects_now(guide_effects *fx)
             const int user = fx->load_achievements;
             fx->load_achievements = -1;
             while (__atomic_test_and_set(&loading, __ATOMIC_ACQUIRE))
-                __builtin_ia32_pause();
+                port_spin_wait_hint();
             const unsigned long serial = port_profile_user_serial((unsigned long)user);
             const unsigned long count = port_guide_achievements((unsigned long)user, loaded, GUIDE_ITEMS);
             guide_lock();
@@ -2836,7 +2836,7 @@ static void run_effects_now(guide_effects *fx)
             static port_live_friend loaded[GUIDE_ITEMS]; // one read at a time (shared by the threads running effects)
             static volatile char reading;
             while (__atomic_test_and_set(&reading, __ATOMIC_ACQUIRE))
-                __builtin_ia32_pause();
+                port_spin_wait_hint();
             unsigned int count = 0;
             const int result = port_live_friends(loaded, GUIDE_ITEMS, &count);
             guide_lock();

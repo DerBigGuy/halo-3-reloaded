@@ -77,8 +77,10 @@ void network_storage_queue_dispose_member(long member_index, e_network_storage_q
                 if ((long)slot_index > 0 && current[-1] == -1) {
                     current[-1] = *current;
                     *current = -1;
+#ifndef HALO3_64BIT
                     // match: 0x41afe8: zero-bit rotate preserves 32-bit GPR value
                     members = (s_network_storage_queue_entry *)(size_t)_rotl((unsigned long)(size_t)members, 0);
+#endif
                 }
                 ++slot_index;
                 ++current;
@@ -271,9 +273,11 @@ void network_storage_queue_update(void)
                 --slot_index;
             queue_changed = true;
         }
+#ifndef HALO3_64BIT
         // match: 0xa5768: zero-bit rotate preserves 32-bit GPR value
         limits = (const long *)(size_t)_rotl((unsigned long)(size_t)limits, 0);
         // match: 0xa5768: zero-bit rotate preserves 32-bit GPR value
         members = (s_network_storage_queue_entry *)(size_t)_rotl((unsigned long)(size_t)members, 0);
+#endif
     }
 }

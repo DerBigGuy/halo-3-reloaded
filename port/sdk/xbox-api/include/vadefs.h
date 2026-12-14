@@ -30,7 +30,11 @@ void __cdecl __va_start(va_list *, ...);
 
 #ifdef HALO3_64BIT
 #define _INTSIZEOF(n) ((sizeof(n) + sizeof(__int64) - 1) & ~(sizeof(__int64) - 1))
+#if defined(__clang__) && defined(_M_ARM64)
+#define _crt_va_start(ap, v) __builtin_ms_va_start(ap, v)
+#else
 #define _crt_va_start(ap, v) __va_start(&ap, &v)
+#endif
 #define _crt_va_arg(ap, t) __builtin_va_arg(ap, t)
 #define _crt_va_end(ap) (ap = (va_list)0)
 #else

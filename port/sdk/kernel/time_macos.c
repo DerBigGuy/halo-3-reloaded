@@ -110,7 +110,7 @@ void PORT_MS_ABI port_sleep_until_counter(long long counter)
         now = port_time_base();
     }
     while (now < deadline) {
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
         now = port_time_base();
     }
 }

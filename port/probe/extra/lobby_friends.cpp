@@ -649,7 +649,7 @@ struct s_lock
     s_lock()
     {
         while (_InterlockedExchange(&g_lock, 1) != 0)
-            _mm_pause();
+            port_spin_wait_hint();
     }
     ~s_lock() { _InterlockedExchange(&g_lock, 0); }
 };

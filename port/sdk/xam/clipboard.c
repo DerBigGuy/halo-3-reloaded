@@ -11,7 +11,7 @@ static struct {
 static void clipboard_lock(void)
 {
     while (__atomic_test_and_set(&g_clipboard.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_spin_wait_hint();
 }
 static void clipboard_unlock(void) { __atomic_clear(&g_clipboard.busy, __ATOMIC_RELEASE); }
 

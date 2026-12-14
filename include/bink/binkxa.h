@@ -1,9 +1,35 @@
 #ifndef BINK_BINKXA_H
 #define BINK_BINKXA_H
 
+#ifdef PORT_MACOS_ARM64
+#include "cseries/pointer_utilities.h"
+#endif
+
 struct XAUDIOSOURCEVOICE {
     unsigned int handle;
 };
+
+#ifdef PORT_MACOS_ARM64
+typedef void *bink_voice_argument;
+typedef void *bink_source_voice_argument;
+
+static __forceinline bink_voice_argument bink_voice_arg(XAUDIOSOURCEVOICE voice)
+{
+    return pointer_from_address(voice.handle);
+}
+
+static __forceinline bink_source_voice_argument bink_source_voice_arg(XAUDIOSOURCEVOICE voice)
+{
+    return bink_voice_arg(voice);
+}
+#else
+typedef int bink_voice_argument;
+typedef XAUDIOSOURCEVOICE bink_source_voice_argument;
+
+static __forceinline bink_voice_argument bink_voice_arg(XAUDIOSOURCEVOICE voice) { return voice.handle; }
+static __forceinline bink_source_voice_argument bink_source_voice_arg(XAUDIOSOURCEVOICE voice) { return voice; }
+#endif
+
 struct SNDCHANNEL {
     XAUDIOSOURCEVOICE voice;
     char private_data[88];
@@ -56,13 +82,13 @@ union XAUDIOPACKETPOSITION {
 };
 extern "C" {
 // match: 0x148050: SDK header adoption is blocked by this unit's current types/API arguments: 'XAUDIOPACKETPOSITION' : 'union' type redefinition.
-long XAudioSourceVoice_Stop(XAUDIOSOURCEVOICE voice, unsigned char immediate);
+long XAudioSourceVoice_Stop(bink_source_voice_argument voice, unsigned char immediate);
 // match: 0x147b48: SDK header adoption is blocked by this unit's current types/API arguments: 'XAUDIOPACKETPOSITION' : 'union' type redefinition.
-int XAudioVoice_GetVoiceState(int voice, unsigned char *state);
+int XAudioVoice_GetVoiceState(bink_voice_argument voice, unsigned char *state);
 // match: 0x6d6538: SDK header adoption is blocked by this unit's current types/API arguments: 'XAUDIOPACKETPOSITION' : 'union' type redefinition.
-int XAudioSourceVoice_SetPacketPosition(int voice, const XAUDIOPACKETPOSITION *position);
+int XAudioSourceVoice_SetPacketPosition(bink_voice_argument voice, const XAUDIOPACKETPOSITION *position);
 // match: 0x14ebc0: SDK header adoption is blocked by this unit's current types/API arguments: 'XAUDIOPACKETPOSITION' : 'union' type redefinition.
-int XAudioSourceVoice_Start(int voice, unsigned char flags);
+int XAudioSourceVoice_Start(bink_voice_argument voice, unsigned char flags);
 }
 
 void start_streaming(SNDCHANNEL *channel);
@@ -76,7 +102,7 @@ typedef int (*BINKSNDOPEN)(BINKSND *, unsigned int, int, int, unsigned int, BINK
 
 
 extern "C" {
-unsigned long XAudioVoice_Release(int voice);
+unsigned long XAudioVoice_Release(bink_voice_argument voice);
 extern int g_bink_xaudio_voice_count;
 }
 

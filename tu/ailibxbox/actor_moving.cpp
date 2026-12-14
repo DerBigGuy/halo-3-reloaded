@@ -51,6 +51,9 @@
 #include "units/unit_types.h"
 #include "ai/actor_looking.h"
 #include "ai/actor_moving.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "ai/actor_moving_hints.h"
+#endif
 #include "scenario/scenario.h"
 #include "ai/actor_perception.h"
 #include "ai/ai.h"
@@ -2610,7 +2613,11 @@ float actor_moving_vehicle_desired_speed(long actor_index, long object_index, co
 }
 
 // @address 0x530588 actor_moving_compute_jump_velocity
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" bool actor_moving_compute_jump_velocity(long actor_index, long object_index, unsigned char flag, float, real_vector3d *out_vector)
+#else
 extern "C" int actor_moving_compute_jump_velocity(long actor_index, long object_index, unsigned char flag, long, real_vector3d *out_vector)
+#endif
 {
     actor_datum *actor = datum_get<actor_datum>(actor_data, actor_index);
     if (actor->root_vehicle_index == -1 && TEST_BIT(actor->flags, 6))
