@@ -1,6 +1,36 @@
-// Small native contract test. Only calls the pure version/metadata functions.
+// Small native contract test. Uses only synthetic release and library data.
 #import "update.m"
+#import "reloaded.h"
 #include <assert.h>
+
+static void test_finder_profile(void)
+{
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *dir = [root stringByAppendingPathComponent:@"Halo Reloaded"];
+    NSString *path = [dir stringByAppendingPathComponent:@"library.json"];
+    NSString *entry = [root stringByAppendingPathComponent:@"Halo 3.app/Contents/MacOS/Halo3Launcher"];
+    assert(!reloaded_library(root, @{}, nil));
+    assert([files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSDictionary *fixture = @{@"Profile": @"Flying Cat 7", @"Halo3": @{@"Install": @{@"Entry": entry}}};
+    assert([[NSJSONSerialization dataWithJSONObject:fixture options:0 error:nil] writeToFile:path atomically:YES]);
+    NSDictionary *library = reloaded_library(root, @{}, nil);
+    assert([reloaded_name(library) isEqual:@"Flying Cat 7"]);
+    assert(reloaded_owns_updates(library, entry));
+    assert(!reloaded_owns_updates(library, [root stringByAppendingPathComponent:@"Other"]));
+    assert(!reloaded_library(root, @{}, @"review"));
+    assert(!reloaded_library(root, @{@"HALO3_DATA": root}, nil));
+    assert(!reloaded_library(root, @{@"HALO3_PROFILE_NAME": @"Chosen"}, nil));
+    for (id bad in @[@"player 1", @"", @"A  B", @"123", @"A\n", @"SixteenLettersXY", @42, NSNull.null])
+        assert(!reloaded_name(@{@"Profile": bad}));
+    assert([@"{\"Profile\":\"Pilot\"}" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([reloaded_name(reloaded_library(root, @{}, nil)) isEqual:@"Pilot"]);
+    assert([@"{" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert(!reloaded_library(root, @{}, nil));
+    assert([[NSMutableData dataWithLength:256 * 1024 + 1] writeToFile:path atomically:YES]);
+    assert(!reloaded_library(root, @{}, nil));
+    assert([files removeItemAtPath:root error:nil]);
+}
 
 static NSDictionary *row(NSString *version, NSString *arch)
 {
@@ -14,6 +44,7 @@ static NSDictionary *row(NSString *version, NSString *arch)
 int main(void)
 {
     @autoreleasepool {
+        test_finder_profile();
         NSString *file = @"Halo3-macos-arm64.dmg";
         NSDictionary *b9 = row(@"v0.21.0-beta.9", @"arm64");
         NSDictionary *b10 = row(@"v0.21.0-beta.10", @"arm64");

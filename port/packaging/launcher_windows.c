@@ -179,7 +179,7 @@ typedef struct {
 } UiState;
 
 static LauncherConfig g_cfg;
-static int prepare_only, direct_play, repair_mode;
+static int prepare_only, direct_play, repair_mode, reloaded_play;
 static UiState        g_ui;
 
 static void trim_ws(wchar_t *s) {
@@ -678,7 +678,7 @@ static void write_console_or_stdout(const char *utf8) {
 }
 
 static void launcher_error(const wchar_t *message, const wchar_t *title) {
-    if (prepare_only || direct_play) {
+    if (prepare_only || (direct_play && !reloaded_play)) {
         char text[4096];
         if (WideCharToMultiByte(CP_UTF8, 0, message, -1, text, sizeof(text), NULL, NULL))
             write_console_or_stdout(text);
@@ -2341,6 +2341,8 @@ game_path_error:
     return 1;
 }
 
+#include "launcher_reloaded.h"
+
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdShow) {
     (void)hPrev; (void)lpCmdLine; (void)nCmdShow;
 
@@ -2348,7 +2350,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     // Easy Setup passes the mode first. Initialization errors must be windowless too.
     prepare_only = argc > 1 && _wcsicmp(argv[1], L"--prepare") == 0;
-    direct_play = argc > 1 && _wcsicmp(argv[1], L"--play") == 0;
+    int reloaded = argc == 1 && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) ? reloaded_default_play() : 0;
+    if (reloaded < 0) {
+        LocalFree(argv);
+        launcher_error(L"Open Halo Reloaded to select a profile and finish setting up Halo 3.", L"Halo Reloaded");
+        return 78;
+    }
+    reloaded_play = reloaded;
+    direct_play = reloaded_play || (argc > 1 && _wcsicmp(argv[1], L"--play") == 0);
     if (!init_defaults()) {
         LocalFree(argv);
         launcher_error(L"The installation path or a Halo 3 environment path is too long.", L"Halo 3 - Path Error");
@@ -2372,6 +2381,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         wchar_t reason[256];
         if (prepared_version_stale()) wcscpy(reason, L"Run Easy Setup to prepare Halo 3.");
         else if (check_setup_ready(reason, 256)) return launch_game();
+        if (reloaded_play)
+            wcscpy(reason, L"Open Halo Reloaded to finish setup or repair Halo 3.");
         launcher_error(reason, L"Halo 3 Setup Required");
         return 78;
     }

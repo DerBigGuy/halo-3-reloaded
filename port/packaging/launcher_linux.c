@@ -113,7 +113,7 @@ typedef struct {
 enum { CHANNEL_UNSET, CHANNEL_RELEASE, CHANNEL_BETA };
 
 static LauncherConfig g_cfg;
-static int prepare_only, direct_play, repair_mode;
+static int prepare_only, direct_play, repair_mode, reloaded_play;
 static int g_main_argc;
 static char **g_main_argv;
 
@@ -3201,7 +3201,7 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
 
 static void show_fatal_error(const char *title, const char *msg) {
     fprintf(stderr, "%s\n%s\n", title, msg);
-    if (!prepare_only && !direct_play && !g_cfg.headless && getenv("DISPLAY") && getenv("DISPLAY")[0]) {
+    if (!prepare_only && (!direct_play || reloaded_play) && !g_cfg.headless && getenv("DISPLAY") && getenv("DISPLAY")[0]) {
         run_setup_gui(0, 1, title, msg);
     }
 }
@@ -3596,15 +3596,25 @@ static int launch_game(void) {
     return code;
 }
 
+#include "launcher_reloaded.h"
+
 int main(int argc, char **argv) {
     g_main_argc = argc;
     g_main_argv = argv;
     // Easy Setup passes the mode first. Initialization errors must be windowless too.
     prepare_only = argc > 1 && strcmp(argv[1], "--prepare") == 0;
-    direct_play = argc > 1 && strcmp(argv[1], "--play") == 0;
+    if (argc == 2 && !strcmp(argv[1], "--reloaded-match"))
+        return reloaded_default_play() == 0 ? 1 : 0;
+    int reloaded = argc == 1 ? reloaded_default_play() : 0;
+    reloaded_play = reloaded > 0;
+    direct_play = reloaded_play || (argc > 1 && strcmp(argv[1], "--play") == 0);
     if (!init_defaults()) {
         show_fatal_error("Halo 3 - Path Error", "A Halo 3 environment path is too long.");
         return 1;
+    }
+    if (reloaded < 0) {
+        show_fatal_error("Halo Reloaded", "Open Halo Reloaded to select a profile and finish setting up Halo 3.");
+        return 78;
     }
     int pr = parse_args(argc, argv);
     if (pr == 100) return 0;
@@ -3649,6 +3659,10 @@ int main(int argc, char **argv) {
         char reason[256];
         if (prepared_version_stale()) snprintf(reason, sizeof(reason), "Run Easy Setup to prepare Halo 3.");
         else if (check_setup_ready(reason, sizeof(reason))) return launch_game();
+        if (reloaded_play) {
+            show_fatal_error("Halo Reloaded", "Open Halo Reloaded to finish setup or repair Halo 3.");
+            return 78;
+        }
         fprintf(stderr, "halo3: %s\n", reason);
         return 78;
     }

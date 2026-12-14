@@ -273,7 +273,9 @@ static NSString *temporary_file(NSString *kind)
 BOOL halo3_check_for_update(NSBundle *bundle, NSString *profile, int profile_lock, BOOL requested)
 {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
-    if ([env[@"HALO3_MANAGED"] isEqual:@"1"]) {
+    // Finder launches may discover a managed install after NSProcessInfo cached its environment.
+    const char *managed = getenv("HALO3_MANAGED");
+    if (managed && !strcmp(managed, "1")) {
         if (requested)
             update_message(@"Managed by Halo Reloaded", @"Check for game updates in Halo Reloaded.");
         return NO;

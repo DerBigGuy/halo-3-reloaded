@@ -26,6 +26,8 @@ Chat with other players, find games and get help on our **[Discord](https://disc
 
 Use [Halo Reloaded](https://github.com/madebyjordan/halo-reloaded-launcher) to install Halo 3 or link an existing game on Windows, Linux or Mac. Windows and Linux also support the ODST campaign. In standalone releases with **Upgrade to Halo Reloaded**, select it and confirm to keep your profiles, settings and saves.
 
+Once setup is complete, opening the copy listed in Halo Reloaded starts the game with your selected profile. You can close Halo Reloaded first. Switch profiles there before your next launch. To reopen game setup, hold **Shift** on Windows or **Option** on Mac, or pass `--setup` on Linux.
+
 Choose **Menu → Profiles → Repair profile** and select your gamertag. Halo Reloaded [finds your local profiles and restores missing progress](https://github.com/madebyjordan/halo-reloaded-launcher#recover-a-profile).
 
 ### What you need

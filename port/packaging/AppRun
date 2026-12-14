@@ -80,6 +80,13 @@ if [[ "${1:-}" == --upgrade-reloaded ]]; then
   exit 0
 fi
 
+# A linked AppImage is updated by Halo Reloaded. Check the exact entry before
+# the legacy updater can contact GitHub or replace this file.
+if [[ $# == 0 && -n "${APPIMAGE:-}" && -f "${XDG_DATA_HOME:-$HOME/.local/share}/halo-reloaded/library.json" ]] &&
+    "$BIN/halo3-launcher" --reloaded-match; then
+  exec "$BIN/halo3-launcher"
+fi
+
 LOCAL_VERSION="unknown"
 [[ -f "$SHARE/VERSION" ]] && LOCAL_VERSION="$(tr -d '\r\n' < "$SHARE/VERSION")"
 

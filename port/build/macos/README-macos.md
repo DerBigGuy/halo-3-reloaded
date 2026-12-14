@@ -46,7 +46,11 @@ Set `TOOLS_DIR` to use existing tools for the requested architecture or universa
 The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
 
 Use a `.dmg` destination with `package.sh` to make a disk image for installation. Open the image and drag Halo 3
-to Applications. Halo 3 checks for a newer installer for your architecture on launch. You can also choose
+to Applications. If you have selected a profile in Halo Reloaded, opening Halo 3 in Finder uses it, even
+when Halo Reloaded is closed. Standard copies on the same Mac share the same game data and profile selection.
+Use Halo Reloaded to update the app registered in its library.
+
+A standalone copy checks for a newer installer for your architecture on launch. You can also choose
 **Halo 3 → Game Setup → Check for Updates**. The updater verifies the installer and replaces the app in place.
 Your saves remain in Application Support. Set `HALO3_NO_UPDATE=1` to skip the automatic check.
 

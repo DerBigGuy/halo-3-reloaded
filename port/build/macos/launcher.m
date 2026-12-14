@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #import "update.h"
+#import "reloaded.h"
 
 static NSString *environment(NSString *name)
 {
@@ -561,6 +562,9 @@ int main(int argc, char **argv)
         if (locked != 0)
             return show_error(@"Halo 3 is already using this profile. Quit the other Halo 3 app and try again.");
 
+        NSDictionary *library = reloaded_library(support, NSProcessInfo.processInfo.environment, profile);
+        if (reloaded_owns_updates(library, NSBundle.mainBundle.executablePath))
+            setenv("HALO3_MANAGED", "1", 1);
         NSString *selection = [data stringByAppendingPathComponent:@"disc-path"];
         NSString *saved = [NSString stringWithContentsOfFile:selection encoding:NSUTF8StringEncoding error:nil];
         NSString *disc = environment(@"HALO3_DISC") ?: saved;
@@ -674,6 +678,9 @@ int main(int argc, char **argv)
                 return show_error(error.localizedDescription);
         }
 
+        NSString *player = reloaded_name(library);
+        if (player && setenv("HALO3_PROFILE_NAME", player.UTF8String, 1) != 0)
+            return show_error(@"Could not select your profile. Open Halo Reloaded and try again.");
         setenv("HALO3_DISC", disc.fileSystemRepresentation, 1);
         setenv("HALO3_DATA", data.fileSystemRepresentation, 1);
         setenv("HALO3_SHADER_PACK", (external_pack ?: managed_pack).fileSystemRepresentation, 1);
