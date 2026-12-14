@@ -117,6 +117,9 @@ struct s_tag_resource_cache_external_access_block_stack : public c_game_state_pr
 };
 
 #include "cache/tag_resource_external_access_calls.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_tag_resource_runtime_interface.h"
+#endif
 
 #include "cache/tag_resource_cache_published_interface.h"
 
@@ -300,6 +303,42 @@ void tag_resource_cache_set_bits_from_range(s_ranges *object, int index, s_bit_v
 
  // 0x1afc20
 // @address 0x1bfc00 tag_resource_cache_free_block
+#if !defined(_XBOX) || defined(__clang__)
+void tag_resource_cache_free_block(s_cache_file_tag_resource_slots *slots, long index, void *)
+{
+    // The window grows downwards. Only its top and contiguous deferred
+    // allocations below it can be returned in one advance.
+    auto &requests = slots->request_data.requests;
+    unsigned int &pending = slots->bitmap[0];
+    for (long next = index + 1; next < (long)(sizeof(requests) / sizeof(requests[0])); ++next)
+    {
+        if (requests[next].resource)
+        {
+            pending |= 1u << index;
+            return;
+        }
+    }
+
+    long released = 0;
+    for (long i = index; i >= 0; --i)
+    {
+        auto &request = requests[i];
+        unsigned int bit = 1u << i;
+        if (i != index && !(pending & bit))
+        {
+            if (request.resource)
+                break;
+            continue;
+        }
+        released += request.token;
+        request.resource = NULL;
+        request.valid = 0;
+        request.token = 0;
+        pending &= ~bit;
+    }
+    slots->loader->advance_window(0, released);
+}
+#else
 void tag_resource_cache_free_block(s_tag_resource_cache_external_access_block_stack *stack, long block_index, void *address) {
     bool is_top = true;
     for (long index = block_index + 1; index < k_tag_resource_cache_external_access_block_count; index++) {
@@ -328,6 +367,7 @@ void tag_resource_cache_free_block(s_tag_resource_cache_external_access_block_st
         stack->pending_frees.set(block_index, true);
     }
 }
+#endif
 
 
 void c_tag_resource_cache_new::revoke_active_access_cache() {

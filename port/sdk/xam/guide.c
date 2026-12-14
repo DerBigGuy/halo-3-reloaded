@@ -4,8 +4,7 @@
 // controller signs its own user in), any other request the pane of the controller that opened it. A pane is a stack of
 // pages (the first is the request's; the menu leads to others), each a list of items with one selected, built from the
 // state it shows (the profiles, the request) whenever it is drawn or acted on. Pages:
-//   menu           Resume Game, Profiles, Achievements, Friends, Recent Players, Messages, Copy
-//                  Lobby Code, Join by Lobby Code, Sign Out
+//   menu           Resume Game, Profile, Achievements, Friends, Party, Messages, Recent Players, Help, Sign Out, Quit
 //   sign-in        each profile (one signed in on another controller cannot be chosen), Sign in to Halo 3 Online (when a Live
 //                  server is configured and this slot is offline), Create Profile, Sign in as Guest (when XShowSigninUI
 //                  or XEnableGuestSignin requests guest sign-in and a profile is signed in to sponsor one), Sign Out
@@ -13,12 +12,8 @@
 //   message box    the title's text and buttons
 //   devices        the storage devices to choose from
 //   blades         achievements (the title's, earned or not, with gamerscore), friends (Add Friend, then Live's
-//                  friend requests, friends and requests sent, each a page), recent players, messages (the game
-//                  invites received, each a page to accept or decline), message compose, game invite (Copy Lobby Code
-//                  and the friends), friend request (Send Friend Request to the player the title named), gamercard,
-//                  player review
-//   lobby code     the lobby's code (port/sdk/online/invite.h), copied to the clipboard as the page opens
-//   join code      a text field for a lobby code (typed, or pasted: Ctrl+V), and Join Lobby: the invite accepted
+//                  friend requests, friends and requests sent), party, recent players, messages and game invitations
+//   messages       private letters, replies and the controller keyboard
 //   invite         a game invite received: Accept (the invite accepted), Decline
 //   friend         a Live friend: Invite to Game, Remove Friend (chosen twice); a friend request received: Accept,
 //                  Decline; one sent: Cancel Request
@@ -26,8 +21,8 @@
 // Everything is under one lock, taken briefly by the controllers' polls (the game's thread) and the window's keys (its
 // own). A sign-in change is posted (XN_SYS_SIGNINCHANGED) as it is made, under the lock, so it always precedes the
 // XN_SYS_UI (0) of the request it is part of. What must not run under it is collected while it is held and done once it
-// is released, in this order: creating a profile (a file written), loading achievements (files read), making a lobby
-// code (the gamertag may need Live), the clipboard (the host may wait for another program), Live's friends list,
+// is released, in this order: creating a profile (a file written), loading achievements (files read),
+// the clipboard (the host may wait for another program), Live's friends list,
 // friend requests and invites (HTTP), checking an invite before accepting it and writing halo3.ini (a file flushed to the device), each
 // putting its result in place if the opening of the guide that asked is still the one open; posting XN_SYS_UI (0) and
 // calling the request's completion when it ended; accepting an invite (XN_LIVE_INVITE_ACCEPTED, so after the guide's
@@ -49,6 +44,9 @@ char *getenv(const char *name);
 #include "../online/invite.h"
 #include "../online/keyboard_ui_host.h"
 #include "../online/live.h"
+#include "../online/live_social.h"
+#include "guide_recent.h"
+#include "../kernel/storage.h"
 #include "../runtime/port_config.h"
 #include "../runtime/port_runtime.h"
 #include "../runtime/port_window.h"
@@ -87,7 +85,7 @@ char *getenv(const char *name);
 #define GUIDE_STICK_DEAD_ZONE 7849
 #define GUIDE_STICK_THRESHOLD 15000
 
-#define GUIDE_STACK 4
+#define GUIDE_STACK 6
 #define GUIDE_PAGE_STEP 8 // Page Up / Page Down when the rows shown are not known (no in-game layout yet)
 
 typedef struct {
@@ -124,10 +122,6 @@ typedef struct {
     unsigned long since[k_dpad_count];
 } guide_dpad;
 
-// A lobby code fits the field: typed (PORT_INVITE_CODE_MAX - 1 characters), or shown as lines of 6 groups (a break per
-// 30 characters at most).
-typedef char guide_code_fits_field[PORT_INVITE_CODE_MAX + PORT_INVITE_CODE_MAX / 30u <= GUIDE_FIELD ? 1 : -1];
-
 typedef struct {
     int active;
     guide_level stack[GUIDE_STACK];
@@ -135,11 +129,12 @@ typedef struct {
     int osk_key, osk_shift;                    // highlighted cell and letter case on the controller keyboard
     int osk_menu_focus;                        // the mouse or list navigation selected the action below the field
     int awaiting_live;                         // this page requested an existing profile connection
-    char field[GUIDE_FIELD];                   // the profile name, Live gamertag or lobby code
+    char field[GUIDE_FIELD];                   // the profile name, Live gamertag or message
     char notice[GUIDE_LABEL * 2];             // the last action's outcome
-    char code[PORT_INVITE_CODE_MAX];           // the lobby code page's code ("" while it is made)
-    int code_class;                            // ... its lobby's class (PORT_INVITE_CLASS_*)
     port_invite invite;                        // the invite page's invite
+    live_letter letter;
+    unsigned long long social_owner;
+    char social_party[25];
     port_live_friend friend_;                  // the friend page's friend
     int confirm;                               // Remove Friend was chosen once on this page: again removes them
     unsigned long buttons;                    // the controller's buttons at its last poll (GUIDE_BUTTONS_UNKNOWN),
@@ -162,12 +157,12 @@ enum { k_friends_none, k_friends_reading, k_friends_read, k_friends_unsupported,
 
 static const char *const k_blade_titles[GUIDE_BLADE_COUNT] = {
     "Achievements", "Friends", "Recent Players", "Messages", "Compose Message", "Invite to Game", "Friend Request",
-    "Gamer Card", "Player Review",
+    "Gamer Card", "Player Review", "Party", "Invite to Party",
 };
-// ... as LB / RB's tabs name them: the four social tabs fit a single card
+// ... as LB / RB's tabs name them: the five social tabs fit a single card
 static const char *const k_blade_tabs[GUIDE_BLADE_COUNT] = {
     "Achievements", "Friends", "Players", "Messages", "Compose Message", "Invite to Game", "Friend Request",
-    "Gamer Card", "Player Review",
+    "Gamer Card", "Player Review", "Party", "Invite to Party",
 };
 
 static struct {
@@ -234,8 +229,6 @@ typedef struct {
     char connect_live_profile[PORT_PROFILE_GAMERTAG_MAX + 1];
     unsigned int connect_live_generation;
     int load_achievements;  // >= 0: load that user's achievements
-    int code_pane;          // >= 0: make the lobby code for that pane (and copy it)
-    int copy_pane;          // >= 0: copy that pane's lobby code to the clipboard
     int paste_pane;         // >= 0: the clipboard into that pane's field
     int load_friends;       // Live's friends list
     int invite_pane;        // >= 0: invite that pane's friend (Live)
@@ -253,6 +246,9 @@ typedef struct {
     int accepted;           // the request ended to accept `accept` for `accept_user`: done after XN_SYS_UI (0)
     unsigned long accept_user;
     int changed;            // something shown changed: trace, wake the window
+    const char *social_action;
+    unsigned long long social_owner, social_target;
+    char social_id[25], social_text[161];
 } guide_effects;
 
 static void effects_init(guide_effects *fx)
@@ -261,7 +257,7 @@ static void effects_init(guide_effects *fx)
     fx->create_pane = -1;
     fx->connect_live_pane = -1;
     fx->load_achievements = -1;
-    fx->code_pane = fx->copy_pane = fx->paste_pane = fx->invite_pane = fx->friend_pane = fx->accept_pane = -1;
+    fx->paste_pane = fx->invite_pane = fx->friend_pane = fx->accept_pane = -1;
 }
 
 // A sign-in change made under the lock: XN_SYS_SIGNINCHANGED is posted at once, still under it (the listeners' lock
@@ -659,12 +655,9 @@ static const char *osk_grid(const guide_pane *pane)
 {
     const int page = pane->stack[pane->depth - 1].page;
     if (page == GUIDE_PAGE_CREATE || page == GUIDE_PAGE_LIVE_CONNECT || page == GUIDE_PAGE_KEYBOARD ||
-        page == GUIDE_PAGE_ADD_FRIEND)
+        page == GUIDE_PAGE_ADD_FRIEND || page == GUIDE_PAGE_WRITE)
         return pane->osk_shift ? "1234567890" "QWERTYUIOP" "ASDFGHJKL^" "ZXCVBNM \b\r"
                                : "1234567890" "qwertyuiop" "asdfghjkl^" "zxcvbnm \b\r";
-    if (page == GUIDE_PAGE_JOIN_CODE)
-        return pane->osk_shift ? "1234567890" "QWERTYUIOP" "ASDFGHJKL-" "ZXCVBNM\t\b\r"
-                               : "1234567890" "qwertyuiop" "asdfghjkl-" "zxcvbnm\t\b\r";
     return 0;
 }
 
@@ -801,27 +794,158 @@ static void signin_items(unsigned long user, guide_item *items, int *count)
     }
 }
 
-// The menu's lobby items: Copy Lobby Code (while the players are in a lobby another console can join), Join by Lobby
-// Code (a profile signed in to join with).
-static void lobby_items(const port_profile_user_info *info, guide_item *items, int *count)
+// Only names and online IDs. Use the stable local profile key for the file and
+// the Guide's owner check, including when Live is still connecting at launch.
+static struct {
+    unsigned long long owner;
+    unsigned count;
+    port_live_friend player[32];
+} g_recent;
+static live_social_view g_social_view;
+
+void guide_social_updated(void)
 {
-    const char *why = "";
-    guide_item *item = &items[(*count)++];
-    item->id = GUIDE_ITEM_LOBBY_CODE;
-    copy(item->text, GUIDE_LABEL, "Copy Lobby Code");
-    port_invite_lobby lobby;
-    item->enabled = port_invite_current_lobby(&lobby, &why);
-    item->why = why;
-    if (item->enabled) {
-        copy(item->detail, GUIDE_LABEL, lobby.session_class == PORT_INVITE_CLASS_LIVE ? "Live" : "System Link");
-        copy(item->about, sizeof(item->about), "Copies a code that lets a friend join this lobby from their Guide.");
+    guide_lock();
+    const int open = g_guide.open;
+    if (open)
+        __atomic_store_n(&g_guide.revision, g_guide.revision + 1, __ATOMIC_RELEASE);
+    guide_unlock();
+    if (open)
+        guide_host_wake();
+}
+
+typedef struct {
+    unsigned long long owner;
+    unsigned count;
+    guide_contact players[32];
+} recent_job;
+
+static void recent_add(recent_job *list, const guide_contact *player)
+{
+    if (list->count == 32 || !player->xuid || !player->gamertag[0] || player->gamertag[31]) return;
+    for (unsigned i = 0; i < list->count; ++i)
+        if (list->players[i].xuid == player->xuid) return;
+    list->players[list->count++] = *player;
+}
+
+// The Live worker serializes updates. No storage access under the Guide lock
+// or on the UI tick. A roster seen again after a match moves to the front.
+static PORT_MS_ABI void recent_merge(const void *data)
+{
+    const recent_job *job = (const recent_job *)data;
+    char path[] = "profiles/0000000000000000/recent-v1.bin";
+    for (unsigned i = 0; i < 16; ++i)
+        path[9 + i] = "0123456789ABCDEF"[(job->owner >> (60 - i * 4)) & 15];
+    guide_contact prior[32] = {0};
+    unsigned size = 0;
+    const unsigned error = port_storage_data_read(path, prior, sizeof(prior), &size);
+    recent_job merged = {0};
+    for (unsigned i = 0; i < job->count; ++i)
+        recent_add(&merged, &job->players[i]);
+    if (!error && size <= sizeof(prior) && !(size % sizeof(*prior)))
+        for (unsigned i = 0; i < size / sizeof(*prior); ++i)
+            recent_add(&merged, &prior[i]);
+    unsigned bytes = merged.count * sizeof(*prior);
+    if (job->count && (error == 2 || (!error && (bytes != size || __builtin_memcmp(merged.players, prior, bytes)))))
+        port_storage_data_write(path, merged.players, bytes);
+    guide_lock();
+    g_recent.owner = job->owner;
+    g_recent.count = merged.count;
+    for (unsigned i = 0; i < merged.count; ++i) {
+        g_recent.player[i].xuid = merged.players[i].xuid;
+        copy(g_recent.player[i].gamertag, sizeof(g_recent.player[i].gamertag), merged.players[i].gamertag);
     }
-    item = &items[(*count)++];
-    item->id = GUIDE_ITEM_JOIN_CODE;
-    copy(item->text, GUIDE_LABEL, "Join by Lobby Code");
-    item->enabled = info->kind != PORT_SIGNIN_NONE;
-    item->why = "Sign in to a profile first.";
-    copy(item->about, sizeof(item->about), "Joins a friend's lobby with the code they copied from their Guide.");
+    guide_unlock();
+    guide_social_updated();
+}
+
+PORT_MS_ABI void guide_recent_update(const guide_contact *players, unsigned count)
+{
+    static recent_job last; // game UI thread
+    port_profile_user_info info;
+    if (!port_profile_user(0, &info) || info.kind != PORT_SIGNIN_PROFILE) {
+        last.owner = 0;
+        return;
+    }
+    recent_job job = {0};
+    job.owner = info.xuid;
+    for (unsigned i = 0; i < count && i < 32; ++i)
+        if (!port_profile_user_owns_xuid(0, players[i].xuid))
+            recent_add(&job, &players[i]);
+    if (job.owner == last.owner && job.count == last.count &&
+        !__builtin_memcmp(job.players, last.players, job.count * sizeof(*players))) return;
+    const int refresh = job.owner != last.owner || job.count;
+    last = job;
+    if (refresh) port_live_post(recent_merge, &job, sizeof(job));
+}
+
+static unsigned recent_count(int pane_index)
+{
+    port_profile_user_info info;
+    return !pane_index && port_profile_user(0, &info) && info.kind == PORT_SIGNIN_PROFILE &&
+           info.xuid == g_recent.owner ? g_recent.count : 0;
+}
+
+static void social_item(guide_item *items, int *count, int id, unsigned arg, const char *label, const char *detail)
+{
+    if (*count >= GUIDE_ITEMS)
+        return;
+    guide_item *item = &items[(*count)++];
+    item->id = id;
+    item->arg = arg;
+    item->enabled = 1;
+    copy(item->text, GUIDE_LABEL, label);
+    copy(item->detail, GUIDE_LABEL, detail);
+}
+
+static const live_letter *party_member(unsigned long long xuid)
+{
+    for (unsigned i = 0; i < g_social_view.members; ++i)
+        if (g_social_view.member[i].xuid == xuid)
+            return &g_social_view.member[i];
+    return 0;
+}
+
+static void party_items(guide_item *items, int *count)
+{
+    const live_social_view *v = &g_social_view;
+    if (!v->owner)
+        return;
+    if (v->local) {
+        if (v->supported)
+            social_item(items, count, GUIDE_ITEM_PARTY_CREATE, 0, "Connect Party to Live", "");
+        social_item(items, count, GUIDE_ITEM_PARTY_CHANNEL, 0,
+                    v->channel ? "Switch to Game Chat" : "Switch to Party Chat", "");
+        social_item(items, count, GUIDE_ITEM_MEMBER, 0, v->member[0].gamertag, "Party Leader");
+        social_item(items, count, GUIDE_ITEM_PARTY_LEAVE, 0, "Leave Party", "");
+        return;
+    }
+    if (v->channel == XHV_GAME_LISTEN_ONLY)
+        social_item(items, count, GUIDE_ITEM_PARTY_CHANNEL, 0, "Resume Game Mic", "");
+    if (!v->members) {
+        social_item(items, count, GUIDE_ITEM_PARTY_CREATE, 0, "Start a Party", v->supported ? "" : "Local");
+        for (unsigned i = 0; i < v->offers; i++)
+            social_item(items, count, GUIDE_ITEM_OFFER, i, v->offer[i].gamertag, "Party Invite");
+        return;
+    }
+    if (v->connected) {
+        if (v->members < 8)
+            social_item(items, count, GUIDE_ITEM_BLADE, GUIDE_BLADE_PARTY_PICK, "Invite Friends", "");
+        social_item(items, count, GUIDE_ITEM_PARTY_CHANNEL, 0,
+                    v->channel ? "Switch to Game Chat" : "Switch to Party Chat", "");
+        if (v->channel)
+            social_item(items, count, GUIDE_ITEM_PARTY_MIC, 0,
+                        v->channel == XHV_PARTY_MUTED ? "Unmute Party Mic" : "Mute Party Mic", "");
+    }
+    for (unsigned i = 0; i < v->members; i++) {
+        const live_letter *m = &v->member[i];
+        social_item(items, count, GUIDE_ITEM_MEMBER, i, m->gamertag,
+                    m->muted               ? "Muted"
+                    : m->xuid == v->leader ? "Party Leader"
+                    : m->xuid == v->owner  ? "You"
+                                           : "Member");
+    }
+    social_item(items, count, GUIDE_ITEM_PARTY_LEAVE, 0, "Leave Party", "");
 }
 
 // What a player of the friends list is doing, or what waits between them and this user.
@@ -858,17 +982,9 @@ static void friends_reload(guide_effects *fx)
 }
 
 // The friends list (Live) as items. The Friends page: Add Friend, then the friend requests to answer, the friends and
-// the requests sent. The Invite to Game page: Copy Lobby Code, then the friends.
+// the requests sent. Pickers show only accepted friends.
 static void friend_items(int blade, guide_item *items, int *count)
 {
-    if (blade == GUIDE_BLADE_INVITE) {
-        const char *why = "";
-        guide_item *item = &items[(*count)++];
-        item->id = GUIDE_ITEM_LOBBY_CODE;
-        copy(item->text, GUIDE_LABEL, "Copy Lobby Code");
-        item->enabled = port_invite_current_lobby(0, &why);
-        item->why = why;
-    }
     if (!friends_shown())
         return;
     if (blade == GUIDE_BLADE_FRIENDS) {
@@ -879,7 +995,9 @@ static void friend_items(int blade, guide_item *items, int *count)
         copy(item->about, sizeof(item->about), "Sends a friend request to a gamertag you type.");
     }
     for (unsigned long i = 0; i < g_guide.friend_count && *count < GUIDE_ITEMS; i++) {
-        if (blade == GUIDE_BLADE_INVITE && g_guide.friends[i].kind != PORT_LIVE_FRIEND)
+        if (blade != GUIDE_BLADE_FRIENDS && g_guide.friends[i].kind != PORT_LIVE_FRIEND)
+            continue;
+        if (blade == GUIDE_BLADE_PARTY_PICK && party_member(g_guide.friends[i].xuid))
             continue;
         guide_item *item = &items[(*count)++];
         item->id = GUIDE_ITEM_FRIEND;
@@ -893,6 +1011,28 @@ static void friend_items(int blade, guide_item *items, int *count)
 }
 
 static long local_user_of(unsigned long long xuid);
+static unsigned long achievements_earned(unsigned long *gamerscore, unsigned long *total);
+
+static const struct {
+    const char *title, *text;
+} k_help_topics[] = {
+    { "Getting Started", "Choose Profile to sign in. Matchmaking finds a game for you. For a practice match, "
+      "host a Custom Game and pick a map and game type. Open the Start menu with F1 to change settings." },
+    { "How Bots Work", "Bots run on the host's PC. They use made-up gamertags, play objectives and have "
+      "different play styles. A human joining can replace a bot. Only people appear in Recent Players." },
+    { "Matchmaking Bots", "In the Matchmaking lobby, the party leader can select Bot Backfill above Start. "
+      "Normal adds bots after a short search. Delay 45s gives players more time to join. Humans Only disables bots." },
+    { "Practice with Bots", "Host a Custom Game and open Edit Game Options > Bot Count in the lobby. "
+      "Choose 1 to 15 bots or select Off to remove them. You can also practice offline." },
+    { "Friends & Game Invites", "Open Friends > Add Friend and enter a gamertag. Once they accept, select their "
+      "name and choose Invite to Game. To accept a game invite, open Messages." },
+    { "Party & Voice", "A party is separate from a game lobby. Switch to Game Chat to talk in the match. "
+      "Choose a microphone in Settings > Audio. Inviting friends and talking in a party require a compatible server." },
+    { "Recent Players", "This profile remembers up to 32 people you met online, even after you quit. "
+      "Select a name to send a friend request. Bots and players on this PC are left out." },
+    { "Achievements", "The number beside Achievements is the Gamerscore you've earned. "
+      "Open the list and highlight an achievement to see its requirements and point value." },
+};
 
 static int build_level_items(int pane_index, const guide_level *level, guide_item *items)
 {
@@ -907,6 +1047,10 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
     int count = 0;
     port_profile_user_info info;
     port_profile_user(user, &info);
+    live_social_view *social = &g_social_view;
+    live_social_snapshot(social);
+    if (user || !social->owner || !port_profile_user_owns_xuid(user,social->owner))
+        __builtin_memset(social,0,sizeof(*social));
     switch (level->page) {
     case GUIDE_PAGE_SIGNIN_GRID:
         for (int q = 0; q < GUIDE_PANES; q++) {
@@ -924,12 +1068,14 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
             const char *text;
         } k_menu[] = {
             { GUIDE_ITEM_RESUME, 0, "Resume Game" },
-            { GUIDE_ITEM_PROFILES, 0, "Manage Profiles" },
+            { GUIDE_ITEM_PROFILES, 0, "Profile" },
             { GUIDE_ITEM_CONNECT_LIVE, 0, 0 },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_ACHIEVEMENTS, "Achievements" },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_FRIENDS, "Friends" },
-            { GUIDE_ITEM_BLADE, GUIDE_BLADE_PLAYERS, "Recent Players" },
+            { GUIDE_ITEM_BLADE, GUIDE_BLADE_PARTY, "Party" },
             { GUIDE_ITEM_BLADE, GUIDE_BLADE_MESSAGES, "Messages" },
+            { GUIDE_ITEM_BLADE, GUIDE_BLADE_PLAYERS, "Recent Players" },
+            { GUIDE_ITEM_HELP, 0, "Help" },
         };
         for (unsigned i = 0; i < sizeof(k_menu) / sizeof(k_menu[0]); i++) {
             if (k_menu[i].id == GUIDE_ITEM_CONNECT_LIVE) {
@@ -948,21 +1094,41 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
                        info.kind == PORT_SIGNIN_GUEST) {
                 item->enabled = 0;
                 item->why = "Guests do not earn achievements.";
+            } else if (item->id == GUIDE_ITEM_BLADE && k_menu[i].blade == GUIDE_BLADE_ACHIEVEMENTS &&
+                       achievements_current(pane_index)) {
+                unsigned long score, total;
+                achievements_earned(&score, &total);
+                append_number(item->detail, GUIDE_LABEL, score);
+                append(item->detail, GUIDE_LABEL, " G");
             } else if (item->id == GUIDE_ITEM_BLADE && k_menu[i].blade == GUIDE_BLADE_MESSAGES) {
-                const unsigned long invites = port_invite_inbox_count();
-                if (invites != 0) {
-                    append_number(item->detail, GUIDE_LABEL, invites);
-                    append(item->detail, GUIDE_LABEL, invites == 1 ? " game invite" : " game invites");
-                }
+                unsigned unread = port_invite_inbox_count();
+                for (unsigned j = 0; j < social->messages; j++)
+                    unread += !!social->message[j].unread;
+                if (unread)
+                    append_number(item->detail, GUIDE_LABEL, unread);
             } else if (item->id == GUIDE_ITEM_BLADE && k_menu[i].blade == GUIDE_BLADE_FRIENDS) {
-                const unsigned long requests = (unsigned long)port_live_friend_requests();
-                if (requests != 0) {
+                unsigned online = 0, requests = port_live_friend_requests();
+                port_live_friends_online(0, 0, &online);
+                if (online)
+                    append_number(item->detail, GUIDE_LABEL, online);
+                if (requests) {
+                    if (online)
+                        append(item->detail, GUIDE_LABEL, "  /  ");
                     append_number(item->detail, GUIDE_LABEL, requests);
-                    append(item->detail, GUIDE_LABEL, requests == 1 ? " friend request" : " friend requests");
+                    append(item->detail, GUIDE_LABEL, requests == 1 ? " request" : " requests");
                 }
+            } else if (item->id == GUIDE_ITEM_BLADE && k_menu[i].blade == GUIDE_BLADE_PARTY) {
+                if (social->members)
+                    append_number(item->detail, GUIDE_LABEL, social->members);
+                else if (social->offers) {
+                    append_number(item->detail, GUIDE_LABEL, social->offers);
+                    append(item->detail, GUIDE_LABEL, social->offers == 1 ? " invite" : " invites");
+                }
+            } else if (item->id == GUIDE_ITEM_BLADE && k_menu[i].blade == GUIDE_BLADE_PLAYERS) {
+                if (recent_count(pane_index))
+                    append_number(item->detail, GUIDE_LABEL, recent_count(pane_index));
             }
         }
-        lobby_items(&info, items, &count);
         if (info.kind != PORT_SIGNIN_NONE) {
             guide_item *item = &items[count++];
             item->id = GUIDE_ITEM_SIGN_OUT;
@@ -1036,9 +1202,13 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
                 item->checked = g_guide.achievements[i].earned;
                 item->enabled = 1;
             }
-        } else if (level->arg == GUIDE_BLADE_FRIENDS || level->arg == GUIDE_BLADE_INVITE) {
+        } else if (level->arg == GUIDE_BLADE_FRIENDS || level->arg == GUIDE_BLADE_INVITE ||
+                   level->arg == GUIDE_BLADE_COMPOSE || level->arg == GUIDE_BLADE_PARTY_PICK) {
+            if ((level->arg == GUIDE_BLADE_COMPOSE || level->arg == GUIDE_BLADE_PARTY_PICK) && !social->supported) break;
             friend_items(level->arg, items, &count);
         } else if (level->arg == GUIDE_BLADE_MESSAGES) {
+            if (social->supported)
+                social_item(items,&count,GUIDE_ITEM_BLADE,GUIDE_BLADE_COMPOSE,"New Message","");
             g_inbox_count = port_invite_inbox(g_inbox, PORT_INVITE_INBOX);
             const port_invite *inbox = g_inbox;
             for (unsigned long i = 0; i < g_inbox_count; i++) {
@@ -1050,6 +1220,15 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
                 item->enabled = 1;
                 copy(item->about, sizeof(item->about), "Opens the invite to accept or decline it.");
             }
+            for (unsigned i = 0; i < social->messages; i++)
+                social_item(items, &count, GUIDE_ITEM_LETTER, i, social->message[i].gamertag,
+                            social->message[i].unread ? "Unread" : "Message");
+        } else if (level->arg == GUIDE_BLADE_PARTY) {
+            party_items(items, &count);
+        } else if (level->arg == GUIDE_BLADE_PLAYERS) {
+            for (unsigned i = 0; i < recent_count(pane_index); i++)
+                social_item(items, &count, GUIDE_ITEM_RECENT, i, g_recent.player[i].gamertag,
+                            port_live_is_friend(g_recent.player[i].xuid) ? "Friend" : "");
         } else if (level->arg == GUIDE_BLADE_REVIEW) {
             for (unsigned long i = 0; i < GUIDE_REVIEW_CHOICES; i++) {
                 guide_item *item = &items[count++];
@@ -1074,37 +1253,6 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
                 item->enabled = 1;
         }
         break;
-    case GUIDE_PAGE_LOBBY_CODE: {
-        guide_item *item = &items[count++];
-        item->id = GUIDE_ITEM_COPY;
-        copy(item->text, GUIDE_LABEL, "Copy to Clipboard");
-        item->enabled = pane->code[0] != 0;
-        item->why = "The lobby code is being made.";
-        break;
-    }
-    case GUIDE_PAGE_JOIN_CODE: {
-        // Join only with a code that reads (whether this user can join it is checked on Join: that may need Live)
-        port_invite invite;
-        const int result = port_invite_code_decode(pane->field, &invite);
-        guide_item *item = &items[count++];
-        item->id = GUIDE_ITEM_JOIN;
-        copy(item->text, GUIDE_LABEL, "Join Lobby");
-        item->enabled = result == PORT_INVITE_CODE_OK;
-        item->why = port_invite_code_message(result);
-        if (item->enabled) {
-            copy(item->about, sizeof(item->about), invite.inviter[0] != 0 ? invite.inviter : "A friend");
-            append(item->about, sizeof(item->about), "'s ");
-            append(item->about, sizeof(item->about),
-                   invite.session_class == PORT_INVITE_CLASS_LIVE ? "Live lobby." : "System Link lobby.");
-        }
-        item = &items[count++];
-        item->id = GUIDE_ITEM_PASTE;
-        copy(item->text, GUIDE_LABEL, "Paste");
-        copy(item->detail, GUIDE_LABEL, "Ctrl+V");
-        item->enabled = 1;
-        copy(item->about, sizeof(item->about), "Puts the clipboard's text in the field.");
-        break;
-    }
     case GUIDE_PAGE_INVITE: {
         guide_item *item = &items[count++];
         item->id = GUIDE_ITEM_ACCEPT;
@@ -1134,16 +1282,67 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
             item->enabled = 1;
             copy(item->about, sizeof(item->about), "Takes your friend request back.");
         } else {
+            if (pane->friend_.kind == PORT_LIVE_FRIEND_NONE) {
+                item->id = GUIDE_ITEM_FRIEND_SEND;
+                copy(item->text, GUIDE_LABEL, "Send Friend Request");
+                item->enabled = port_live_signed_in();
+                item->why = "Sign in to Halo 3 Online to add this player.";
+                break;
+            }
             const char *why = "";
             item->id = GUIDE_ITEM_SEND_INVITE;
             copy(item->text, GUIDE_LABEL, "Invite to Game");
             item->enabled = port_invite_current_lobby(0, &why);
             item->why = why;
+            if (social->supported)
+                social_item(items, &count, GUIDE_ITEM_WRITE, 0, "Send Message", "");
+            if (social->connected && social->members < 8 && !party_member(pane->friend_.xuid))
+                social_item(items, &count, GUIDE_ITEM_PARTY_INVITE, 0, "Invite to Party", "");
             item = &items[count++];
             item->id = GUIDE_ITEM_FRIEND_REMOVE;
             copy(item->text, GUIDE_LABEL, "Remove Friend");
             item->enabled = 1;
             copy(item->about, sizeof(item->about), "Takes them off your friends list, and you off theirs.");
+        }
+        break;
+    }
+    case GUIDE_PAGE_HELP:
+        for (unsigned i = 0; i < sizeof(k_help_topics) / sizeof(k_help_topics[0]); ++i)
+            social_item(items, &count, GUIDE_ITEM_HELP_TOPIC, i, k_help_topics[i].title, "");
+        break;
+    case GUIDE_PAGE_WRITE:
+        if (social->owner && social->owner == pane->social_owner) {
+            social_item(items, &count, GUIDE_ITEM_SEND, 0, "Send Message", "");
+            const char *p = pane->field;
+            while (*p == ' ')
+                ++p;
+            items[0].enabled = *p != 0;
+            items[0].why = "Type a message first.";
+        }
+        break;
+    case GUIDE_PAGE_LETTER:
+        if (social->owner && social->owner == pane->social_owner) {
+            social_item(items, &count, GUIDE_ITEM_WRITE, 0, "Reply", "");
+            social_item(items, &count, GUIDE_ITEM_DELETE, 0, "Delete Message", "");
+        }
+        break;
+    case GUIDE_PAGE_OFFER:
+        if (social->owner && social->owner == pane->social_owner && !social->members) {
+            social_item(items, &count, GUIDE_ITEM_OFFER_ACCEPT, 0, "Join Party", "");
+            social_item(items, &count, GUIDE_ITEM_OFFER_DECLINE, 0, "Decline", "");
+        }
+        break;
+    case GUIDE_PAGE_MEMBER: {
+        const live_letter *m = party_member(pane->letter.xuid);
+        if (!m || !social->owner || social->owner != pane->social_owner || !social->connected)
+            break;
+        if (m->xuid != social->owner) {
+            social_item(items, &count, GUIDE_ITEM_MEMBER_MUTE, 0, m->muted ? "Unmute" : "Mute", "");
+            if (social->owner == social->leader)
+                social_item(items, &count, GUIDE_ITEM_MEMBER_KICK, 0, "Remove from Party", "");
+        } else if (social->channel) {
+            social_item(items, &count, GUIDE_ITEM_PARTY_MIC, 0,
+                        social->channel == XHV_PARTY_MUTED ? "Unmute Party Mic" : "Mute Party Mic", "");
         }
         break;
     }
@@ -1281,16 +1480,12 @@ static void blade_text(int pane_index, int blade, guide_view_pane *view)
         break;
     case GUIDE_BLADE_FRIENDS:
     case GUIDE_BLADE_INVITE: {
-        static const char k_code[] = "Share your lobby with a lobby code instead: it needs no server.";
         if (!live) {
             copy(view->body, GUIDE_TEXT, "Friends need a Live server. ");
-            append(view->body, GUIDE_TEXT, k_code);
         } else if (g_guide.friends_state == k_friends_unsupported) {
             copy(view->body, GUIDE_TEXT, "This Live server keeps no friends list. ");
-            append(view->body, GUIDE_TEXT, k_code);
         } else if (g_guide.friends_state == k_friends_failed) {
             copy(view->body, GUIDE_TEXT, "The Live server could not be reached. ");
-            append(view->body, GUIDE_TEXT, k_code);
         } else if (!friends_shown()) {
             copy(view->body, GUIDE_TEXT, "Reading friends...");
         } else if (blade == GUIDE_BLADE_INVITE) {
@@ -1308,26 +1503,56 @@ static void blade_text(int pane_index, int blade, guide_view_pane *view)
         }
         break;
     }
-    case GUIDE_BLADE_MESSAGES: {
-        const unsigned long invites = port_invite_inbox_count();
-        if (invites != 0) {
-            append_number(view->body, GUIDE_TEXT, invites);
-            append(view->body, GUIDE_TEXT, invites == 1 ? " game invite. " : " game invites. ");
-            append(view->body, GUIDE_TEXT, "Choose one to accept or decline it.");
-        } else if (live && port_live_invites_supported()) {
-            copy(view->body, GUIDE_TEXT, "No messages. Game invites from your friends arrive here.");
-        } else {
-            copy(view->body, GUIDE_TEXT, live ? "No messages. This Live server delivers no game invites."
-                                              : "No messages. Game invites arrive here when signed in to Live.");
-            append(view->body, GUIDE_TEXT, "\nA lobby code needs no server: Guide > Join by Lobby Code.");
+    case GUIDE_BLADE_MESSAGES:
+        copy(view->body, GUIDE_TEXT,
+             g_social_view.supported
+                 ? (g_social_view.messages || port_invite_inbox_count() ? "Messages and game invites"
+                                                                        : "Your inbox is empty.")
+             : live ? "Game invites appear here. Friend messaging is unavailable on this connection."
+                    : "Sign in to Halo 3 Online for messages and game invites.");
+        break;
+    case GUIDE_BLADE_PARTY:
+        if (!g_social_view.owner)
+            copy(view->body, GUIDE_TEXT, "Open Party with the primary signed-in profile.");
+        else if (g_social_view.local) {
+            copy(view->body, GUIDE_TEXT, g_social_view.channel ? "Local party   /   Game chat off" :
+                                                                "Local party   /   Game chat on");
+            append(view->body, GUIDE_TEXT, g_social_view.supported ?
+                   "\nConnect to Live to invite friends and talk." :
+                   "\nInvites and voice need a server with party support.");
+        } else if (!g_social_view.supported)
+            copy(view->body, GUIDE_TEXT, "Start a local party. Invites and voice need a server with party support.");
+        else if (!g_social_view.members)
+            copy(view->body, GUIDE_TEXT,
+                 "Invite up to seven friends. Party voice stays private when you change games.");
+        else {
+            append_number(view->body, GUIDE_TEXT, g_social_view.members);
+            append(view->body, GUIDE_TEXT, " of 8   /   ");
+            append(view->body, GUIDE_TEXT,
+                   !g_social_view.connected                   ? "Voice disconnected"
+                   : !g_social_view.channel                   ? "Game Chat"
+                   : g_social_view.channel == XHV_PARTY_MUTED ? "Party Chat (mic muted)"
+                                                              : "Party Chat");
+            if (g_social_view.connected && g_social_view.channel && !(xhv_voice_headset_mask() & 1))
+                append(view->body, GUIDE_TEXT, "\nListen only. Choose a microphone in Settings > Audio.");
+            if (g_social_view.offers)
+                append(view->body, GUIDE_TEXT, "\nLeave this party to join another.");
         }
         break;
-    }
     case GUIDE_BLADE_PLAYERS:
-        copy(view->body, GUIDE_TEXT, "No recent players.");
+        copy(view->body, GUIDE_TEXT,
+             recent_count(pane_index) ? "People you played with online. Select a name for friend options."
+                                      : "No players saved yet. People you meet online appear here. Bots are excluded.");
         break;
+    case GUIDE_BLADE_PARTY_PICK:
     case GUIDE_BLADE_COMPOSE:
-        copy(view->body, GUIDE_TEXT, "Sending messages is not available.");
+        copy(view->body, GUIDE_TEXT,
+             !g_social_view.supported                    ? "Unavailable on this connection."
+             : g_guide.friends_state == k_friends_failed ? "Could not load friends."
+             : !friends_shown()                          ? "Reading friends..."
+             : !view->item_count                         ? "No friends available."
+             : blade == GUIDE_BLADE_COMPOSE              ? "Choose a friend to message."
+                                                         : "Choose a friend to invite to your party.");
         break;
     case GUIDE_BLADE_FRIEND_REQUEST:
         copy(view->body, GUIDE_TEXT, live ? "Send this player a friend request? They answer it from their Guide (Friends)."
@@ -1384,8 +1609,13 @@ static void pane_view(int pane_index, guide_view_pane *view)
         view->items[i].enabled = (unsigned char)items[i].enabled;
         view->items[i].checked = (unsigned char)items[i].checked;
         view->items[i].name =
-            (unsigned char)(items[i].id == GUIDE_ITEM_PROFILE || items[i].id == GUIDE_ITEM_FRIEND || items[i].id == GUIDE_ITEM_INVITE);
+            (unsigned char)(items[i].id == GUIDE_ITEM_PROFILE || items[i].id == GUIDE_ITEM_FRIEND || items[i].id == GUIDE_ITEM_INVITE ||
+             items[i].id == GUIDE_ITEM_MEMBER || items[i].id == GUIDE_ITEM_RECENT || items[i].id == GUIDE_ITEM_LETTER ||
+             items[i].id == GUIDE_ITEM_OFFER);
     }
+    // A poll can shrink the inbox or roster while the Guide is open.
+    if (level->selected >= view->item_count)
+        pane_level(pane)->selected = view->item_count ? view->item_count - 1 : 0;
     view->selected = view->item_count > 0 ? level->selected : -1;
     view->focused = pane_index == g_guide.focus;
     view->page = level->page;
@@ -1414,24 +1644,6 @@ static void pane_view(int pane_index, guide_view_pane *view)
         copy(view->field, GUIDE_FIELD, pane->field);
         view->has_field = 1;
         break;
-    case GUIDE_PAGE_LOBBY_CODE:
-        copy(view->title, GUIDE_LABEL, "Lobby Code");
-        if (pane->code[0] == 0) {
-            copy(view->body, GUIDE_TEXT, "Making the lobby code...");
-        } else {
-            copy(view->body, GUIDE_TEXT, "A friend enters this code in their Guide (Join by Lobby Code) to join your ");
-            append(view->body, GUIDE_TEXT, pane->code_class == PORT_INVITE_CLASS_LIVE ? "Live" : "System Link");
-            append(view->body, GUIDE_TEXT, " lobby.");
-            port_invite_code_lines(pane->code, 6, view->field, GUIDE_FIELD);
-            view->has_field = view->field_readonly = 1;
-        }
-        break;
-    case GUIDE_PAGE_JOIN_CODE:
-        copy(view->title, GUIDE_LABEL, "Join by Lobby Code");
-        copy(view->body, GUIDE_TEXT, "Paste (Ctrl+V) or type the lobby code a friend copied from their Guide.");
-        copy(view->field, GUIDE_FIELD, pane->field);
-        view->has_field = 1;
-        break;
     case GUIDE_PAGE_INVITE:
         copy(view->title, GUIDE_LABEL, "Game Invite");
         copy(view->body, GUIDE_TEXT, pane->invite.inviter[0] != 0 ? pane->invite.inviter : "A friend");
@@ -1446,10 +1658,49 @@ static void pane_view(int pane_index, guide_view_pane *view)
             append(view->body, GUIDE_TEXT, " wants to be your friend.");
         } else if (pane->friend_.kind == PORT_LIVE_FRIEND_SENT) {
             copy(view->body, GUIDE_TEXT, "Your friend request waits for their answer.");
+        } else if (pane->friend_.kind == PORT_LIVE_FRIEND_NONE) {
+            copy(view->body, GUIDE_TEXT, "You played together recently.");
         } else {
             copy(view->body, GUIDE_TEXT, friend_status(&pane->friend_));
             append(view->body, GUIDE_TEXT, ". An invite takes them to the lobby you are in.");
         }
+        break;
+    case GUIDE_PAGE_HELP:
+        copy(view->title, GUIDE_LABEL, "Help");
+        copy(view->body, GUIDE_TEXT, "Choose a topic for tips and instructions.");
+        break;
+    case GUIDE_PAGE_HELP_TOPIC:
+        copy(view->title, GUIDE_LABEL, k_help_topics[level->arg].title);
+        copy(view->body, GUIDE_TEXT, k_help_topics[level->arg].text);
+        break;
+    case GUIDE_PAGE_LETTER:
+    case GUIDE_PAGE_WRITE:
+    case GUIDE_PAGE_OFFER:
+    case GUIDE_PAGE_MEMBER:
+        if (!g_social_view.owner || pane->social_owner != g_social_view.owner) {
+            copy(view->title, GUIDE_LABEL, "Guide");
+            copy(view->body, GUIDE_TEXT, "Profile changed. Go back to the Guide.");
+            break;
+        }
+        copy(view->title, GUIDE_LABEL, pane->letter.gamertag);
+        if (level->page == GUIDE_PAGE_WRITE) {
+            copy(view->title, GUIDE_LABEL, "New Message");
+            copy(view->body, GUIDE_TEXT, "To ");
+            append(view->body, GUIDE_TEXT, pane->letter.gamertag);
+            append(view->body, GUIDE_TEXT, "    ");
+            append_number(view->body, GUIDE_TEXT, text_length(pane->field));
+            append(view->body, GUIDE_TEXT, "/160");
+            copy(view->field, GUIDE_FIELD, pane->field);
+            view->has_field = 1;
+        } else if (level->page == GUIDE_PAGE_LETTER)
+            copy(view->body, GUIDE_TEXT, pane->letter.text);
+        else if (level->page == GUIDE_PAGE_OFFER)
+            copy(view->body, GUIDE_TEXT, "Invited you to a private voice party.");
+        else
+            copy(view->body, GUIDE_TEXT,
+                 !party_member(pane->letter.xuid)            ? "Left the party."
+                 : pane->letter.xuid == g_social_view.leader ? "Party Leader"
+                                                             : "Party Member");
         break;
     case GUIDE_PAGE_ADD_FRIEND:
         copy(view->title, GUIDE_LABEL, "Add Friend");
@@ -1706,7 +1957,7 @@ static void push_page(int pane_index, int page, int arg, guide_effects *fx)
     pane->awaiting_live = 0;
     pane->confirm = 0;
     pane->osk_key = OSK_COLUMNS; // Q, at the start of the first letter row
-    pane->osk_shift = page == GUIDE_PAGE_JOIN_CODE;
+    pane->osk_shift = 0;
     pane->osk_menu_focus = 0;
     if (page == GUIDE_PAGE_SIGNIN) {
         // start on the profile the user has, else on the first that can be chosen
@@ -1732,19 +1983,17 @@ static void push_page(int pane_index, int page, int arg, guide_effects *fx)
         port_profile_user((unsigned long)pane_index, &profile);
         copy(pane->field, sizeof(pane->field), profile.name);
     }
-    if (page == GUIDE_PAGE_JOIN_CODE || page == GUIDE_PAGE_ADD_FRIEND)
+    if (page == GUIDE_PAGE_ADD_FRIEND || page == GUIDE_PAGE_WRITE)
         pane->field[0] = 0;
-    if (page == GUIDE_PAGE_LOBBY_CODE) { // made (and copied) once the lock is released
-        pane->code[0] = 0;
-        fx->code_pane = pane_index;
-        fx->session = g_guide.session;
-    }
-    if (page == GUIDE_PAGE_BLADE && (arg == GUIDE_BLADE_FRIENDS || arg == GUIDE_BLADE_INVITE) && port_live_signed_in() &&
+    if (page == GUIDE_PAGE_BLADE && (arg == GUIDE_BLADE_FRIENDS || arg == GUIDE_BLADE_INVITE ||
+         arg == GUIDE_BLADE_COMPOSE || arg == GUIDE_BLADE_PARTY_PICK) && port_live_signed_in() &&
         g_guide.friends_state != k_friends_reading && g_guide.friends_state != k_friends_rereading &&
         g_guide.friends_state != k_friends_unsupported)
         friends_reload(fx);
-    if ((page == GUIDE_PAGE_BLADE && (arg == GUIDE_BLADE_ACHIEVEMENTS || arg == GUIDE_BLADE_GAMERCARD))) {
-        const long user = arg == GUIDE_BLADE_ACHIEVEMENTS ? pane_index : local_user_of(g_guide.request.xuid);
+    if (page == GUIDE_PAGE_MENU ||
+        (page == GUIDE_PAGE_BLADE && (arg == GUIDE_BLADE_ACHIEVEMENTS || arg == GUIDE_BLADE_GAMERCARD))) {
+        const long user = page == GUIDE_PAGE_MENU || arg == GUIDE_BLADE_ACHIEVEMENTS
+                              ? pane_index : local_user_of(g_guide.request.xuid);
         if (user >= 0 && !achievements_current(user)) {
             fx->load_achievements = (int)user;
             fx->session = g_guide.session;
@@ -1840,6 +2089,23 @@ static void error_notice(guide_pane *pane, const char *what, unsigned long error
 
 static void back(int pane_index, guide_effects *fx);
 
+static void social_request(guide_effects *fx, const char *action, unsigned long long target, const char *id)
+{
+    fx->social_action = action;
+    fx->social_target = target;
+    fx->social_owner = g_social_view.owner;
+    copy(fx->social_id, sizeof(fx->social_id), id);
+}
+
+static void write_friend(int pane_index, guide_effects *fx)
+{
+    guide_pane *pane = &g_guide.panes[pane_index];
+    pane->letter.xuid = pane->friend_.xuid;
+    copy(pane->letter.gamertag, sizeof(pane->letter.gamertag), pane->friend_.gamertag);
+    pane->social_owner = g_social_view.owner;
+    push_page(pane_index, GUIDE_PAGE_WRITE, 0, fx);
+}
+
 static void choose(int pane_index, guide_effects *fx)
 {
     guide_pane *pane = &g_guide.panes[pane_index];
@@ -1892,6 +2158,8 @@ static void choose(int pane_index, guide_effects *fx)
         break;
     }
     case GUIDE_ITEM_CLOSE_GAME:
+        if (port_request_game_exit())
+            break;
         port_exit_flush();
         port_exit(0);
         break;
@@ -1975,27 +2243,10 @@ static void choose(int pane_index, guide_effects *fx)
         port_write_error(" (not sent: no review service)\n");
         end_request(fx, GUIDE_RESULT_CHOSEN, item->arg);
         break;
-    case GUIDE_ITEM_LOBBY_CODE:
-        push_page(pane_index, GUIDE_PAGE_LOBBY_CODE, 0, fx);
-        break;
-    case GUIDE_ITEM_JOIN_CODE:
-        push_page(pane_index, GUIDE_PAGE_JOIN_CODE, 0, fx);
-        break;
-    case GUIDE_ITEM_COPY:
-        fx->copy_pane = pane_index;
-        fx->session = g_guide.session;
-        break;
     case GUIDE_ITEM_PASTE:
         fx->paste_pane = pane_index;
         fx->session = g_guide.session;
         g_guide.working = 1;
-        break;
-    case GUIDE_ITEM_JOIN:
-        if (port_invite_code_decode(pane->field, &fx->accept) == PORT_INVITE_CODE_OK) {
-            fx->accept_pane = pane_index;
-            fx->session = g_guide.session;
-            g_guide.working = 1;
-        }
         break;
     case GUIDE_ITEM_INVITE: {
         if (item->arg < g_inbox_count) { // the inbox build_items read just now
@@ -2016,10 +2267,85 @@ static void choose(int pane_index, guide_effects *fx)
         copy(pane->notice, sizeof(pane->notice), "Invite declined.");
         changed(fx);
         break;
+    case GUIDE_ITEM_HELP:
+        push_page(pane_index, GUIDE_PAGE_HELP, 0, fx);
+        break;
+    case GUIDE_ITEM_HELP_TOPIC:
+        push_page(pane_index, GUIDE_PAGE_HELP_TOPIC, (int)item->arg, fx);
+        break;
+    case GUIDE_ITEM_RECENT:
+        if (item->arg < recent_count(pane_index)) {
+            pane->friend_ = g_recent.player[item->arg];
+            pane->friend_.kind = port_live_is_friend(pane->friend_.xuid) ? PORT_LIVE_FRIEND : PORT_LIVE_FRIEND_NONE;
+            push_page(pane_index, GUIDE_PAGE_FRIEND, 0, fx);
+        }
+        break;
+    case GUIDE_ITEM_WRITE:
+        if (level->page == GUIDE_PAGE_LETTER)
+            push_page(pane_index, GUIDE_PAGE_WRITE, 0, fx);
+        else
+            write_friend(pane_index, fx);
+        break;
+    case GUIDE_ITEM_SEND:
+        social_request(fx, "send", pane->letter.xuid, "");
+        copy(fx->social_text, sizeof(fx->social_text), pane->field);
+        back(pane_index, fx);
+        if (pane->depth && pane_level(pane)->page == GUIDE_PAGE_BLADE && pane_level(pane)->arg == GUIDE_BLADE_COMPOSE)
+            back(pane_index, fx);
+        break;
+    case GUIDE_ITEM_LETTER:
+        pane->letter = g_social_view.message[item->arg];
+        pane->social_owner = g_social_view.owner;
+        if (pane->letter.unread)
+            social_request(fx, "read", 0, pane->letter.id);
+        push_page(pane_index, GUIDE_PAGE_LETTER, 0, fx);
+        break;
+    case GUIDE_ITEM_DELETE:
+        social_request(fx, "delete", 0, pane->letter.id);
+        back(pane_index, fx);
+        break;
+    case GUIDE_ITEM_PARTY_CREATE:
+        social_request(fx, g_social_view.supported ? "create" : "local_start", 0, "");
+        break;
+    case GUIDE_ITEM_PARTY_INVITE:
+        social_request(fx, "invite", pane->friend_.xuid, g_social_view.party);
+        break;
+    case GUIDE_ITEM_PARTY_LEAVE:
+        social_request(fx, g_social_view.local ? "local_leave" : "leave", 0, g_social_view.party);
+        break;
+    case GUIDE_ITEM_PARTY_CHANNEL:
+        social_request(fx, g_social_view.local ? "local_chat" : "channel", 0, g_social_view.party);
+        break;
+    case GUIDE_ITEM_PARTY_MIC:
+        social_request(fx, "mic", 0, g_social_view.party);
+        break;
+    case GUIDE_ITEM_OFFER:
+    case GUIDE_ITEM_MEMBER:
+        pane->social_owner = g_social_view.owner;
+        copy(pane->social_party, sizeof(pane->social_party), g_social_view.party);
+        pane->letter = item->id == GUIDE_ITEM_OFFER ? g_social_view.offer[item->arg] : g_social_view.member[item->arg];
+        push_page(pane_index, item->id == GUIDE_ITEM_OFFER ? GUIDE_PAGE_OFFER : GUIDE_PAGE_MEMBER, 0, fx);
+        break;
+    case GUIDE_ITEM_OFFER_ACCEPT:
+    case GUIDE_ITEM_OFFER_DECLINE:
+        social_request(fx, item->id == GUIDE_ITEM_OFFER_ACCEPT ? "join" : "decline", 0, pane->letter.id);
+        back(pane_index, fx);
+        break;
+    case GUIDE_ITEM_MEMBER_MUTE:
+    case GUIDE_ITEM_MEMBER_KICK:
+        social_request(fx, item->id == GUIDE_ITEM_MEMBER_MUTE ? "mute" : "kick", pane->letter.xuid, pane->social_party);
+        back(pane_index, fx);
+        break;
     case GUIDE_ITEM_FRIEND:
         if (item->arg < g_guide.friend_count) {
             pane->friend_ = g_guide.friends[item->arg];
-            push_page(pane_index, GUIDE_PAGE_FRIEND, 0, fx);
+            if (level->arg == GUIDE_BLADE_COMPOSE)
+                write_friend(pane_index, fx);
+            else if (level->arg == GUIDE_BLADE_PARTY_PICK) {
+                social_request(fx, "invite", pane->friend_.xuid, g_social_view.party);
+                back(pane_index, fx);
+            } else
+                push_page(pane_index, GUIDE_PAGE_FRIEND, 0, fx);
         }
         break;
     case GUIDE_ITEM_SEND_INVITE:
@@ -2158,6 +2484,10 @@ static void back(int pane_index, guide_effects *fx)
         const int page = pane_level(pane)->page;
         if (page == GUIDE_PAGE_SIGNIN_GRID || page == GUIDE_PAGE_MENU)
             pane->signin_user = -1;
+        if (page == GUIDE_PAGE_MENU && !achievements_current(pane_index)) {
+            fx->load_achievements = pane_index;
+            fx->session = g_guide.session;
+        }
         // back on the friends list (from a player's page, from Add Friend): as it is now
         if (page == GUIDE_PAGE_BLADE && friends_shown() && port_live_signed_in() &&
             (pane_level(pane)->arg == GUIDE_BLADE_FRIENDS || pane_level(pane)->arg == GUIDE_BLADE_INVITE))
@@ -2203,27 +2533,24 @@ static int switch_tab(int pane_index, int step, int keyboard, guide_effects *fx)
 // Whether a page accepts text input.
 static int text_page(int page)
 {
-    return page == GUIDE_PAGE_CREATE || page == GUIDE_PAGE_LIVE_CONNECT || page == GUIDE_PAGE_JOIN_CODE ||
-           page == GUIDE_PAGE_KEYBOARD || page == GUIDE_PAGE_ADD_FRIEND;
+    return page == GUIDE_PAGE_CREATE || page == GUIDE_PAGE_LIVE_CONNECT ||
+           page == GUIDE_PAGE_KEYBOARD || page == GUIDE_PAGE_ADD_FRIEND || page == GUIDE_PAGE_WRITE;
 }
 
-// A character typed (or pasted) into the pane's field: a gamertag's letters, digits and spaces (at most 15), a lobby
-// code's letters, digits and dashes, or any printable character for XShowKeyboardUI. Returns 1 when it was taken, -1
-// for a space or line break in a lobby code (which a code's reader skips, so it is not kept and not refused), 0 when it
-// was refused (not allowed, or the field full).
+// Gamertags use letters, numbers and spaces. Messages and the title keyboard accept printable ASCII.
 static int type_character(int pane_index, unsigned long character, guide_effects *fx)
 {
     guide_pane *pane = &g_guide.panes[pane_index];
     const int page = pane_level(pane)->page;
-    if (page == GUIDE_PAGE_KEYBOARD) {
+    if (page == GUIDE_PAGE_KEYBOARD || page == GUIDE_PAGE_WRITE) {
         if (character < 0x20 || character >= 0x7f)
             return 0;
-        if (g_guide.keyboard_highlight) {
+        if (page == GUIDE_PAGE_KEYBOARD && g_guide.keyboard_highlight) {
             pane->field[0] = 0;
             g_guide.keyboard_highlight = 0;
         }
         const unsigned long n = text_length(pane->field);
-        const unsigned long limit = g_guide.keyboard_max_length < GUIDE_FIELD - 1
+        const unsigned long limit = page == GUIDE_PAGE_WRITE ? 160 : g_guide.keyboard_max_length < GUIDE_FIELD - 1
                                         ? g_guide.keyboard_max_length
                                         : (unsigned long)(GUIDE_FIELD - 1);
         if (n >= limit)
@@ -2236,14 +2563,10 @@ static int type_character(int pane_index, unsigned long character, guide_effects
         changed(fx);
         return 1;
     }
-    const int code = page == GUIDE_PAGE_JOIN_CODE;
     const unsigned long n = text_length(pane->field);
     const int alphanumeric = (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
                              (character >= '0' && character <= '9');
-    if (code && (character == ' ' || character == '\t' || character == '\r' || character == '\n'))
-        return -1;
-    const int allowed = alphanumeric || (code ? character == '-' : character == ' ');
-    if (!allowed || n >= (code ? PORT_INVITE_CODE_MAX - 1 : PORT_PROFILE_GAMERTAG_MAX))
+    if ((!alphanumeric && character != ' ') || n >= PORT_PROFILE_GAMERTAG_MAX)
         return 0;
     pane->field[n] = (char)character;
     pane->field[n + 1] = 0;
@@ -2318,7 +2641,7 @@ static int osk_pad_key(int pane_index, int key, unsigned long *character, int *s
         guide_sound_post(GUIDE_SOUND_A_BUTTON);
         return -1;
     case '\r':
-        // The mouse or physical keyboard may have selected Paste. Done always chooses Create or Join.
+        // Done always chooses the primary action, even when the mouse selected Paste.
         pane_level(pane)->selected = 0;
         choose(pane_index, fx);
         return -1;
@@ -2550,6 +2873,13 @@ static void trace_view(void)
     }
     for (int p = 0; p < view.pane_count; p++) {
         const guide_view_pane *pane = &view.panes[p];
+        if (pane->page == GUIDE_PAGE_WRITE || pane->page == GUIDE_PAGE_LETTER ||
+            pane->page == GUIDE_PAGE_MEMBER || pane->page == GUIDE_PAGE_OFFER ||
+            (pane->page == GUIDE_PAGE_BLADE && (pane->page_arg == GUIDE_BLADE_MESSAGES ||
+                                                pane->page_arg == GUIDE_BLADE_PARTY))) {
+            port_write_error("guide: private social page\n");
+            continue;
+        }
         copy(line, sizeof(line), "guide: [");
         append(line, sizeof(line), pane->heading);
         append(line, sizeof(line), ": ");
@@ -2756,46 +3086,6 @@ static void run_effects_now(guide_effects *fx)
             __atomic_clear(&loading, __ATOMIC_RELEASE);
             continue;
         }
-        if (fx->code_pane >= 0 || fx->copy_pane >= 0) {
-            // the lobby code made (the inviter's gamertag may need Live) or taken from the page, then copied
-            const int pane_index = fx->code_pane >= 0 ? fx->code_pane : fx->copy_pane;
-            const int make = fx->code_pane >= 0;
-            fx->code_pane = fx->copy_pane = -1;
-            char code[PORT_INVITE_CODE_MAX];
-            const char *why = "";
-            code[0] = 0;
-            if (make) {
-                port_invite_lobby_code((unsigned long)pane_index, code, sizeof(code), &why);
-            } else {
-                guide_lock();
-                if (g_guide.open && g_guide.session == fx->session)
-                    copy(code, sizeof(code), g_guide.panes[pane_index].code);
-                guide_unlock();
-            }
-            const int copied = code[0] != 0 && port_clipboard_set(code);
-            port_invite decoded;
-            const int class_of = port_invite_code_decode(code, &decoded) == PORT_INVITE_CODE_OK
-                                     ? decoded.session_class
-                                     : PORT_INVITE_CLASS_NONE;
-            guide_lock();
-            guide_pane *pane = &g_guide.panes[pane_index];
-            if (g_guide.open && g_guide.session == fx->session && pane->active &&
-                pane_level(pane)->page == GUIDE_PAGE_LOBBY_CODE) {
-                if (make) {
-                    copy(pane->code, sizeof(pane->code), code);
-                    pane->code_class = class_of;
-                }
-                copy(pane->notice, sizeof(pane->notice),
-                     code[0] == 0 ? why
-                     : copied     ? "Copied to the clipboard."
-                                  : "This PC has no clipboard to copy to: share the code shown.");
-                if (code[0] == 0 || (!make && !copied)) // no code; Copy to Clipboard chosen, and nothing to copy to
-                    guide_sound_post(GUIDE_SOUND_ERROR);
-                changed(fx);
-            }
-            guide_unlock();
-            continue;
-        }
         if (fx->paste_pane >= 0) {
             const int pane_index = fx->paste_pane;
             fx->paste_pane = -1;
@@ -2807,23 +3097,12 @@ static void run_effects_now(guide_effects *fx)
                 g_guide.working = 0;
                 const int page = pane->active ? pane_level(pane)->page : -1;
                 if (text_page(page)) {
-                    // a whole code replaces what was typed; anything else is typed at the end
-                    if (page == GUIDE_PAGE_JOIN_CODE && got && port_invite_code_decode(text, 0) == PORT_INVITE_CODE_OK)
-                        pane->field[0] = 0;
                     int taken = 0;
                     for (const char *c = text; got && *c != 0; c++)
                         taken += type_character(pane_index, (unsigned char)*c, fx) > 0;
-                    // what was pasted into the join page must make a whole code: else the field shows why (the error
-                    // sound, as for anything refused)
-                    const int code_result =
-                        page == GUIDE_PAGE_JOIN_CODE ? port_invite_code_decode(pane->field, 0) : PORT_INVITE_CODE_OK;
-                    copy(pane->notice, sizeof(pane->notice),
-                         taken == 0 ? (got ? (page == GUIDE_PAGE_JOIN_CODE ? "The clipboard holds no lobby code."
-                                                                     : "The clipboard holds no gamertag.")
-                                           : "The clipboard is empty.")
-                         : code_result != PORT_INVITE_CODE_OK ? port_invite_code_message(code_result)
-                                                              : "");
-                    if (taken == 0 || code_result != PORT_INVITE_CODE_OK)
+                    copy(pane->notice, sizeof(pane->notice), taken ? "" :
+                         got ? "No more text can be pasted here." : "The clipboard is empty.");
+                    if (!taken)
                         guide_sound_post(GUIDE_SOUND_ERROR);
                     changed(fx);
                 }
@@ -2849,10 +3128,17 @@ static void run_effects_now(guide_effects *fx)
                 // a list that got shorter while a page showed it: the selection stays on the list
                 for (int i = 0; i < GUIDE_PANES; i++) {
                     guide_pane *pane = &g_guide.panes[i];
-                    if (!pane->active || pane->depth == 0 || pane_level(pane)->page != GUIDE_PAGE_BLADE ||
-                        (pane_level(pane)->arg != GUIDE_BLADE_FRIENDS && pane_level(pane)->arg != GUIDE_BLADE_INVITE))
+                    if (!pane->active || pane->depth == 0 || pane_level(pane)->page != GUIDE_PAGE_BLADE)
+                        continue;
+                    const int blade = pane_level(pane)->arg;
+                    if (blade != GUIDE_BLADE_FRIENDS && blade != GUIDE_BLADE_INVITE &&
+                        blade != GUIDE_BLADE_COMPOSE && blade != GUIDE_BLADE_PARTY_PICK)
                         continue;
                     const int items = build_items(i, g_items);
+                    if (blade == GUIDE_BLADE_COMPOSE && g_guide.request.xuid)
+                        for (int j=0;j<items;j++)
+                            if (g_guide.friends[g_items[j].arg].xuid == g_guide.request.xuid)
+                                pane_level(pane)->selected = j;
                     if (pane_level(pane)->selected >= items)
                         pane_level(pane)->selected = items > 0 ? items - 1 : 0;
                 }
@@ -2886,7 +3172,7 @@ static void run_effects_now(guide_effects *fx)
                     append(pane->notice, sizeof(pane->notice), ".");
                 } else {
                     static const char k_unsupported[] =
-                        "This Live server delivers no game invites: share a lobby code instead.";
+                        "This Live server does not support game invites.";
                     static const char k_unreached[] =
                         "The invite could not be sent: the Live server could not be reached.";
                     copy(pane->notice, sizeof(pane->notice),
@@ -3003,8 +3289,7 @@ static void run_effects_now(guide_effects *fx)
 //
 // The effects that wait on something outside the port run on a worker thread (guide_host_thread_start), never on the
 // thread that acted: that is the game's (a controller's poll) or the window's (keys, clicks; for the in-game guide the
-// presenting thread), and neither may stall for the network or another program. Slow are: the lobby code (made with
-// the inviter's gamertag, which may sign in to Live) and copying it, pasting (the X11 selection's owner answers, or
+// presenting thread), and neither may stall for the network or another program. Slow are pasting (the X11 owner answers, or
 // its deadline passes), Live's friends list, friend requests and invites sent, a decline told to Live, an accept's
 // check (whether the user is on Live), enumerating/reopening the host microphone, and writing halo3.ini (flushed to the device). Their
 // jobs queue under the lock, in order (so halo3.ini's writes follow the changes in the order they were made); one worker
@@ -3021,7 +3306,7 @@ static struct {
 
 static int effects_slow(const guide_effects *fx)
 {
-    return (fx->create_pane >= 0 && fx->create_online) || fx->code_pane >= 0 || fx->copy_pane >= 0 ||
+    return fx->load_achievements >= 0 || (fx->create_pane >= 0 && fx->create_online) ||
            fx->paste_pane >= 0 || fx->load_friends || fx->invite_pane >= 0 || fx->friend_pane >= 0 ||
            fx->decline_id[0] != 0 || fx->accept_pane >= 0;
 }
@@ -3031,13 +3316,13 @@ static void effects_take_slow(guide_effects *fx, guide_effects *job)
 {
     effects_init(job);
     job->session = fx->session;
+    job->load_achievements = fx->load_achievements;
+    fx->load_achievements = -1;
     job->create_pane = fx->create_pane;
     job->create_user = fx->create_user;
     job->create_online = fx->create_online;
     copy(job->create_name, sizeof(job->create_name), fx->create_name);
     fx->create_pane = -1;
-    job->code_pane = fx->code_pane;
-    job->copy_pane = fx->copy_pane;
     job->paste_pane = fx->paste_pane;
     job->load_friends = fx->load_friends;
     job->invite_pane = fx->invite_pane;
@@ -3048,7 +3333,7 @@ static void effects_take_slow(guide_effects *fx, guide_effects *job)
     job->accept_pane = fx->accept_pane;
     job->accept = fx->accept;
     copy(job->decline_id, sizeof(job->decline_id), fx->decline_id);
-    fx->code_pane = fx->copy_pane = fx->paste_pane = fx->invite_pane = fx->friend_pane = fx->accept_pane = -1;
+    fx->paste_pane = fx->invite_pane = fx->friend_pane = fx->accept_pane = -1;
     fx->load_friends = 0;
     fx->decline_id[0] = 0;
 }
@@ -3076,6 +3361,8 @@ static void worker_main(void *unused)
 // What the lock's holder decided, once it is released: the slow effects to the worker, the rest at once.
 static void run_effects(guide_effects *fx)
 {
+    if (fx->social_action)
+        live_social_action(fx->social_action, fx->social_owner, fx->social_target, fx->social_id, fx->social_text);
     if (effects_slow(fx)) {
         int start = 0;
         guide_lock();

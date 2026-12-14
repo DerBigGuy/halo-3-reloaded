@@ -41,6 +41,10 @@ struct scenario_bsp_state_out;
 
 extern "C" bool scenario_zone_set_is_active(long zone_set_index);
 extern "C" long scenario_zone_set_get_data(void);
+#if !defined(_XBOX) || defined(__clang__)
+// Only a caller that can roll back the entire map may handle failure.
+bool scenario_try_commit_zone_resources(bool synchronous);
+#endif
 extern "C" bool scenario_commit_zone_resources(int reserved);
 extern "C" void scenario_get_bsp_state(scenario_bsp_state_out *out);
 extern "C" long cinematic_tag_reference_get_music(long cinematic_index, long scene_index, long shot_index, long entry_index);

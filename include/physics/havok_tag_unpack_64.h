@@ -6,11 +6,17 @@
 #include <stddef.h>
 #include <string.h>
 #include "tag_files/tag_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_globals.h"
+#include "platform/map_data.h"
+#endif
 
 extern "C" {
 void *GetProcessHeap(void);
 void *RtlAllocateHeap(void *heap, unsigned long flags, size_t bytes);
+#if defined(_XBOX) && !defined(__clang__)
 void *port_havok_unpack_alloc_64(size_t bytes);
+#endif
 }
 
 // Sentinel written into s_tag_block::definition.value once a 32-bit on-disk Havok tag block
@@ -27,13 +33,18 @@ static __forceinline void tag_block_mark_unpacked_64(s_tag_block *block)
     block->definition.value = k_tag_block_unpacked_64_sentinel;
 }
 
-// Allocates zero-initialized low-4GB memory (freed on map reload via port/data/cache_swap.cpp
-// on Linux x86_64) so the returned pointer fits in 32-bit s_tag_block::address / TAG_POINTER slots.
+// The unpacked arrays stay attached to the tags for the whole map. The arena
+// returns zeroed, aligned storage representable by s_tag_block::address.
 static __forceinline void *havok_unpack_alloc_64(size_t bytes)
 {
     if (bytes == 0)
         bytes = 16;
-#if defined(__x86_64__) && defined(__ELF__)
+#if !defined(_XBOX) || defined(__clang__)
+    const void *owner = g_cache_file_globals.tag_cache_base_address;
+    if (owner)
+        return port_havok_unpack_alloc_64(owner, bytes);
+    return RtlAllocateHeap(GetProcessHeap(), 0x08u /* HEAP_ZERO_MEMORY */, bytes);
+#elif defined(__x86_64__) && defined(__ELF__)
     return port_havok_unpack_alloc_64(bytes);
 #else
     return RtlAllocateHeap(GetProcessHeap(), 0x08u /* HEAP_ZERO_MEMORY */, bytes);

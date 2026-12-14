@@ -3,11 +3,7 @@
 #include "cache_swap_internal.h"
 
 #include "data_crt.h"
-
-#ifdef PORT_MACOS_ARM64
-#include "../sdk/kernel/guest_memory_macos.h"
-#include <sys/mman.h>
-#endif
+#include "../sdk/kernel/pc_memory.h"
 
 // Private tag-load hooks in resource_swap.cpp.
 void port_resource_invalidate_page_index(const void *tag_buffer);
@@ -128,6 +124,7 @@ struct s_swap_ctx {
     uint8_t  *be_snapshot; /* untouched BE tag section during from_be pass (for privatizing shared/overlapping blocks) */
     uint8_t  *claimed;     /* 1 bit per byte of tag_base claimed during from_be pass */
     int       from_be;
+    bool      private_copy_failed;
     uint32_t  cur_tag_index;
     uint32_t  cur_fourcc;
     s_port_cache_swap_stats *stats;
@@ -484,7 +481,7 @@ static int struct_has_external_refs(uint32_t struct_idx, uint32_t depth) {
     return 0;
 }
 
-/* The private copies of the last pass over each tag buffer (freed when that buffer is converted again). */
+// Private copies belong to one loaded tag buffer. The game owns the buffer itself.
 struct s_private_copy {
     const void *tag_buffer;
     void *data;
@@ -494,13 +491,6 @@ struct s_private_copy {
     uint32_t count;
 };
 #if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
-#ifdef _WIN32
-extern "C" void *port_low4g_reserve_commit(size_t size);
-extern "C" void port_low4g_release(void *base);
-#elif !defined(PORT_MACOS_ARM64)
-#include <sys/mman.h>
-#endif
-
 struct s_private_arena {
     const void *tag_buffer;
     uint8_t *base;
@@ -522,25 +512,11 @@ static void *private_low32_alloc(const void *tag_buffer, uint32_t size) {
     }
     const size_t k_slab = 1024u * 1024u;
     const size_t map_sz = aligned > k_slab ? ((aligned + 0xffffu) & ~(size_t)0xffffu) : k_slab;
-#ifdef _WIN32
-    void *mem = port_low4g_reserve_commit(map_sz);
+    void *mem = port_tag_arena_alloc(map_sz);
     if (!mem) return 0;
-#elif defined(PORT_MACOS_ARM64)
-    void *mem = port_guest_map(0, map_sz, 0x10000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1);
-    if (mem == MAP_FAILED) return 0;
-#else
-    void *mem = mmap(0, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (mem == MAP_FAILED) return 0;
-#endif
     s_private_arena *a = (s_private_arena *)malloc(sizeof(*a));
     if (!a) {
-#ifdef _WIN32
-        port_low4g_release(mem);
-#elif defined(PORT_MACOS_ARM64)
-        port_guest_unmap(mem, map_sz);
-#else
-        munmap(mem, map_sz);
-#endif
+        port_tag_arena_free(mem, map_sz);
         return 0;
     }
     a->tag_buffer = tag_buffer;
@@ -558,24 +534,12 @@ static void private_low32_release(const void *tag_buffer) {
         s_private_arena *a = *pp;
         if (a->tag_buffer == tag_buffer) {
             *pp = a->next;
-#ifdef _WIN32
-            port_low4g_release(a->base);
-#elif defined(PORT_MACOS_ARM64)
-            port_guest_unmap(a->base, a->size);
-#else
-            munmap(a->base, a->size);
-#endif
+            port_tag_arena_free(a->base, a->size);
             free(a);
         } else {
             pp = &a->next;
         }
     }
-}
-
-static const char g_havok_unpack_arena_owner = 0;
-
-extern "C" void *PORT_MS_ABI port_havok_unpack_alloc_64(size_t bytes) {
-    return private_low32_alloc(&g_havok_unpack_arena_owner, bytes ? (uint32_t)bytes : 16u);
 }
 #endif
 
@@ -594,9 +558,13 @@ static void release_private_copies(const void *tag_buffer) {
         }
     }
     g_private_count = kept;
+    if (!kept) {
+        free(g_private_copies);
+        g_private_copies = NULL;
+        g_private_capacity = 0;
+    }
 #if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
     private_low32_release(tag_buffer);
-    private_low32_release(&g_havok_unpack_arena_owner);
 #endif
 }
 
@@ -680,6 +648,9 @@ static void privatize_shared_block(
     uint8_t *copy = (uint8_t *)private_copy_alloc(
         ctx->tag_base, byte_len, ctx->va_base, ctx->va_base + off, struct_idx, count, &copy_va);
     if (!copy) {
+        // The game does not request conversion statistics. Missing storage
+        // must still fail the load before it publishes a partially fixed tag.
+        ctx->private_copy_failed = true;
         record_bounds_error(ctx, ctx->va_base + off);
         return;
     }
@@ -1354,6 +1325,29 @@ extern "C" void PORT_MS_ABI port_cache_swap_header(void *header_0x3000) {
     swap32_n(h + 0x2ffc, 1);  /* footer_signature */
 }
 
+// Called after the resource readers and tag interop users have drained, or
+// while rolling back an unpublished conversion. No read of tag_buffer is needed.
+extern "C" void PORT_MS_ABI port_cache_release_tags(const void *tag_buffer)
+{
+    if (!tag_buffer) return;
+    port_resource_invalidate_page_index(tag_buffer);
+    release_private_copies(tag_buffer);
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(PORT_MACOS_ARM64)
+extern "C" void *PORT_MS_ABI port_havok_unpack_alloc_64(const void *tag_buffer, size_t bytes)
+{
+    if (!tag_buffer || bytes > 0xffffffffu) return NULL;
+    // The tag conversion precedes fixups. Only fixups can allocate from
+    // multiple workers, and the map unload barrier waits for all of them.
+    static char busy;
+    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) port_spin_wait_hint();
+    void *block = private_low32_alloc(tag_buffer, (uint32_t)bytes);
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
+    return block;
+}
+#endif
+
 extern "C" int PORT_MS_ABI port_cache_swap_tags(
     const void *swapped_header_0x3000,
     void *tag_buffer,
@@ -1364,7 +1358,8 @@ extern "C" int PORT_MS_ABI port_cache_swap_tags(
         memset(out_stats, 0, sizeof(*out_stats));
     }
     if (!swapped_header_0x3000 || !tag_buffer) return 0;
-    port_resource_invalidate_page_index(tag_buffer);
+    if (from_big_endian) port_cache_release_tags(tag_buffer);
+    else port_resource_invalidate_page_index(tag_buffer);
 
     const uint8_t *hdr = (const uint8_t *)swapped_header_0x3000;
     uint32_t tags_header_va  = load_u32(hdr + 0x010);
@@ -1372,8 +1367,6 @@ extern "C" int PORT_MS_ABI port_cache_swap_tags(
     uint32_t tag_memory_base = load_u32(hdr + 0x2e8);
 
     if (total_tags_size == 0) return 1;
-    /* the copies the last conversion of this buffer made belong to the tags it held */
-    if (from_big_endian) release_private_copies(tag_buffer);
 
     size_t visited_bytes = ((size_t)total_tags_size + 7u) >> 3;
     uint8_t *visited = (uint8_t *)calloc(visited_bytes ? visited_bytes : 1u, 1u);
@@ -1560,7 +1553,9 @@ extern "C" int PORT_MS_ABI port_cache_swap_tags(
     release_ctx(&ctx);
     /* back in the cache file's order the blocks point at the shared data again: the copies are unused */
     if (!from_big_endian) release_private_copies(tag_buffer);
-    if (out_stats && (out_stats->bounds_errors > 0 || out_stats->unknown_group_instances > 0)) {
+    if (ctx.private_copy_failed ||
+        (out_stats && (out_stats->bounds_errors > 0 || out_stats->unknown_group_instances > 0))) {
+        if (from_big_endian) port_cache_release_tags(tag_buffer);
         return 0;
     }
     if (from_big_endian) port_resource_register_page_index(swapped_header_0x3000, tag_buffer);

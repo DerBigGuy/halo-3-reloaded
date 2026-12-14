@@ -225,21 +225,26 @@ static void add_hit(const s_frame *frame, float x0, float y0, float x1, float y1
 
 // ---- drawing with the game's UI functions ----
 
-// The game's dynamic screen quad, alpha blended: four screen vertices (display pixels), each with its fill colour
-// (display sRGB, faded and converted here). The parameters start zeroed, as the
-// game's own callers start them (rasterizer_quad_screenspace_explicit, c_gui_bitmap_widget_render).
-static void screen_quad(const s_frame *frame, const c_rasterizer_texture_ref &texture, const float (&xs)[4],
-    const float (&ys)[4], const float (&us)[4], const float (&vs)[4], const unsigned long (&colors)[4])
+// Match the game's bitmap path for both screen quads and vector drawings.
+static void screen_parameters(rasterizer_dynamic_screen_geometry_parameters &parameters,
+    const c_rasterizer_texture_ref &texture)
 {
-    if (!texture.valid())
-        return;
-    rasterizer_dynamic_screen_geometry_parameters parameters;
     memset(static_cast<void *>(&parameters), 0, sizeof(parameters));
     parameters.scale0.i = parameters.scale0.j = 1.0f;
     parameters.scale1.i = parameters.scale1.j = 1.0f;
     parameters.textures[0] = texture;
     parameters.explicit_shader_index = NONE;
     parameters.alpha_blend_mode = c_rasterizer::_alpha_blend_alpha_blend;
+}
+
+// Four screen vertices in display pixels, with their fill colours faded and converted from sRGB.
+static void screen_quad(const s_frame *frame, const c_rasterizer_texture_ref &texture, const float (&xs)[4],
+    const float (&ys)[4], const float (&us)[4], const float (&vs)[4], const unsigned long (&colors)[4])
+{
+    if (!texture.valid())
+        return;
+    rasterizer_dynamic_screen_geometry_parameters parameters;
+    screen_parameters(parameters, texture);
     rasterizer_vertex_screen vertices[4];
     for (long i = 0; i < 4; i++) {
         vertices[i].x = xs[i];
@@ -1247,14 +1252,11 @@ static float single_content_height(const s_frame *frame, const guide_view_pane *
     const float osk_h = osk_grid_height(0);
     if (osk_h > 0.0f)
         height += osk_h + 10.0f;
-    // The root menu has a short, fixed set of actions. Keep all of them visible even when
-    // a lobby-code selection adds a hint beneath the list.
-    const bool root_menu = pane->page == GUIDE_PAGE_MENU;
-    const long rows = root_menu || pane->item_count < k_single_rows ? pane->item_count : k_single_rows;
+    const long rows = pane->item_count < k_single_rows ? pane->item_count : k_single_rows;
     height += rows * k_row_height + 12.0f;
     const bool reserve_hint = tabs || pane->item_count > 0 || pane->hint[0] != 0;
     if (reserve_hint)
-        height += (tabs || root_menu ? k_hint_lines : 2) * k_line_small + (root_menu ? 26.0f : 14.0f);
+        height += (tabs ? k_hint_lines : 2) * k_line_small + 14.0f;
     return height;
 }
 
@@ -1272,6 +1274,48 @@ struct s_guide_render_state
 static s_guide_render_state g_guide_render;
 
 // Draws the guide; `card` gets its card's top and bottom (authored pixels).
+// The Guide opens at the physical left edge, including on ultrawide screens.
+// Keep standalone title dialogs and the four-player sign-in grid centered.
+static bool side_page(const guide_view *view)
+{
+    return view->pane_count == 1 && (view->panes[0].page == GUIDE_PAGE_MENU || view->panes[0].depth > 0 ||
+                                    view->panes[0].page == GUIDE_PAGE_BLADE);
+}
+
+const unsigned int k_profile_tile = 0xffffffffu;
+
+static void draw_home(s_frame *frame, const guide_view_pane *pane, float left, float top, float right, float bottom)
+{
+    const float inset = left + 18.0f, end = right - 20.0f;
+    const float title_width = text_line(frame, pane->title, k_font_title, inset, top + 9.0f, end,
+                                        44.0f, k_hilite, _text_justification_left, true);
+    const float name_width = text_line(frame, pane->status, k_font_body, inset + title_width + 48.0f, top + 15.0f,
+                                       end, 28.0f, k_hilite, _text_justification_right, false);
+    const float tile_x = end - name_width - 21.0f;
+    if (!draw_spa_icon(frame, k_profile_tile, tile_x, top + 27.0f, 22.0f, 0xffffffffu))
+        fill_vertical(frame, tile_x - 11.0f, top + 16.0f, tile_x + 11.0f, top + 38.0f, 0xffe3fa60, 0xff588613);
+
+    const float x0 = left + 24.0f, x1 = right - 20.0f, tx = x0 + 18.0f;
+    for (int i = 0; i < pane->item_count; ++i) {
+        const guide_view_item &item = pane->items[i];
+        const float y = top + 80.0f + i * 40.5f;
+        const bool selected = i == pane->selected;
+        if (selected) {
+            fill_horizontal(frame, x0, y, x1, y + 32.0f, 0xff976039, 0xfa5d4236);
+            side_arrow(frame, x0 + 7.0f, y + 16.0f, 4.0f, false, k_white);
+        }
+        const unsigned long color = !item.enabled ? k_disabled : selected ? k_white : k_ice;
+        const float w = text_line(frame, item.text, k_font_body, tx, y + 5.0f, x1 - 6.0f,
+                                  26.0f, color, _text_justification_left, true);
+        if (item.id == GUIDE_ITEM_BLADE && item.detail[0] && tx + w + 14.0f < x1)
+            text_line(frame, item.detail, k_font_body, tx + w + 10.0f, y + 5.0f, x1 - 4.0f, 26.0f,
+                      k_white, _text_justification_left, false);
+        add_hit(frame, x0, y - 4.0f, x1, y + 36.5f, GUIDE_TARGET_ITEM, 0, i);
+    }
+    if (pane->hint[0])
+        text_block(frame, pane->hint, k_font_small, x0, bottom - 78.0f, x1, k_line_small, 3, k_hilite);
+}
+
 static void draw_guide(s_frame *frame, const guide_view *view, bool interactive, float card[2])
 {
     const bool multi = view->pane_count > 1;
@@ -1279,9 +1323,16 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
     for (long i = 0; i < view->pane_count; i++)
         focus_follow(&g_guide_render.focus[i], &view->panes[i], view->session, view->page_serial, frame->now);
     const bool tabs = !multi && view->panes[0].tab_count > 1;
+    const bool side = side_page(view);
+    const bool home = side && view->panes[0].page == GUIDE_PAGE_MENU;
     // the card
     float x0, x1, y0, y1;
-    if (signin_grid) {
+    if (side) {
+        x0 = 5.0f - frame->x / frame->scale;
+        x1 = x0 + (home ? 338.0f : 580.0f);
+        y0 = 5.0f - frame->y / frame->scale;
+        y1 = (frame->height - frame->y) / frame->scale - 5.0f;
+    } else if (signin_grid) {
         x0 = (k_authored_width - k_grid_width) * 0.5f;
         x1 = x0 + k_grid_width;
         y0 = (k_authored_height - k_grid_height) * 0.5f;
@@ -1296,7 +1347,7 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
         x1 = x0 + k_card_width;
         const float content = single_content_height(frame, &view->panes[0], k_card_width - 2.0f * k_padding, tabs);
         float height = k_header_height + (tabs ? k_tabs_height : 0.0f) + content + k_footer_height;
-        const float max_height = view->panes[0].page == GUIDE_PAGE_MENU ? 584.0f : 560.0f;
+        const float max_height = 560.0f;
         height = height < 240.0f ? 240.0f : height > max_height ? max_height : height;
         y0 = (float)(long)((k_authored_height - height) * 0.5f);
         y1 = y0 + height;
@@ -1306,8 +1357,8 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
     for (long i = 1; i < view->pane_count; i++)
         if (strcmp(view->panes[i].title, title) != 0)
             title = view->caption;
-    // the game blurred and dimmed behind the Guide card
-    {
+    // Keep gameplay visible alongside the Guide. Only modal dialogs blur the game.
+    if (!side) {
         s_gui_bitmap_widget_render_data blur_data;
         memset(&blur_data, 0, sizeof(blur_data));
         blur_data.flags = 4; // c_screen_postprocess::blur_display under bounds
@@ -1332,10 +1383,21 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
         c_gui_bitmap_widget_render(&blur_data, &window);
     }
     fill_vertical(frame, -frame->x / frame->scale, -frame->y / frame->scale, (frame->width - frame->x) / frame->scale,
-                  (frame->height - frame->y) / frame->scale, k_backdrop_top, k_backdrop_bottom);
-    fill_vertical(frame, x0, y0, x1, y1, k_card_top, k_card_bottom);
+                  (frame->height - frame->y) / frame->scale, side ? 0x5804112a : k_backdrop_top,
+                  side ? 0x3804112a : k_backdrop_bottom);
+    if (side)
+        fill(frame, x0, y0, x1, y1, 0xf30a1326);
+    else
+        fill_vertical(frame, x0, y0, x1, y1, k_card_top, k_card_bottom);
     outline(frame, x0, y0, x1, y1, k_card_border);
-    draw_card_brackets(frame, x0, y0, x1, y1);
+    if (home) {
+        draw_home(frame, &view->panes[0], x0, y0, x1, y1);
+        card[0] = y0;
+        card[1] = y1;
+        if (!interactive) frame->layout->hit_count = 0;
+        return;
+    }
+    if (!side) draw_card_brackets(frame, x0, y0, x1, y1);
     draw_header(frame, view, x0, y0, x1, title, signin_grid);
     if (tabs)
         draw_tabs(frame, &view->panes[0], x0, y0 + k_header_height, x1);
@@ -1576,7 +1638,22 @@ static IDirect3DTexture9 *toast_icon(IDirect3DDevice9 *device, unsigned int imag
     unsigned int size;
     s_port_image_info info;
     uint32_t *source;
-    if (!port_spa_image_get(image_id, &data, &size) || !port_image_decode(data, size, &info, &source))
+    if (image_id == k_profile_tile) {
+        // Default Guide tile. Generate its lime rings once in the existing icon cache.
+        info.width = info.height = k_spa_icon_size;
+        source = (uint32_t *)malloc(k_spa_icon_size * k_spa_icon_size * sizeof(*source));
+        if (!source) return NULL;
+        for (int y = 0; y < k_spa_icon_size; ++y) {
+            for (int x = 0; x < k_spa_icon_size; ++x) {
+                const float u = (x + 0.5f) / k_spa_icon_size - 0.46f, v = (y + 0.5f) / k_spa_icon_size;
+                const float radius = sqrtf(u*u + v*v);
+                const float wave = 0.5f + 0.5f * cosf(radius * 48.0f);
+                const float light = wave * wave * (1.0f - v) * 0.87f;
+                const unsigned long base = mix(0xffe6fa54, 0xff537b16, v*v);
+                source[y*k_spa_icon_size + x] = mix(base, 0xfffbffde, light);
+            }
+        }
+    } else if (!port_spa_image_get(image_id, &data, &size) || !port_image_decode(data, size, &info, &source))
         return NULL;
     if (info.width == k_spa_icon_size && info.height == k_spa_icon_size) {
         const size_t horizontal_count = k_spa_icon_size * k_toast_icon_size;
@@ -1755,7 +1832,6 @@ const float k_key_gap = 3.0f;     // between two keys
 const float k_map_units = 22.1f;  // the map's width in keys: the keyboard, the arrows and the mouse
 const float k_legend_scale = 0.9f;
 const unsigned long k_lit_fill = 0x993d6a99, k_lit_border = 0xd0a3c3dc;
-const unsigned long k_line_art = 0xb08fb2dc; // the mouse's outline, as the keys' lit border
 
 struct s_map_key
 {
@@ -1809,25 +1885,7 @@ const s_map_key k_map_keys[] = {
 };
 #undef ROW
 
-// The mouse, right of the arrows (in keys): a body rounder at the bottom than the top, the two buttons over its top
-// split by a line, the wheel between them (a notch up, its click, a notch down) and the two side buttons on its left.
-const float k_mouse_x = 18.9f, k_mouse_y = 0.95f, k_mouse_w = 3.2f, k_mouse_h = 5.0f;
-const float k_mouse_split = 0.4f;  // of its height: the buttons' bottom
-const float k_wheel_top = 0.07f, k_wheel_bottom = 0.33f, k_wheel_w = 0.5f;
-
-// The body's half width `t` of its height down (0 top, 1 bottom), in keys.
-float mouse_half_width(float t)
-{
-    const float half = k_mouse_w * 0.5f;
-    if (t < 0.3f) {
-        const float d = (0.3f - t) / 0.3f;
-        return half * 0.9f * sqrtf(1.0f - d * d > 0.0f ? 1.0f - d * d : 0.0f);
-    }
-    if (t < 0.62f)
-        return half * (0.9f + 0.1f * (t - 0.3f) / 0.32f);
-    const float d = (t - 0.62f) / 0.38f;
-    return half * sqrtf(1.0f - d * d > 0.0f ? 1.0f - d * d : 0.0f);
-}
+#include "controls_mouse.inl"
 
 // The Controller view's drawing: under the list (the view has no hint line: the labels take the room), centred as the
 // keyboard map is, this tall (authored pixels: at 1280, 1920, 2560, 3840 and 5760 wide, 209, 317, 423, 635 and 940
@@ -2122,7 +2180,7 @@ void map_legend(s_frame *frame, const char *legend, float x0, float y0, float x1
     frame->text_scale = text_scale;
 }
 
-// One key (or one of the wheel's or the side buttons' boxes).
+// One keyboard key.
 void map_key(s_frame *frame, s_map_drawn *drawn, const controls_map_view &view, int hover, int code, float x0, float y0,
     float x1, float y1, const char *legend)
 {
@@ -2138,8 +2196,6 @@ void map_key(s_frame *frame, s_map_drawn *drawn, const controls_map_view &view, 
         arrow(frame, cx, cy, 5.0f, code == k_port_key_up, style.ink);
     else if (code == k_port_key_left || code == k_port_key_right)
         side_arrow(frame, cx, cy, 5.0f, code == k_port_key_left, style.ink);
-    else if (code == PORT_KBM_WHEEL_UP || code == PORT_KBM_WHEEL_DOWN)
-        arrow(frame, cx, cy, 2.5f, code == PORT_KBM_WHEEL_UP, style.ink);
     else
         map_legend(frame, legend, x0, y0, x1, y1, style.ink);
 }
@@ -2167,77 +2223,72 @@ void map_line(const s_frame *frame, float x0, float y0, float x1, float y1, floa
     map_quad(frame, x, y, color, color);
 }
 
-// The mouse: its outline, the two buttons over its top (filled as keys are), the wheel and the side buttons.
+// One native triangle batch for the mouse. Only the render thread touches
+// the mesh and scratch vertices. The screen draw normalizes them in place.
 void map_mouse(s_frame *frame, s_map_drawn *drawn, const controls_map_view &view, int hover, float x0, float y0)
 {
-    const float cx = x0 + (k_mouse_x + k_mouse_w * 0.5f) * k_key, top = y0 + k_mouse_y * k_key;
-    const float height = k_mouse_h * k_key, gap = 1.5f;
-    const int left = PORT_KBM_MOUSE(k_port_mouse_left), right = PORT_KBM_MOUSE(k_port_mouse_right);
-    const s_key_style left_style = map_style(frame, view, hover, left);
-    const s_key_style right_style = map_style(frame, view, hover, right);
-    const int steps = 40;
+    namespace mouse = controls_mouse;
+    static mouse::mesh shape = {};
+    static rasterizer_vertex_screen vertices[mouse::mesh::capacity];
+    const float unit = 5.0f * k_key / mouse::height;
+    const float scale = unit * frame->scale;
+    if (scale <= 0.0f || !frame->white.valid()) return;
+    if (shape.scale != scale) shape.build(scale);
+    const float x = x0 + 20.5f * k_key - mouse::width * unit * 0.5f;
+    const float y = y0 + 0.95f * k_key;
+    const int codes[] = {0, PORT_KBM_MOUSE(k_port_mouse_left), PORT_KBM_MOUSE(k_port_mouse_right),
+        PORT_KBM_WHEEL_UP, PORT_KBM_MOUSE(k_port_mouse_middle), PORT_KBM_WHEEL_DOWN,
+        PORT_KBM_MOUSE(k_port_mouse_5), PORT_KBM_MOUSE(k_port_mouse_4)};
+    static_assert(sizeof(codes) / sizeof(codes[0]) == mouse::part_count, "Mouse input regions");
+    static_assert(sizeof(k_map_keys) / sizeof(k_map_keys[0]) + sizeof(shape.hits) / sizeof(shape.hits[0]) +
+        2 + k_controls_map_actions <= k_controls_map_hits, "Keep room for every unbound action");
 
-    // the body in strips: the buttons' halves above the split, the palm below
-    for (int i = 0; i < steps; i++) {
-        const float t0 = (float)i / steps, t1 = (float)(i + 1) / steps;
-        const float w0 = mouse_half_width(t0) * k_key, w1 = mouse_half_width(t1) * k_key;
-        const float ya = top + t0 * height, yb = top + t1 * height;
-        if (t1 <= k_mouse_split + 0.001f) {
-            const float lx[4] = { cx - w0, cx - gap, cx - gap, cx - w1 };
-            const float rx[4] = { cx + gap, cx + w0, cx + w1, cx + gap };
-            const float ys[4] = { ya, ya, yb, yb };
-            map_quad(frame, lx, ys, left_style.fill, left_style.fill);
-            map_quad(frame, rx, ys, right_style.fill, right_style.fill);
-        } else {
-            const float xs[4] = { cx - w0, cx + w0, cx + w1, cx - w1 };
-            const float ys[4] = { ya, ya, yb, yb };
-            map_quad(frame, xs, ys, 0x30101a2a, 0x30101a2a);
+    for (const mouse::hit &hit : shape.hits) {
+        const int code = codes[hit.region];
+        const float l = x + hit.x0 * unit, t = y + hit.y0 * unit;
+        const float r = x + hit.x1 * unit, b = y + hit.y1 * unit;
+        map_hit(frame, drawn, l, t, r, b, code);
+        if (hover == code) {
+            if (hit.region == mouse::left || hit.region == mouse::right)
+                map_hovered(drawn, l, y, r, y + 143.0f * unit);
+            else
+                map_hovered(drawn, l, t, r, b);
         }
     }
-    // the outline, then the split and the line between the buttons (broken by the wheel)
-    for (int i = 0; i < steps; i++) {
-        const float t0 = (float)i / steps, t1 = (float)(i + 1) / steps;
-        const float w0 = mouse_half_width(t0) * k_key, w1 = mouse_half_width(t1) * k_key;
-        const float ya = top + t0 * height, yb = top + t1 * height;
-        const bool upper = t1 <= k_mouse_split + 0.001f;
-        map_line(frame, cx - w0, ya, cx - w1, yb, 1.6f, upper ? left_style.border | 0xff000000 : k_line_art);
-        map_line(frame, cx + w0, ya, cx + w1, yb, 1.6f, upper ? right_style.border | 0xff000000 : k_line_art);
+
+    unsigned long colors[mouse::part_count];
+    for (int i = 0; i < mouse::part_count; ++i) {
+        const bool button = i == mouse::left || i == mouse::right;
+        unsigned long color = mouse::ink;
+        if (button)
+            color = map_style(frame, view, hover, codes[i]).fill;
+        else if (codes[i]) {
+            // Narrow wheel and thumb regions sit over the button fill. Use
+            // the lit key's edge colour so the parts stay distinguishable.
+            if (view.capture_code && port_settings_codes_overlap(view.capture_code, codes[i]))
+                color = mix(k_amber, k_white, map_pulse(frame));
+            else if (hover == codes[i])
+                color = 0xffffffff;
+            else
+                color = map_actions(view, codes[i]) ? k_lit_border : 0x90768ca9;
+        }
+        colors[i] = faded(frame, ui_fill_color(color));
     }
-    const float split = top + k_mouse_split * height, split_half = mouse_half_width(k_mouse_split) * k_key;
-    map_line(frame, cx - split_half, split, cx + split_half, split, 1.6f, k_line_art);
-    map_line(frame, cx, top, cx, top + k_wheel_top * height - 2.0f, 1.6f, k_line_art);
-    map_line(frame, cx, top + k_wheel_bottom * height + 2.0f, cx, split, 1.6f, k_line_art);
-
-    // the wheel: a notch up, its click, a notch down
-    const float wx0 = cx - k_wheel_w * 0.5f * k_key, wx1 = cx + k_wheel_w * 0.5f * k_key;
-    const float wy0 = top + k_wheel_top * height, third = (k_wheel_bottom - k_wheel_top) * height / 3.0f;
-    map_key(frame, drawn, view, hover, PORT_KBM_WHEEL_UP, wx0, wy0, wx1, wy0 + third - 1.0f, "");
-    map_key(frame, drawn, view, hover, PORT_KBM_MOUSE(k_port_mouse_middle), wx0, wy0 + third, wx1,
-            wy0 + third * 2.0f - 1.0f, "");
-    map_key(frame, drawn, view, hover, PORT_KBM_WHEEL_DOWN, wx0, wy0 + third * 2.0f, wx1, wy0 + third * 3.0f, "");
-
-    // the side buttons, on the left edge: forward (M5) above back (M4)
-    const struct {
-        int code;
-        float t0, t1;
-    } sides[] = { { PORT_KBM_MOUSE(k_port_mouse_5), 0.43f, 0.55f }, { PORT_KBM_MOUSE(k_port_mouse_4), 0.57f, 0.69f } };
-    for (size_t i = 0; i < sizeof(sides) / sizeof(sides[0]); i++) {
-        const float edge = cx - mouse_half_width((sides[i].t0 + sides[i].t1) * 0.5f) * k_key;
-        map_key(frame, drawn, view, hover, sides[i].code, edge - 0.08f * k_key, top + sides[i].t0 * height,
-                edge + 0.3f * k_key, top + sides[i].t1 * height, "");
+    const float origin_x = fx(frame, x), origin_y = fy(frame, y);
+    long count = 0;
+    for (int i = 0; i < shape.count; ++i) {
+        const mouse::vertex &v = shape.vertices[i];
+        const unsigned long color = colors[v.region];
+        if (!color) continue;
+        rasterizer_vertex_screen &out = vertices[count++];
+        out.x = origin_x + v.p.x * scale;
+        out.y = origin_y + v.p.y * scale;
+        out.u = out.v = 0.5f;
+        out.color = v.transparent ? color & 0x00ffffff : color;
     }
-
-    // the buttons take the rest of the top
-    const float bx = mouse_half_width(k_mouse_split) * k_key;
-    map_hit(frame, drawn, cx - bx, top, cx, split, left);
-    map_hit(frame, drawn, cx, top, cx + bx, split, right);
-    if (hover == left)
-        map_hovered(drawn, cx - bx, top, cx, split);
-    else if (hover == right)
-        map_hovered(drawn, cx, top, cx + bx, split);
-    const float legend_y = top + 0.2f * height;
-    map_legend(frame, "L", cx - bx, legend_y - 10.0f, cx - k_wheel_w * k_key * 0.5f, legend_y + 10.0f, left_style.ink);
-    map_legend(frame, "R", cx + k_wheel_w * k_key * 0.5f, legend_y - 10.0f, cx + bx, legend_y + 10.0f, right_style.ink);
+    rasterizer_dynamic_screen_geometry_parameters parameters;
+    screen_parameters(parameters, frame->white);
+    rasterizer_draw_dynamic_screen_triangles(&parameters, vertices, count);
 }
 
 // A box of lines over the hovered place.
@@ -2292,7 +2343,7 @@ void map_tooltip(s_frame *frame, const s_map_drawn &drawn, const controls_map_vi
         changeable = changeable || !port_settings_action_fixed(action);
     }
     if (count == 1) {
-        to_wide("Not bound", lines[count], 64, false);
+        to_wide("Click to assign", lines[count], 64, false);
         colors[count++] = k_dim;
     } else if (view.capture_code == code) {
         to_wide("Press the new key or button", lines[count], 64, false);
@@ -2380,6 +2431,89 @@ void map_unbound(s_frame *frame, s_map_drawn *drawn, const controls_map_view &vi
     }
 }
 
+// Draw only the dialog's own hit targets while it covers the controls screen.
+void map_binding_dialog(s_frame *frame, s_map_drawn *drawn, const controls_map_view &view, int hover, float ax, float ay)
+{
+    const auto &d = view.dialog;
+    const bool pick = d.mode == k_bind_pick;
+    const float row = 29.0f, width = 660.0f;
+    const float height = 150.0f + row * (d.count < k_bind_rows ? d.count : k_bind_rows);
+    const float x = ax + k_map_dx - width * 0.5f, y = ay + 225.0f - height * 0.5f;
+    const float right = x + width, bottom = y + height;
+    const float left = x + 18.0f, end = right - 18.0f;
+    fill(frame, -frame->x / frame->scale, -frame->y / frame->scale,
+         (frame->width - frame->x) / frame->scale, (frame->height - frame->y) / frame->scale, 0x99030710);
+    fill_vertical(frame, x, y, right, bottom, k_card_top | 0xff000000, k_card_bottom | 0xff000000);
+    outline(frame, x, y, right, bottom, k_card_border);
+    fill(frame, x, y, right, y + 2.0f, k_amber);
+
+    char title[64] = "Assign ";
+    if (pick) strncat(title, port_settings_code_label(d.code), sizeof(title) - strlen(title) - 1);
+    text_line(frame, pick ? title : "Review binding changes", k_font_heading, left, y + 9, end, 30,
+              k_hilite, _text_justification_left, true);
+    text_line(frame, pick ? "Pick an action for the first free slot, or select a slot directly." :
+              "Check the changes below before applying them.", k_font_small, left, y + 40, end, 23,
+              k_white, _text_justification_left, false);
+
+    const float action_end = left + 250, middle = action_end + (pick ? 187 : 100), last = middle + 137;
+    auto label = [&](const char *name, float l, float r, float top, unsigned long color, bool heading = false) {
+        text_line(frame, name, k_font_small, l + 7, top + 3, r - 6, row - 3, color, _text_justification_left, heading);
+    };
+    const float header = y + 66;
+    label("Action", left, action_end, header, k_dim, true);
+    label(pick ? "Primary" : "Slot", action_end, middle, header, k_dim, true);
+    label(pick ? "Alternate" : "Current", middle, pick ? end : last, header, k_dim, true);
+    if (!pick) label("New", last, end, header, k_dim, true);
+    fill(frame, left, header + 26, end, header + 27, k_card_border);
+    auto binding = [](int code) { return code ? port_settings_code_label(code) : "Unbound"; };
+    for (int i = d.first(); i < d.last(); ++i) {
+        const float t = header + row * (i - d.first() + 1);
+        const int a = pick ? d.entries[i] : d.entries[i] / PORT_KBM_BINDS;
+        const int target = k_bind_cell + 3 * i;
+        const bool selected = i == d.cursor && (pick || d.count > k_bind_rows);
+        if (selected) focus_bar(frame, left, t, end, t + row, map_pulse(frame), 0.9f);
+        else if (i % 2 == 0) fill(frame, left, t, end, t + row, 0x181e436c);
+        if (pick) {
+            const float columns[] = {left, action_end, middle, end};
+            for (int j = 0; j < 3; ++j) {
+                const float l = columns[j], r = columns[j + 1];
+                map_hit(frame, drawn, l, t, r, t + row, target + j);
+                if (hover == target + j) fill(frame, l, t, r, t + row, k_lit_fill);
+                if (selected && j == d.slot + 1) outline(frame, l, t, r, t + row, k_hilite);
+                if (j) {
+                    const int code = d.edit.before.codes[a][j - 1];
+                    label(binding(code), l, r, t, code || selected ? k_white : k_dim);
+                }
+            }
+        } else {
+            const int slot = d.entries[i] % PORT_KBM_BINDS;
+            const int old = d.edit.before.codes[a][slot], next = d.edit.after.codes[a][slot];
+            label(slot ? "Alternate" : "Primary", action_end, middle, t, k_dim);
+            label(binding(old), middle, last, t, k_white);
+            label(binding(next), last, end, t, next ? k_hilite : k_amber);
+        }
+        label(port_settings_action_label(a), left, action_end, t, k_white);
+    }
+    fill(frame, left, bottom - 48, end, bottom - 47, k_card_border);
+    auto button = [&](int target, float l, float r, const char *name) {
+        map_hit(frame, drawn, l, bottom - 40, r, bottom - 9, target);
+        if (hover == target) fill(frame, l, bottom - 40, r, bottom - 9, k_lit_fill);
+        outline(frame, l, bottom - 40, r, bottom - 9, hover == target ? k_hilite : k_card_border);
+        text_line(frame, name, k_font_small, l + 4, bottom - 36, r - 4, 27, k_white, _text_justification_center, false);
+    };
+    if (d.count > k_bind_rows) {
+        static_assert(k_controls_map_actions * PORT_KBM_BINDS <= 9 * k_bind_rows, "Single digit page numbers");
+        char page[] = "1 / 1";
+        page[0] += d.first() / k_bind_rows;
+        page[4] += (d.count - 1) / k_bind_rows;
+        button(k_bind_prev, left, left + 96, "Previous");
+        text_line(frame, page, k_font_small, left + 96, bottom - 36, left + 160, 27, k_hilite, _text_justification_center, false);
+        button(k_bind_next, left + 160, left + 238, "Next");
+    }
+    button(k_bind_cancel, end - 292, end - 164, "Esc  Cancel");
+    button(pick ? k_bind_assign : k_bind_apply, end - 154, end, pick ? "Enter  Assign" : "Enter  Apply");
+}
+
 void draw_controls_map(s_frame *frame, const controls_map_view &view, int hover)
 {
     const float frame_alpha = frame->alpha;
@@ -2388,6 +2522,12 @@ void draw_controls_map(s_frame *frame, const controls_map_view &view, int hover)
     drawn.count = 0;
     drawn.hovered = false;
     const float ax = (view.x - frame->x) / frame->scale, ay = (view.y - frame->y) / frame->scale;
+    if (view.dialog.mode) {
+        map_binding_dialog(frame, &drawn, view, hover, ax, ay);
+        controls_map_set_hits(drawn.hits, drawn.count);
+        frame->alpha = frame_alpha;
+        return;
+    }
 
     // the switch: < CONTROLLER > / < KEYBOARD & MOUSE >
     {

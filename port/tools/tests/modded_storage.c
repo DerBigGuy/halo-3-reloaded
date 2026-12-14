@@ -42,7 +42,7 @@ void port_host_match_case(char *p, unsigned long n) { (void)p; (void)n; }
 unsigned long port_host_make_directories(const char *path)
 {
     ++dirs;
-    return !same_path(path, "data/mods/maps/info");
+    return !same_path(path, "data/mods/maps/info") && !same_path(path, "data") && !same_path(path, "data/bot_logs");
 }
 unsigned long port_host_open_read(const char *path, void **f, unsigned long long *size)
 {
@@ -95,5 +95,13 @@ int main(void)
         same_path(path, "disc/maps/info/example.mapinfo"));
     port_mod_enumerate_info(record);
     CHECK(visits == 2 && dirs == 1 && !unexpected_writes);
+
+    // mp_bots.cpp calls this host function with the game's calling convention.
+    // Keep the call indirect so the test also exercises the boundary at -O2.
+    int (PORT_MS_ABI *volatile game_path)(const char *, char *) = port_storage_data_file;
+    CHECK(game_path("bot_logs.on", path) && same_path(path, "data/bot_logs.on"));
+    CHECK(game_path("bot_logs/play_0001.log", path) && same_path(path, "data/bot_logs/play_0001.log"));
+    CHECK(!game_path("", path) && !game_path(0, path));
+    CHECK(dirs == 4 && !unexpected_writes);
     return 0;
 }

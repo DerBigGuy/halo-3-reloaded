@@ -150,6 +150,8 @@ struct s_voice {
     DWORD packet_head, packet_count;
     // the resampler's input: frames of `channels` samples; `position` is the read position in it (>= 1: the frame
     // before it is kept for the interpolation)
+    // Only the resampler and the host decoder use fifo, streams and their
+    // decoders. Keep the voice, effect storage and DSP-visible mix on the game heap.
     float *fifo;
     DWORD fifo_capacity, fifo_frames;
     double position;
@@ -1335,10 +1337,10 @@ void free_voice(s_voice *voice)
     destroy_effects(voice);
     if (voice->streams != 0) {
         for (DWORD s = 0; s < voice->stream_count; s++)
-            release(voice->streams[s].decoder);
-        release(voice->streams);
+            port_audio_private_free(voice->streams[s].decoder);
+        port_audio_private_free(voice->streams);
     }
-    release(voice->fifo);
+    port_audio_private_free(voice->fifo);
     release(voice->mix);
     voice->magic = 0;
     release(voice);
@@ -1622,14 +1624,14 @@ HRESULT XAudioCreateSourceVoice(LPCXAUDIOSOURCEVOICEINIT pInit, IXAudioSourceVoi
     voice->pitch_scale = 1.0;
     voice->max_step = (double)rate / (double)k_frame_rate * pow(2.0, (double)octaves) * 2.0;
     voice->fifo_capacity = (DWORD)(voice->max_step * k_frame_samples) + 8;
-    voice->fifo = (float *)allocate(voice->fifo_capacity * channels * sizeof(float));
+    voice->fifo = (float *)port_audio_private_alloc((size_t)voice->fifo_capacity * channels * sizeof(float));
     if (voice->fifo == 0) {
         XAudioVoice_Release((IXAudioVoice *)voice);
         return E_OUTOFMEMORY;
     }
     reset_fifo(voice);
     if (streams != 0) {
-        voice->streams = (s_xma_stream *)allocate(streams * sizeof(s_xma_stream));
+        voice->streams = (s_xma_stream *)port_audio_private_alloc(streams * sizeof(s_xma_stream));
         if (voice->streams == 0) {
             XAudioVoice_Release((IXAudioVoice *)voice);
             return E_OUTOFMEMORY;
@@ -1641,7 +1643,7 @@ HRESULT XAudioCreateSourceVoice(LPCXAUDIOSOURCEVOICEINIT pInit, IXAudioSourceVoi
             stream.channels = format.Stream[s].ChannelCount;
             stream.first_channel = (BYTE)first;
             first += stream.channels;
-            stream.decoder = (xma_decoder *)allocate(xma_decoder_size());
+            stream.decoder = (xma_decoder *)port_audio_private_alloc(xma_decoder_size());
             if (stream.decoder == 0 || !xma_decoder_init(stream.decoder, format.Stream[s].SampleRate != 0 ?
                     format.Stream[s].SampleRate : rate, stream.channels)) {
                 XAudioVoice_Release((IXAudioVoice *)voice);

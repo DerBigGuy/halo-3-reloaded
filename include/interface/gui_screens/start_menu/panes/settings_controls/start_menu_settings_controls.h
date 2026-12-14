@@ -103,6 +103,11 @@ public:
         m_rotation = 0.0f;
     }
     virtual ~c_start_menu_settings_controls() {}
+#if !defined(_XBOX) || defined(__clang__)
+    virtual bool get_string_by_string_id(long id, c_static_wchar_string<1024> *text);
+    virtual bool handle_list_item_chosen(const c_controller_input_message *message, long list,
+        c_gui_list_item_widget *item, c_gui_data *data);
+#endif
     virtual void initialize();
     virtual bool handle_controller_input_message(const c_controller_input_message *message);
     virtual void initialize_datasource();

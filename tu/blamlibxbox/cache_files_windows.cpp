@@ -2,6 +2,9 @@
 #include "cache/cache_files_windows_async.h"
 #include "cache/cache_file_byte_swap.h"
 #include "cache/cache_file_mods.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_lifecycle.h"
+#endif
 #include "memory/basic_buffer.h"
 #include "memory/tls_globals.h"
 #include "main/thread_globals_lock.h"
@@ -205,12 +208,22 @@ extern "C" unsigned char cache_files_windows_test_wait_request(s_cache_files_win
       SleepEx(0,1);
     if (request->completion.result.done.peek() != 0) {
       request->io_pending.set(0);
+#if !defined(_XBOX) || defined(__clang__)
+      // Resume offsets and the running checksum must cover the same complete writes.
+      if (request->completion.result.result_a != 0 || request->completion.result.result_b != request->completion.size)
+        request->valid = false;
+      else {
+        __lwsync();
+        _InterlockedExchangeAdd(&request->bytes_done.value, request->completion.size);
+      }
+#else
       if ((unsigned long)request->completion.result.result_a == 0) {
         long size=request->completion.result.result_b;
         request->valid &= ((size - request->completion.size) == 0);
         __lwsync();
         _InterlockedExchangeAdd(&request->bytes_done.value,size);
       }
+#endif
     }
   }
   return request->io_pending.peek() == 0;
@@ -238,13 +251,21 @@ extern "C" bool cached_map_file_exists(const char *path)
 
 // @address 0x203d50 cached_map_file_read_header
 extern "C" long cached_map_file_read_header(long index, long offset, long size, void *buffer,
+#if !defined(_XBOX) || defined(__clang__)
+    c_synchronized_long *bytes_read, c_synchronized_long *done, long category, long priority)
+#else
     c_synchronized_long *bytes_read, c_synchronized_long *done)
+#endif
 {
     long file_offset = xenon_game_state_globals.files[xenon_game_state_globals.active_file_index].header.map_file_offsets[index];
     void *file_handle = xenon_game_state_globals.files[xenon_game_state_globals.active_file_index].file_handle;
     long result = -1;
     if (file_offset != -1) {
+#if !defined(_XBOX) || defined(__clang__)
+        result = async_read_position(file_handle, buffer, size, file_offset + offset, category, priority, bytes_read, done);
+#else
         result = async_read_position(file_handle, buffer, size, file_offset + offset, 2, 9, bytes_read, done);
+#endif
     }
     return result;
 }
@@ -384,6 +405,10 @@ void cache_files_windows_update_build_number(void)
 extern "C" {
 s_cache_files_windows_pending_load g_cache_files_windows_pending_load;
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+static bool g_cache_files_windows_stopping;
+#endif
 
 // @address 0x204930 cache_files_windows_cancel_map_request
 extern "C" void cache_files_windows_cancel_map_request(const char *path)
@@ -691,6 +716,11 @@ static __forceinline bool cache_files_windows_file_handle_valid(void *file_handl
 // @address 0x204160 cached_map_file_open
 extern "C" bool cached_map_file_open(s_xenon_game_state_file *file, const char *path)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // A reused record can still contain the previous map's arena slot.
+    file->io_file_index = -1;
+    file->overlapped_handle = (void *)-1;
+#endif
     bool result = false;
     unsigned long access = cache_files_windows_override_enabled() ? 1 : 11;
     e_file_open_disposition disposition = (e_file_open_disposition)(cache_files_windows_override_enabled() ? 0 : 3);
@@ -713,11 +743,30 @@ extern "C" bool cached_map_file_open(s_xenon_game_state_file *file, const char *
                 break;
             }
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (file->io_file_index == -1)
+        {
+            CloseHandle(file->file_handle);
+            file->file_handle = (void *)-1;
+            return false;
+        }
+#endif
         async_create_file(path, access, _file_open_disposition_open_existing, attributes | 8, _async_category_none,
             _async_priority_blocking_below_sound,
             (s_file_handle *)&file->overlapped_handle, &task);
         while (async_create_file_callback((s_async_task *)&task) != _async_completion_done)
             ;
+#if !defined(_XBOX) || defined(__clang__)
+        // The create task is done even when the underlying open failed.
+        if (!cache_files_windows_file_handle_valid(file->overlapped_handle))
+        {
+            g_asynchronous_io_arena.close_file(file->io_file_index);
+            file->io_file_index = -1;
+            CloseHandle(file->file_handle);
+            file->file_handle = (void *)-1;
+            return false;
+        }
+#endif
         result = true;
     }
     return result;
@@ -738,6 +787,31 @@ static __forceinline long cache_files_windows_async_close_file(
 extern "C" void cached_map_file_close(long index)
 {
     s_xenon_game_state_file *file = cache_files_windows_map_file_get(index);
+#if !defined(_XBOX) || defined(__clang__)
+    // Closing can yield to idle callbacks. Detach first so a nested close
+    // cannot retire this slot twice or clear a newly opened map's header.
+    void *handle = file->file_handle;
+    void *overlapped = file->overlapped_handle;
+    long slot = file->io_file_index;
+    file->file_handle = file->overlapped_handle = (void *)-1;
+    file->io_file_index = -1;
+    memset(&file->header, 0, sizeof(file->header));
+    if (cache_files_windows_file_handle_valid(handle))
+    {
+        g_asynchronous_io_arena.close_file(slot);
+        c_synchronized_long done(0);
+        cache_files_windows_async_close_file(handle, _async_category_none,
+            _async_priority_blocking_below_sound, &done);
+        async_block_until_done(&done, simple_yield_function, 0, 0, 0, 0);
+    }
+    if (cache_files_windows_file_handle_valid(overlapped) && overlapped != handle)
+    {
+        c_synchronized_long done(0);
+        cache_files_windows_async_close_file(overlapped, _async_category_none,
+            _async_priority_blocking_below_sound, &done);
+        async_block_until_done(&done, simple_yield_function, 0, 0, 0, 0);
+    }
+#else
     if (cache_files_windows_file_handle_valid((void *)file->file_handle))
     {
         c_synchronized_long done(0);
@@ -752,6 +826,7 @@ extern "C" void cached_map_file_close(long index)
         file->overlapped_handle = (void *)-1;
     }
     memset(&file->header, 0, sizeof(file->header));
+#endif
 }
 
 
@@ -920,6 +995,7 @@ extern "C" void cache_files_windows_initialize(void)
 {
     CACHE_FILES_OVERRIDE = !CACHE_FILES_ENABLED || !g_utility_drive_mounted;
 #if !defined(_XBOX) || defined(__clang__)
+    g_cache_files_windows_stopping = false;
     // Use the engine's read-only direct-file path and session-local handles.
     // Never import unsigned maps into the signed cache slots or reuse retail copies.
     if (port_config_modded_maps())
@@ -963,8 +1039,17 @@ extern "C" bool cache_files_windows_set_active_map(const char *path, s_cache_fil
         {
             file_index = 3;
 #if !defined(_XBOX) || defined(__clang__)
-            if (port_config_modded_maps())
-                cached_map_file_close(file_index);
+            // Direct opens bypass the copy allocator. Respect its active and
+            // pending owners before replacing the old map's three handles.
+            while (file_index == xenon_game_state_globals.active_file_index ||
+                   file_index == xenon_game_state_globals.pending_file_index)
+                ++file_index;
+            if (xenon_game_state_globals.cached_map_file_index == file_index)
+            {
+                xenon_game_state_globals.cached_map_file_index = NONE;
+                xenon_game_state_globals.cached_map_level = NONE;
+            }
+            cached_map_file_close(file_index);
 #endif
             if (!game_state_xenon_open_file(file_index, path))
                 file_index = -1;
@@ -1468,7 +1553,12 @@ extern "C" bool cache_files_windows_update_map_copy()
         }
         break;
     case _cache_file_copy_destination_created:
+#if !defined(_XBOX) || defined(__clang__)
+        // transfer_size still describes the source header read.
+        success = g_cache_files_windows_pending_load.destination_created != 0;
+#else
         success = g_cache_files_windows_pending_load.transfer_size.peek() == sizeof(g_cache_files_windows_pending_load.header);
+#endif
         next_state = _cache_file_copy_flush_destination;
         break;
     case _cache_file_copy_flush_destination:
@@ -1615,6 +1705,13 @@ extern "C" bool cache_files_windows_update_map_copy()
         next_state = _cache_file_copy_cancel;
         break;
     case _cache_file_copy_cancel:
+#if !defined(_XBOX) || defined(__clang__)
+        // Cancellation skips stream_finished. Idle has waited for the worker,
+        // so detach its view before the copy buffer can return to the allocator.
+        if (g_cache_files_windows_stream_state.active)
+            cache_files_windows_stream_end(&g_cache_files_windows_stream_state, &g_cache_files_windows_pending_load.bytes_done,
+                &g_cache_files_windows_pending_load.checksum);
+#endif
         next_state = _cache_file_copy_close_source;
         break;
     case _cache_file_copy_close_source:
@@ -1638,6 +1735,11 @@ extern "C" bool cache_files_windows_update_map_copy()
                 cache_files_windows_clear_failed_map(request.name.m_string);
                 break;
             case _cache_file_copy_failed:
+#if !defined(_XBOX) || defined(__clang__)
+                // Otherwise the status lookup treats the retry as a priority
+                // change to the failed copy, which is about to be discarded.
+                g_cache_files_windows_pending_load.m_current_map_name.m_string[0] = 0;
+#endif
                 if (!cache_files_windows_map_failed_too_often(request.name.m_string))
                     cache_files_windows_request_map_load(request.name.m_string, request.level);
                 break;
@@ -1676,9 +1778,53 @@ extern "C" bool cache_files_windows_update_map_copy()
     return success;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// The copy worker borrows both halves of the physical resize buffer. Stop
+// before unloading the map can call the resize listener or recycle the buffer.
+void cache_files_windows_stop_copying()
+{
+    if (g_cache_files_windows_stopping)
+        return;
+    g_cache_files_windows_stopping = true;
+    s_cache_files_windows_pending_load &load = g_cache_files_windows_pending_load;
+    memset(&load.m_cached_maps[1], 0, sizeof(load.m_cached_maps[1]));
+    cache_files_windows_cancel_active_copy();
+    // Run only the existing cancel, close and finish states. A source close
+    // may already be in flight. Never submit another one or retry a failed map.
+    while (load.countdown != _cache_file_copy_idle)
+    {
+        if (!load.task_done.peek())
+        {
+            async_task_change_priority(load.task_id, _async_priority_blocking_below_sound);
+            async_block_until_done(&load.task_done, simple_yield_function, 0, 0, 0, 0);
+        }
+        load.phase = _cache_file_copy_cancelled;
+        cache_files_windows_update_map_copy();
+    }
+}
+
+// Map unload intentionally keeps cached and shared files for the next map.
+// At terminal shutdown their consumers are gone and async close is still alive.
+void cache_files_windows_dispose_files()
+{
+    xenon_game_state_globals.active_file_index = NONE;
+    xenon_game_state_globals.pending_file_index = NONE;
+    xenon_game_state_globals.cached_map_file_index = NONE;
+    xenon_game_state_globals.cached_map_level = NONE;
+    for (long i = 0; i < k_number_of_map_files; ++i)
+        cached_map_file_close(i);
+    asynchronous_io_arena_dispose();
+    port_resource_dispose_page_history();
+}
+#endif
+
 // @address 0x91c70 cache_files_windows_request_map_load
 extern "C" long cache_files_windows_request_map_load(const char *path, long level)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_cache_files_windows_stopping)
+        return 0;
+#endif
     long result = 0;
     long status = cache_files_windows_get_map_status(path);
     c_static_string<256> canonical_path;
@@ -1778,6 +1924,10 @@ extern "C" long cache_files_windows_get_map_status(const char *path)
 // @address 0x91ac8 cache_files_windows_idle
 extern "C" void cache_files_windows_idle(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_cache_files_windows_stopping)
+        return;
+#endif
     if (!cache_files_windows_override_enabled())
     {
         if (g_cache_files_windows_pending_load.task_done.peek() != 0)

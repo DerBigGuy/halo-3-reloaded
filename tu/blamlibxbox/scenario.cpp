@@ -444,6 +444,12 @@ static __forceinline void scenario_commit_resources(c_cache_file_tag_resource_ru
         c_tag_resource_cache_new *cache = storage->get_resource_cache();
         if (cache->m_loaded_query->is_loaded())
             tag_resource_cache_new_update_zones(cache, 0, synchronous, receiver);
+#if !defined(_XBOX) || defined(__clang__)
+        // Leave the zone change pending for the caller's retry. Committing
+        // dirty resources here would publish after a failed required load.
+        if (!receiver->succeeded())
+            return;
+#endif
         if (!synchronous)
             storage->m_state_valid = true;
         if (storage->m_active_zone_changed)
@@ -460,9 +466,31 @@ static __forceinline void scenario_commit_resources(c_cache_file_tag_resource_ru
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+bool scenario_try_commit_zone_resources(bool synchronous)
+{
+    c_cache_file_tag_resource_runtime_manager *storage = g_geometry_globals.manager;
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        c_tag_resource_error_receiver receiver;
+        scenario_commit_resources(storage, synchronous, &receiver);
+        receiver.finished = true;
+        if (receiver.succeeded())
+            return true;
+    }
+    return false;
+}
+#endif
+
 // @address 0x1a8f48 scenario_commit_zone_resources
 extern "C" bool scenario_commit_zone_resources(int reserved)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (scenario_try_commit_zone_resources((unsigned char)reserved != 0))
+        return true;
+    main_halt_and_display_errors();
+    return false;
+#else
     bool result = false;
     c_cache_file_tag_resource_runtime_manager *storage = g_geometry_globals.manager;
     long attempts = 0;
@@ -481,6 +509,7 @@ extern "C" bool scenario_commit_zone_resources(int reserved)
     }
     while (!result && attempts < 3);
     return result;
+#endif
 }
 
 // @address 0x1a96a0 scenario_dispose_old_zones

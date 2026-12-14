@@ -85,6 +85,80 @@ class c_gui_selected_item;
 #include "game/game_engine_variant_display.h"
 #include "tag_files/tag_groups.h"
 #include "text/unicode.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/custom_game_presets.h"
+#include "game/game_options.h"
+#include "interface/gui_game_mode_types.h"
+#include "memory/bitstream.h"
+#include "networking/logic/network_session_interface.h"
+
+namespace custom_presets
+{
+    static void metadata_for(const preset &entry, s_saved_game_item_metadata_packed *metadata)
+    {
+        saved_game_files_initialize_metadata(metadata, -1, game_engine_index_to_saved_game_file_type(entry.engine),
+            entry.name, entry.description, 0, 0x3bc);
+        metadata->game_engine_type = entry.engine;
+        metadata->author[0] = 0;
+        metadata->date = 0;
+    }
+
+    static bool load(const preset &entry, c_game_variant *variant)
+    {
+        // Build one variant on selection. No dependency on a server connection,
+        // playlist cache, storage device or the current matchmaking playlist.
+        s_saved_game_item_metadata_packed metadata;
+        metadata_for(entry, &metadata);
+        unsigned char buffer[512] = {};
+        c_bitstream packet;
+        bitstream_construct(&packet, buffer, sizeof(buffer));
+        packet.begin_writing(1);
+        packet.write_integer("engine", entry.engine, 4);
+        saved_game_files_encode_metadata(&metadata, &packet);
+        write_rules(packet, entry);
+        long size = 0;
+        packet.finish_writing(&size);
+        if (packet.error_occurred())
+            return false;
+        packet.begin_reading();
+        bool valid = game_variant_decode(variant, &packet) && !packet.error_occurred() &&
+            variant->get_game_engine_index() == entry.engine;
+        packet.finish_reading();
+        return valid;
+    }
+
+    static void append(c_gui_game_variant_subitem_selectable_item_datasource *data)
+    {
+        if (network_life_cycle_squad_session_get_ui_game_mode() != _gui_game_mode_multiplayer)
+            return;
+        for (long i = 0; i < count && data->m_item_count < NUMBEROF(data->m_entries); ++i)
+        {
+            const preset &entry = presets[i];
+            if (entry.engine != data->m_game_engine_type)
+                continue;
+            bool duplicate = false;
+            for (long j = 0; j < data->m_item_count; ++j)
+            {
+                const c_gui_game_variant_selected_item &item = data->m_entries[j];
+                if (item.get_location() == _gui_stored_item_location_built_in && !wcscmp(item.get_title(), entry.name))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            s_saved_game_item_metadata_packed metadata;
+            metadata_for(entry, &metadata);
+            s_gui_selected_items_block display;
+            gui_selected_items_unpack_metadata(&display, &metadata);
+            ustrnzcpy_inline(display.description, entry.description, NUMBEROF(display.description));
+            data->m_entries[data->m_item_count++] = c_gui_game_variant_selected_item(&display,
+                _gui_stored_item_location_built_in, data->m_controller_index, 0, first_id + i, first_id + i, false, false);
+        }
+    }
+}
+#endif
 
 // Value ids for the category and subitem datasources (gui column string ids).
 // Key and result names verified against the cache string table (set 1).
@@ -498,6 +572,13 @@ extern "C" void gui_game_variant_begin_autosave_queue_enumeration(c_gui_game_var
         return;
     long index = content_catalogue_get_first_item_index(catalogue);
     if (index != -1) {
+#if !defined(_XBOX) || defined(__clang__)
+        // Saved variants take priority when the fixed-size list is full.
+        // Before the first sort, extra presets form a contiguous tail.
+        while (datasource->m_item_count > 0 &&
+               datasource->m_entries[datasource->m_item_count - 1].get_sort_order() >= custom_presets::first_id)
+            --datasource->m_item_count;
+#endif
         do {
             if (datasource->m_item_count >= 151)
                 break;
@@ -521,6 +602,10 @@ extern "C" void gui_game_variant_begin_autosave_queue_enumeration(c_gui_game_var
             }
             index = content_catalogue_get_next_item_index(catalogue, index);
         } while (index != -1);
+#if !defined(_XBOX) || defined(__clang__)
+        if (datasource->m_game_engine_type != _game_engine_type_none)
+            custom_presets::append(datasource);
+#endif
     }
 #ifdef HALO3_64BIT
     qsort(datasource->m_entries, datasource->m_item_count, sizeof(datasource->m_entries[0]), game_variant_selected_item_sort_proc);
@@ -596,6 +681,13 @@ bool c_gui_game_variant_selected_item::get_game_variant(c_game_variant *game_var
     bool result = false;
     switch (get_location()) {
     case 0:
+#if !defined(_XBOX) || defined(__clang__)
+        if (builtin >= custom_presets::first_id)
+        {
+            const custom_presets::preset *entry = custom_presets::find(get_game_engine_type(), builtin);
+            return entry && custom_presets::load(*entry, game_variant);
+        }
+#endif
         result = game_engine_tag_defined_variant_get_built_in_variant((e_game_engine_type)m_metadata.game_engine_type, builtin, game_variant);
         break;
     case 1:
@@ -676,6 +768,9 @@ bool c_gui_game_variant_subitem_selectable_item_datasource::initialize(long name
                         item_index, item_index, false, false);
                 }
             }
+#if !defined(_XBOX) || defined(__clang__)
+            custom_presets::append(this);
+#endif
         }
     }
     else

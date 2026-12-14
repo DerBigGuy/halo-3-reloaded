@@ -1,6 +1,6 @@
 // port/sdk/kernel: the console's hard drive as a content device (content.c), for the XContent* calls of
-// port/sdk/online/xlive_offline.cpp. A content package (a saved game, a film, a map or game variant, a screenshot,
-// downloadable content) is a host directory; opening one mounts it as the drive "<root name>:" (storage.h).
+// port/sdk/online/xlive_offline.cpp. A content package normally maps to a host directory. A loose Halo 3 Forge
+// map is a single BLF. Opening either mounts it as the drive "<root name>:" (storage.h).
 // Downloadable content can also be an STFS package file (stfs.h), installed when first opened, or a directory dropped
 // into HALO3_DLC / <data>/dlc; it is read-only (content.c).
 #ifndef PORT_KERNEL_CONTENT_H

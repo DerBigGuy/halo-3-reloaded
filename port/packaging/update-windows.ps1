@@ -30,6 +30,8 @@ param(
     [switch]$Report,
     [switch]$CheckOnly,
     [switch]$Repair,
+    [switch]$UpgradeReloaded,
+    [string]$GameData,
     [string]$CancelEvent,
     [string]$Channel = ""
 )
@@ -54,6 +56,133 @@ if ($CancelEvent) {
 }
 function Stop-IfCancelled {
     if ($null -ne $Cancel -and $Cancel.WaitOne(0)) { throw [OperationCanceledException]::new() }
+}
+
+# The standalone Upgrade button is the only caller. This mode is independent of
+# the game's release channel, repair logic and automatic update checks.
+function ConvertFrom-LauncherPointer([string]$Text) {
+    $Fields = [regex]::Match($Text, '\A([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}) ([1-9][0-9]{0,8}) ([a-f0-9]{64})\r?\n?\z')
+    if (-not $Fields.Success) { throw 'Invalid launcher update information.' }
+    $Version = [version]$Fields.Groups[1].Value
+    $Size = [long]$Fields.Groups[2].Value
+    if ($Version.ToString() -cne $Fields.Groups[1].Value -or $Version -lt [version]'1.1.0' -or $Size -gt 160MB) {
+        throw 'Unsupported launcher update.'
+    }
+    return [pscustomobject]@{ Version = $Version; Size = $Size; Hash = $Fields.Groups[3].Value }
+}
+
+function New-LauncherClient {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Add-Type -AssemblyName System.Net.Http
+    return [Net.Http.HttpClient]::new()
+}
+
+function Save-LauncherBundle([string]$Destination) {
+    $Url = 'https://github.com/madebyjordan/halo-reloaded-launcher/releases/download/halo-reloaded/HaloReloaded-Setup.exe'
+    $Client = New-LauncherClient
+    $Pointer = $Reply = $InputStream = $OutputStream = $null
+    try {
+        $Client.DefaultRequestHeaders.UserAgent.ParseAdd('Halo-Reloaded-upgrade/1.1')
+        $Client.Timeout = [TimeSpan]::FromSeconds(20)
+        $Client.MaxResponseContentBufferSize = 256
+        $Pointer = $Client.GetAsync("$Url.update").GetAwaiter().GetResult()
+        [void]$Pointer.EnsureSuccessStatusCode()
+        if ($Pointer.RequestMessage.RequestUri.Scheme -ne 'https') { throw 'Unexpected launcher channel.' }
+        $Release = ConvertFrom-LauncherPointer ($Pointer.Content.ReadAsStringAsync().GetAwaiter().GetResult())
+        Stop-IfCancelled
+        Send-Report "LATEST $($Release.Version)"
+        $Reply = $Client.GetAsync($Url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        [void]$Reply.EnsureSuccessStatusCode()
+        if ($Reply.RequestMessage.RequestUri.Scheme -ne 'https' -or
+            ($Reply.Content.Headers.ContentLength -and $Reply.Content.Headers.ContentLength -ne $Release.Size)) {
+            throw 'Unexpected launcher download.'
+        }
+        $InputStream = $Reply.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $OutputStream = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+        $Buffer = New-Object byte[] 65536
+        $Done = [long]0
+        $Percent = -1
+        while ($true) {
+            Stop-IfCancelled
+            $Read = $InputStream.ReadAsync($Buffer, 0, $Buffer.Length)
+            if (-not $Read.Wait(45000)) { throw 'Launcher download timed out.' }
+            $Count = $Read.Result
+            if (-not $Count) { break }
+            $Done += $Count
+            if ($Done -gt $Release.Size) { throw 'Unexpected launcher size.' }
+            $OutputStream.Write($Buffer, 0, $Count)
+            $ProgressValue = [int][Math]::Floor(92 * $Done / $Release.Size)
+            if ($ProgressValue -ne $Percent) {
+                $Percent = $ProgressValue
+                Send-Report "PROGRESS $Percent Downloading Halo Reloaded $($Release.Version)"
+            }
+        }
+        $OutputStream.Dispose()
+        if ($Done -ne $Release.Size -or (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ne $Release.Hash) {
+            throw 'The launcher download could not be verified.'
+        }
+        return $Release.Version
+    } finally {
+        if ($OutputStream) { $OutputStream.Dispose() }
+        if ($InputStream) { $InputStream.Dispose() }
+        if ($Reply) { $Reply.Dispose() }
+        if ($Pointer) { $Pointer.Dispose() }
+        $Client.Dispose()
+    }
+}
+
+function New-LauncherStartInfo([string]$Path, [string]$Arguments) {
+    $Info = [Diagnostics.ProcessStartInfo]::new($Path, $Arguments)
+    $Info.UseShellExecute = $false
+    $Info.WorkingDirectory = [IO.Path]::GetDirectoryName($Path)
+    if ($GameData) { $Info.EnvironmentVariables['HALO3_DATA'] = $GameData }
+    return $Info
+}
+
+function Start-LauncherHandoff([string]$Path, [string]$Arguments) {
+    $Process = [Diagnostics.Process]::Start((New-LauncherStartInfo $Path $Arguments))
+    try {
+        if (-not $Process.WaitForExit(90000) -or $Process.ExitCode -ne 0) { throw 'Launcher handoff failed.' }
+    } finally { $Process.Dispose() }
+}
+
+function Install-ReloadedLauncher([string]$App) {
+    $Entry = [IO.Path]::GetFullPath((Join-Path $InstallDir 'Halo3.exe'))
+    if (-not [IO.File]::Exists($Entry) -or $Entry.Contains('"')) { throw 'Cannot locate the standalone launcher.' }
+    $Bundle = Join-Path $App 'HaloReloaded.exe'
+    $Marker = Join-Path $App '.halo-reloaded'
+    $Receipt = Join-Path $App '.launcher-version'
+    $Installed = $null
+    $Temp = $null
+    try {
+        if (-not ([IO.File]::Exists($Bundle) -and [IO.File]::Exists($Marker) -and [IO.File]::Exists($Receipt) -and
+            [IO.FileInfo]::new($Marker).Length -lt 128 -and [IO.FileInfo]::new($Receipt).Length -lt 64 -and
+            [IO.File]::ReadAllText($Marker) -ceq 'Halo Reloaded launcher 1' -and
+            [version]::TryParse([IO.File]::ReadAllText($Receipt), [ref]$Installed) -and $Installed -ge [version]'1.1.0')) {
+            $Temp = Join-Path ([IO.Path]::GetTempPath()) ('HaloReloaded-' + [Guid]::NewGuid().ToString('N') + '.exe')
+            $Bundle = $Temp
+            $Version = Save-LauncherBundle $Bundle
+            Stop-IfCancelled
+            Start-LauncherHandoff $Bundle "--check-package $Version"
+        }
+        Stop-IfCancelled
+        Send-Report 'INSTALLING'
+        Send-Report 'PROGRESS 96 Linking existing games and profiles'
+        Start-LauncherHandoff $Bundle ('--upgrade-from halo3 "' + $Entry + '"')
+    } finally {
+        if ($Temp -and [IO.File]::Exists($Temp)) { Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+if ($UpgradeReloaded) {
+    if (-not $Report -or $CheckOnly -or $Repair) { exit 12 }
+    try {
+        $App = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Halo Reloaded\launcher'
+        Install-ReloadedLauncher $App
+        exit 23
+    }
+    catch [OperationCanceledException] { exit 14 }
+    catch { exit 12 }
 }
 
 # A version this updater can put in order: a release "v1.2.3" (or a build made a few commits after one,

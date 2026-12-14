@@ -226,6 +226,12 @@ void async_work_function(void)
         s_synchronization_globals *synchronization = &g_synch_globals;
         do {
             internal_semaphore_take(0);
+#if !defined(_XBOX) || defined(__clang__)
+            // Shutdown also signals this semaphore. Do not start another
+            // callback after its owner has finished disposing the queue.
+            if (g_thread_should_exit[get_current_thread_index()] == 1)
+                break;
+#endif
             internal_mutex_take(1);
             s_async_queue_element *tr30;
             tr30 = g_async_globals.work_list;

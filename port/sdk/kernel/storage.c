@@ -186,7 +186,7 @@ static int port_resolve_data_root(char base[PORT_STORAGE_PATH])
     return 0;
 }
 
-int port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH])
+int PORT_MS_ABI port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH])
 {
     char base[PORT_STORAGE_PATH];
     if (name == 0 || name[0] == 0 || !port_resolve_data_root(base) ||
@@ -261,6 +261,7 @@ typedef struct port_mount {
     char name[PORT_STORAGE_ROOT_NAME];
     char root[PORT_STORAGE_PATH];
     int read_only;
+    int forge_file;
 } port_mount;
 
 static port_mount port_mounts[PORT_STORAGE_MOUNTS];
@@ -417,7 +418,7 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
 
     char root[PORT_STORAGE_PATH];
     port_storage_lock();
-    int ok = 0, denied = 0;
+    int ok = 0, denied = 0, forge_file = 0;
     if (drive == PORT_DRIVE_DISC) {
         port_resolve_disc_locked();
         if (port_disc_present) {
@@ -433,8 +434,10 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
         const port_mount *mount = port_find_mount_locked(drive_name, drive_name_length);
         if (mount != 0 && mount->read_only && access == PORT_STORAGE_WRITE)
             denied = 1;
-        else if (mount != 0)
+        else if (mount != 0) {
             ok = port_copy_trimmed_root(root, mount->root);
+            forge_file = mount->forge_file;
+        }
     }
     port_storage_unlock();
 
@@ -445,6 +448,13 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
 
     port_size root_length = port_str_len(root);
     __builtin_memcpy(host_path, root, root_length + 1);
+    if (forge_file) {
+        // Never expose the parent directory or any other file on this mount.
+        if (port_drive_equals(rest, port_str_len(rest), "sandbox.map"))
+            return 1;
+        *error = PORT_ERROR_PATH_NOT_FOUND;
+        return 0;
+    }
     port_size out_len = root_length;
 
     while (*rest != 0) {
@@ -675,7 +685,7 @@ static int port_valid_root_name(const char *name, port_size *length)
            !port_drive_equals(name, n, "cache1");
 }
 
-port_dword port_storage_mount(const char *name, const char *host_directory, int read_only)
+static port_dword port_mount_path(const char *name, const char *host_directory, int read_only, int forge_file)
 {
     port_size length = 0;
     if (!port_valid_root_name(name, &length))
@@ -693,6 +703,7 @@ port_dword port_storage_mount(const char *name, const char *host_directory, int 
                 __builtin_memcpy(port_mounts[i].root, root, port_str_len(root) + 1);
                 __builtin_memcpy(port_mounts[i].name, name, length + 1);
                 port_mounts[i].read_only = read_only != 0;
+                port_mounts[i].forge_file = forge_file;
                 result = PORT_ERROR_SUCCESS;
                 break;
             }
@@ -700,6 +711,16 @@ port_dword port_storage_mount(const char *name, const char *host_directory, int 
     }
     port_storage_unlock();
     return result;
+}
+
+port_dword port_storage_mount(const char *name, const char *host_directory, int read_only)
+{
+    return port_mount_path(name, host_directory, read_only, 0);
+}
+
+port_dword port_storage_mount_forge(const char *name, const char *host_file)
+{
+    return port_mount_path(name, host_file, 0, 1);
 }
 
 port_dword port_storage_unmount(const char *name)

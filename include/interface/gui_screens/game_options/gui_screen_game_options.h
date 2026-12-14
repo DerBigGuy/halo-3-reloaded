@@ -102,6 +102,9 @@ class c_gui_screen_game_options : public c_gui_screen_widget
 public:
     c_gui_screen_game_options(long name);
     virtual ~c_gui_screen_game_options() {}
+#if !defined(_XBOX) || defined(__clang__)
+    virtual bool get_string_by_string_id(long id, c_static_wchar_string<1024> *text);
+#endif
     virtual void initialize(void);
     virtual void initialize_datasource(void);
     virtual void post_initialize(void);

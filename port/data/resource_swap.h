@@ -40,6 +40,8 @@
 #include "../sdk/runtime/port_abi.h"
 #endif
 
+#include "../../include/platform/map_data.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -130,7 +132,6 @@ int PORT_MS_ABI port_resource_paged_data_is_host_order(void);
  * converted a second time. The page hash cannot tell: some pages match it in either order.
  */
 void port_resource_page_mark_host_order(const void *page_data, uint32_t page_size);
-int PORT_MS_ABI port_resource_page_is_host_order(const void *page_data, uint32_t page_size);
 
 #ifdef __cplusplus
 }

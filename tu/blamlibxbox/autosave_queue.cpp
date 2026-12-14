@@ -71,6 +71,9 @@ extern "C" void __cdecl levels_enumerate_local_mods();
 #include "game/game_globals_storage.h"
 #include "memory/tls_globals.h"
 #include "saved_games/saved_game_variant_file_types.h"
+#ifdef HALO3_64BIT
+#include "saved_games/saved_game_files_blf_variant.h"
+#endif
 #include "saved_games/game_content_types.h"
 #include "game/game_engine_base_variant.h"
 #include "text/unicode.h"
@@ -977,7 +980,11 @@ extern "C" void saved_game_save_current_variant(void)
     long engine_type = variant->engine_type;
     file_data.get_metadata() = options->game_variant.get_active_variant()->m_metadata;
     file_data.get_metadata().unique_id = game_variant_compute_unique_id(variant);
+#ifdef HALO3_64BIT
+    game_variant_encode_blf(&file_data.game_variant.game_variant, (const c_game_variant *)variant);
+#else
     game_variant_set_from((c_game_variant *)&file_data.game_variant.game_variant, (const c_game_variant *)variant);
+#endif
     file_data.end_of_file.total_file_size = 0x3a8;
     saved_game_files_get_autosave_path(game_engine_index_to_saved_game_file_type((e_game_engine_type)engine_type), &path);
 

@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include "guest_memory_macos.h"
 #include "map_swap.h"
+#include "map_stream.h"
+#include "pc_memory.h"
 #include "storage.h"
 #include "xapi_io.h"
 #include "../runtime/port_runtime.h"
@@ -330,7 +332,7 @@ void *PORT_MS_ABI InterlockedFlushSList(void *head)
 // explicit-address block is therefore one shared memory object mapped twice: read-write at the window and
 // read-only at the cached view.
 
-#define PORT_XBOX_PHYSICAL_WINDOW 0xa0000000ul
+#define PORT_XBOX_PHYSICAL_WINDOW ((port_size)PORT_LOW4G_HOLE_BEGIN)
 #define PORT_XBOX_CACHED_READONLY_WINDOW 0xc0000000ul
 #define PORT_PHYSICAL_CAPACITY 1024
 
@@ -383,6 +385,7 @@ void *PORT_MS_ABI RtlAllocateHeap(void *heap, port_dword flags, port_size bytes)
     (void)heap;
     if (bytes == 0)
         bytes = 1;
+    if (bytes > ~(port_size)0 - 0xfffful - sizeof(port_heap_block)) return 0;
     port_size total = sizeof(port_heap_block) + bytes;
     int cls = port_heap_class_for(total);
     if (cls < 0) {
@@ -438,8 +441,7 @@ int PORT_MS_ABI RtlFreeHeap(void *heap, port_dword flags, void *memory)
         return 1;
     }
     if (b->cls == 0xffffffffu) {
-        port_munmap_game(b, b->map_size);
-        return 1;
+        return port_munmap_game(b, b->map_size) == 0;
     }
     port_dword cls = b->cls;
     pthread_mutex_lock(&port_heap_lock);
@@ -480,15 +482,19 @@ static int port_physical_record(void *address, port_size size, void *alias)
 
 static int port_physical_release(void *address)
 {
+    if (!address) return 0;
     int found = 0;
     pthread_mutex_lock(&port_physical_lock);
     for (int i = 0; i < PORT_PHYSICAL_CAPACITY; i++) {
-        if (address && port_physical_blocks[i].address == address) {
-            port_munmap_game(address, port_physical_blocks[i].size);
+        if (port_physical_blocks[i].address == address) {
+            if (port_munmap_game(address, port_physical_blocks[i].size) != 0) break;
             if (port_physical_blocks[i].alias)
                 port_munmap_game(port_physical_blocks[i].alias, port_physical_blocks[i].size);
             port_physical_blocks[i].address = 0;
             port_physical_blocks[i].alias = 0;
+            // Drop protection metadata before a new allocation at this
+            // address can be published through port_physical_record.
+            port_physical_released(address);
             found = 1;
             break;
         }
@@ -498,47 +504,18 @@ static int port_physical_release(void *address)
 }
 
 #ifdef __x86_64__
-// Keep game-visible virtual/physical allocations below 4 GB so 32-bit s_tag_pointer<T> slots and any legacy
-// 32-bit pointer truncations stay valid while Vulkan/X11/audio/host allocations freely use full 64-bit space.
-// Skips [0xA0000000, 0xE0000000) which is reserved for the Xbox physical window and its cached read-only alias.
-static port_size port_low4g_cursor = 0x20000000ul;
-static pthread_mutex_t port_low4g_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void *port_mmap_game(port_size size, port_size align, int prot, int flags)
+#include "pc_memory_posix.inl"
+#elif defined(PORT_MACOS_ARM64)
+// Tag pointers on Apple Silicon use offsets in the guest reservation.
+void *port_tag_arena_alloc(port_size size)
 {
-    if (align < 0x10000ul)
-        align = 0x10000ul;
-    const port_size lo = 0x20000000ul;
-    const port_size hole_lo = PORT_XBOX_PHYSICAL_WINDOW;
-    const port_size hole_hi = 0xe0000000ul;
-    const port_size hi = 0xf8000000ul;
-    pthread_mutex_lock(&port_low4g_lock);
-    port_size start = (port_low4g_cursor + align - 1) & ~(align - 1);
-    if (start < lo || start + size > hi)
-        start = lo;
-    port_size cand = start;
-    for (int pass = 0; pass < 2; pass++) {
-        while (cand + size <= hi) {
-            if (cand < hole_hi && cand + size > hole_lo) {
-                cand = (hole_hi + align - 1) & ~(align - 1);
-                continue;
-            }
-            void *p = mmap((void *)cand, size, prot, flags | MAP_FIXED_NOREPLACE, -1, 0);
-            if (p != MAP_FAILED) {
-                port_low4g_cursor = (cand + size + 0xfffful) & ~0xfffful;
-                pthread_mutex_unlock(&port_low4g_lock);
-                return p;
-            }
-            if (errno != EEXIST) {
-                pthread_mutex_unlock(&port_low4g_lock);
-                return MAP_FAILED;
-            }
-            cand += align;
-        }
-        cand = lo;
-    }
-    pthread_mutex_unlock(&port_low4g_lock);
-    return MAP_FAILED;
+    void *base = port_guest_map(0, size, PORT_LOW4G_GRANULE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1);
+    return base == MAP_FAILED ? 0 : base;
+}
+
+void port_tag_arena_free(void *base, port_size size)
+{
+    if (base) port_guest_unmap(base, size);
 }
 #endif
 
@@ -620,7 +597,6 @@ void *PORT_MS_ABI XPhysicalAlloc(port_size size, port_size address, port_size al
 }
 void PORT_MS_ABI XPhysicalFree(void *address)
 {
-    port_physical_released(address);
     port_physical_release(address);
 }
 port_dword PORT_MS_ABI XMemGetPageSize(const void *address)
@@ -744,18 +720,18 @@ int PORT_MS_ABI VirtualFree(void *address, port_size size, port_dword type)
     if (type & PORT_MEM_RELEASE) {
         pthread_mutex_lock(&port_physical_lock);
         port_physical *block = port_virtual_find(start, 1);
-        port_physical released = {0};
         if (block != 0 && block->address == address) {
-            released = *block;
+            // Keep the reservation discoverable if the host refuses to unmap it.
+            if (port_munmap_game(block->address, block->size) != 0) {
+                pthread_mutex_unlock(&port_physical_lock);
+                return port_fail_errno();
+            }
             block->address = 0;
-        }
-        pthread_mutex_unlock(&port_physical_lock);
-        if (released.address != 0)
-            return port_munmap_game(released.address, released.size) == 0 ? 1 : port_fail_errno();
-        if (port_physical_release(address)) {
-            port_physical_released(address);
+            pthread_mutex_unlock(&port_physical_lock);
             return 1;
         }
+        pthread_mutex_unlock(&port_physical_lock);
+        if (port_physical_release(address)) return 1;
         port_last_error = PORT_ERROR_INVALID_PARAMETER;
         return 0;
     }
@@ -1649,6 +1625,8 @@ void *PORT_MS_ABI CreateFileA(const char *name, port_dword access, port_dword sh
     port_last_error = existed && (disposition == 2 || disposition == 4) ? PORT_ERROR_ALREADY_EXISTS : 0;
     return handle;
 }
+
+#include "map_stream_fd.inl"
 
 static port_object *port_file_of(void *handle)
 {

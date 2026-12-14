@@ -24,6 +24,10 @@ public:
         c_asynchronous_io_marker *marker);
     void close_file(long file_index);
     void update_with_quantum_entanglement(bool block_on_completion_port);
+#if !defined(_XBOX) || defined(__clang__)
+private:
+    void pump_io_completions(bool block_on_completion_port);
+#endif
 };
 
 STATIC_ASSERT_ABI32(sizeof(c_asynchronous_io_arena) == 0x19c, resource_io_arena_size);

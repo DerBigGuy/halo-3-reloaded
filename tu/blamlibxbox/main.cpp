@@ -260,6 +260,10 @@ extern "C" {
 #include "bink/bink_playback_types.h"
 
 #include "cache/cache_files_windows.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/cache_file_lifecycle.h"
+#include "main/port_game_exit.h"
+#endif
 
 #include "main/main_crash_report.h"
 
@@ -2653,7 +2657,18 @@ void main_loop_exit()
     g_thread_should_exit[2].set(1);
     rasterizer_main_wake_render_thread();
     wait_for_thread_to_exit(2, 0xffffffff);
+#if !defined(_XBOX) || defined(__clang__)
+    cache_files_windows_stop_copying();
+    // The title's voice-update thread is separate from the host mixer.
+    // Stop it while the current map and voice managers are still valid.
+    g_thread_should_exit[5].set(1);
+    SetEvent(g_synch_globals.events[5].handle);
+    wait_for_thread_to_exit(5, 0xffffffff);
+#endif
     main_game_unload_and_prepare_for_next_game(NULL);
+#if !defined(_XBOX) || defined(__clang__)
+    cache_files_windows_dispose_files();
+#endif
     main_physical_memory_resize_region_dispose();
     main_game_dispose();
     main_loading_dispose();
@@ -3061,6 +3076,9 @@ void main_loop()
     restricted_region_unlock_primary(4);
     restricted_region_unlock_primary(2);
     rasterizer_main_wake_render_thread();
+#if !defined(_XBOX) || defined(__clang__)
+    port_game_loop_ready();
+#endif
     __int64 last_frame = main_loop_rasterizer_frame();
     if (main_globals.loop_exit_requested == 0) {
     do {
@@ -3097,6 +3115,12 @@ void main_loop()
                 unlock_resources_and_resume_render_thread(lock_token);
             }
         }
+#if !defined(_XBOX) || defined(__clang__)
+        // Unload only at a stable frame boundary accepted by the map manager.
+        long status = main_game_globals.status;
+        if ((status == 0 || status == 2 || status == 5 || status == 6) && port_begin_game_exit())
+            main_globals.loop_exit_requested = 1;
+#endif
     } while (main_globals.loop_exit_requested == 0);
     }
     if (g_render_thread_enabled.set_if_equal(0, 1) == 1)

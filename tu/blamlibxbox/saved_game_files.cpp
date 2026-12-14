@@ -106,6 +106,9 @@
 #include "text/ascii_wchar_conversion.h"
 #include "tag_files/c_file_reference.h"
 #include "saved_games/saved_game_variant_file_types.h"
+#ifdef HALO3_64BIT
+#include "saved_games/saved_game_files_blf_variant.h"
+#endif
 #include "game/game_engine_base_variant.h"
 #include "networking/tools/blf_authentication_types.h"
 #include "game/game_options.h"
@@ -122,6 +125,9 @@
 #include "game/game_engine_scoring_globals.h"
 #include <wchar.h>
 #include "game/map_variant_files.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "saved_games/forge_files.h"
+#endif
 #include "sound/sound_cache_inline.h"
 #include "tag_files/string_ids.h"
 #include "game/game_state_accessors.h"
@@ -755,6 +761,13 @@ bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_ite
 // @address 0x1f8838 saved_game_write_metadata_to_file
 extern "C" int saved_game_write_metadata_to_file(s_file_reference *reference, const s_saved_game_item_metadata_packed *metadata, int file_type)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (file_type == _game_content_type_map && metadata->file_type == _saved_game_file_type_map) {
+        char path[256];
+        file_location_get_full_path(reference->location, reference->path, path, sizeof(path));
+        return saved_game_metadata_is_valid(metadata) && port_forge_rewrite(path, path, metadata);
+    }
+#endif
     int result = 0;
     unsigned long error;
     if (file_open(reference, 3, &error)) {
@@ -1366,6 +1379,12 @@ bool saved_game_read_metadata_from_open_file_internal(s_file_reference *referenc
     bool result = false;
     char buffer[0x240];
     if (file_set_position(reference, 0, false) && file_read(reference, sizeof(buffer), false, buffer)) {
+#if !defined(_XBOX) || defined(__clang__)
+        // A loose Xbox map's content header is big endian too. Decode just the
+        // prefix for catalogue queries, before the native-only path below.
+        if (port_forge_metadata(buffer, sizeof(buffer), metadata))
+            return saved_game_metadata_is_valid(metadata);
+#endif
         const char *current = buffer;
         long chunk_size = 0;
         bool byte_swap;
@@ -1815,6 +1834,21 @@ static __forceinline void saved_game_files_apply_variant_metadata(
     game_engine_variant_set_metadata((s_game_engine_base_variant_metadata_view *)variant, metadata);
 }
 
+#ifdef HALO3_64BIT
+// The outer content header writer accepts little-endian files only.
+static bool saved_game_files_update_blf_rules(char *payload, unsigned long bytes,
+    const s_saved_game_item_metadata_packed *metadata)
+{
+    c_game_variant decoded;
+    if (!game_variant_decode_blf(payload, bytes, false, &decoded)
+        || decoded.get_game_engine_index() != metadata->game_engine_type)
+        return false;
+    saved_game_files_apply_variant_metadata(decoded.get_active_variant_writeable(), metadata);
+    game_variant_encode_blf(payload, &decoded);
+    return true;
+}
+#endif
+
 static __forceinline int saved_game_files_file_type_is_special(int x)
 {
     if ((x <= 2)) return 1;
@@ -1840,6 +1874,16 @@ extern "C" int saved_game_files_update_variant_metadata(s_file_reference *file, 
                     if (file_get_size(file, &file_size)) {
                         size = (int)file_size;
                         if ((unsigned long)size >= 0x3bc) size = 0x3bc;
+#ifdef HALO3_64BIT
+                        if (size == sizeof(s_blffile_game_variant) && file_read(file, size, false, buffer)) {
+                            unsigned long bytes = 0;
+                            char *payload = (char *)network_blf_find_chunk_in_file(
+                                (const char *)buffer, size, 'mpvr', 3, _blf_file_authentication_none, &bytes);
+                            if (payload && saved_game_files_update_blf_rules(payload, bytes, metadata)
+                                && file_set_position(file, 0, false) && file_write(file, size, buffer))
+                                result = 1;
+                        }
+#else
                         if (file_read(file, size, false, (void *)buffer)
                             && network_blf_find_chunk_in_file((const char *)buffer, size, 'mpvr', 3, _blf_file_authentication_none, 0)) {
                             (&((s_blffile_game_variant *)buffer)->game_variant.game_variant)->recreate_variant_vtable_for_game_engine_index(
@@ -1850,6 +1894,7 @@ extern "C" int saved_game_files_update_variant_metadata(s_file_reference *file, 
                             if (file_set_position(file, 0, false) && file_write(file, 0x3bc, (void *)buffer))
                                 result = 1;
                         }
+#endif
                     }
                     overlapped_free(buffer);
                 }
@@ -2586,6 +2631,55 @@ void saved_game_files_write_saved_game_state(const game_state_header *header, lo
         local_targets[index].succeeded = saved_game_files_write_atomic_target(&local_targets[index], header, buffer);
     saved_game_files_finalize_autosave_targets(local_targets, target_count, valid_players);
 }
+#if !defined(_XBOX) || defined(__clang__)
+static_assert(offsetof(s_blffile_map_variant, end_of_file) == 0xe1d8, "Forge BLF footer");
+static_assert(offsetof(c_map_variant, m_bounds) == 0x104, "Forge world bounds");
+static_assert(offsetof(s_variant_object_datum, properties) == 0x3c, "Forge object properties");
+static_assert(offsetof(c_map_variant, object_type_start) == 0xd330, "Forge object type indices");
+static_assert(offsetof(c_map_variant, quotas) == 0xd34c, "Forge quotas");
+static_assert(offsetof(c_map_variant, m_simulation_indices) == 0xdf4c, "Forge simulation indices");
+
+// Use the normal async lifetime and completion signals. Only saved maps need
+// exact-length reads and unpadded, atomic writes through _eof.
+struct s_forge_map_io {
+    char path[256];
+    void *buffer;
+    unsigned long size;
+    bool writing;
+    c_synchronized_long *completion;
+};
+static_assert(sizeof(s_forge_map_io) <= sizeof(s_async_task), "Forge async task");
+
+static e_async_completion saved_game_forge_io_callback(s_async_task *task)
+{
+    const s_forge_map_io *io = (const s_forge_map_io *)task;
+    int success = io->writing ? port_forge_write(io->path, io->buffer, io->size)
+                              : port_forge_read(io->path, io->buffer, io->size);
+    if (io->completion)
+        io->completion->set(success);
+    return _async_completion_done;
+}
+
+static long saved_game_forge_io(const char *path, void *buffer, unsigned long size, bool writing,
+    c_synchronized_long *completion, c_synchronized_long *done)
+{
+    if (completion)
+        completion->set(0);
+    if (size != sizeof(s_blffile_map_variant))
+        return -1;
+    s_async_task task;
+    memset(&task, 0, sizeof(task));
+    s_forge_map_io *io = (s_forge_map_io *)&task;
+    csstrnzcpy(io->path, path, sizeof(io->path));
+    io->buffer = buffer;
+    io->size = size;
+    io->writing = writing;
+    io->completion = completion;
+    return async_task_add_ex(_async_priority_blocking_generic, &task, _async_category_saved_games,
+        saved_game_forge_io_callback, done, true);
+}
+#endif
+
 // @address 0x1f80b0 saved_game_files_read
 extern "C" long saved_game_files_read(long catalogue_index, long content_item_index, void *buffer, unsigned long size,
     c_synchronized_long *completion, c_synchronized_long *done)
@@ -2595,6 +2689,10 @@ extern "C" long saved_game_files_read(long catalogue_index, long content_item_in
     char path[264];
     if (((s_content_item *)catalogue)->make_ready_for_access(content_item_index, true)) {
         if (saved_game_files_get_content_item_file_path(catalogue_index, content_item_index, path, 256)) {
+#if !defined(_XBOX) || defined(__clang__)
+            if (content_catalogue_get_game_content_type(catalogue, content_item_index) == _game_content_type_map)
+                return saved_game_forge_io(path, buffer, size, false, completion, done);
+#endif
             result = async_read_entire_file(path, buffer, size, 0, _async_category_saved_games, _async_priority_blocking_generic, completion, done);
         } else {
             content_catalogue_close_item(catalogue, content_item_index, true);
@@ -2612,7 +2710,12 @@ extern "C" long saved_game_files_write_content_item(long catalogue_index, long c
     if (((s_content_item *)catalogue)->make_ready_for_access(content_item_index, true)) {
         if (!saved_game_files_get_content_item_file_path(catalogue_index, content_item_index, path, 256) ||
             !content_catalogue_set_item_metadata(catalogue, content_item_index, &((const s_blffile_saved_game_file *)buffer)->get_metadata()) ||
-            (result = async_write_buffer_to_file(path, buffer, size, 0, 8, (void *)5, completion, done)) == -1) {
+            (result =
+#if !defined(_XBOX) || defined(__clang__)
+                file_type == _saved_game_file_type_map ?
+                saved_game_forge_io(path, (void *)buffer, size, true, completion, (c_synchronized_long *)done) :
+#endif
+                async_write_buffer_to_file(path, buffer, size, 0, 8, (void *)5, completion, done)) == -1) {
             content_catalogue_close_item(catalogue, content_item_index, true);
         }
     }
@@ -2716,6 +2819,18 @@ extern "C" e_async_completion saved_game_files_copy_file_callback(s_saved_game_f
                     success = true;
                     task->state = 2;
                 }
+#if !defined(_XBOX) || defined(__clang__)
+            } else if (task->state == 2 && task->metadata->file_type == _saved_game_file_type_map) {
+                // My Files can copy a native recent map or a loose Xbox map.
+                // The generic chunk copier reads and writes native headers.
+                char source[256], destination[256];
+                file_location_get_full_path(task->source->location, task->source->path, source, sizeof(source));
+                file_location_get_full_path(task->destination->location, task->destination->path, destination, sizeof(destination));
+                success = saved_game_metadata_is_valid(task->metadata) &&
+                    port_forge_rewrite(source, destination, task->metadata) &&
+                    content_catalogue_set_item_metadata(catalogue, task->content_item_index, task->metadata);
+                footer_written = success;
+#endif
             } else if (task->state == 2) {
                 unsigned long open_error;
                 if (::file_create(task->destination) &&

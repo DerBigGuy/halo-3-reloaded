@@ -337,21 +337,21 @@ DWORD XShowMessagesUI(DWORD dwUserIndex) { return show_blade(dwUserIndex, GUIDE_
 
 DWORD XShowMessageComposeUI(DWORD dwUserIndex, const XUID *pXuidRecipients, DWORD cRecipients, LPCWSTR wszText)
 {
-    (void)pXuidRecipients; (void)cRecipients; (void)wszText;
-    return show_blade(dwUserIndex, GUIDE_BLADE_COMPOSE, 0);
+    (void)wszText;
+    return show_blade(dwUserIndex, GUIDE_BLADE_COMPOSE, cRecipients && pXuidRecipients ? pXuidRecipients[0] : 0);
 }
 
-// The custom message compose completes its XOVERLAPPED once the page is shown: nothing can be sent (no Xbox Live
-// message service), which is the page's text.
+// Complete once the friend picker opens. Only user-entered text is sent.
 DWORD XShowCustomMessageComposeUI(DWORD dwUserIndex, const XUID *pXuidRecipients, DWORD cRecipients, DWORD dwFlags,
     LPCWSTR wszTitle, LPCWSTR wszGameMessage, LPCWSTR wszPlayerMessage, const BYTE *pbImage, DWORD cbImage,
     const XMSG_CUSTOMACTION *pCustomActions, DWORD cCustomActions, const BYTE *pbCustomPayload, DWORD cbCustomPayload,
     DWORD dwExpireMinutes, XOVERLAPPED *pOverlapped)
 {
-    (void)pXuidRecipients; (void)cRecipients; (void)dwFlags; (void)wszTitle; (void)wszGameMessage;
+    (void)dwFlags; (void)wszTitle; (void)wszGameMessage;
     (void)wszPlayerMessage; (void)pbImage; (void)cbImage; (void)pCustomActions; (void)cCustomActions;
     (void)pbCustomPayload; (void)cbCustomPayload; (void)dwExpireMinutes;
-    const DWORD result = show_blade(dwUserIndex, GUIDE_BLADE_COMPOSE, 0);
+    const DWORD result = show_blade(dwUserIndex, GUIDE_BLADE_COMPOSE,
+        cRecipients && pXuidRecipients ? pXuidRecipients[0] : 0);
     if (pOverlapped == 0)
         return result;
     complete_overlapped(pOverlapped, result, result == ERROR_SUCCESS ? (DWORD)S_OK : (DWORD)HRESULT_FROM_WIN32(result),

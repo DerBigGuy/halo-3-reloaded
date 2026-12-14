@@ -3,6 +3,7 @@
 // handles and structures are the host's (an Xbox RTL_CRITICAL_SECTION, 28 bytes, holds Win32's 24).
 // Path-taking file calls translate Xbox drive prefixes through storage.c before calling kernel32.
 #include "map_swap.h"
+#include "pc_memory.h"
 #include "storage.h"
 #include "xapi_io.h"
 #include "win32_host.h"
@@ -276,7 +277,7 @@ void *InterlockedFlushSList(void *head) { return host_InterlockedFlushSList(head
 // and is also visible read-only through the cached view (d3d9gpu.h GPU_CONVERT_CPU_TO_CPU_CACHED_READONLY_ADDRESS:
 // 0xC0000000 + physical address), which CPU texture reads use: one pagefile-backed section mapped at both (see
 // kernel_linux.c). Requests for anywhere are plain committed memory (below 4 GB on Win64).
-#define PORT_XBOX_PHYSICAL_WINDOW 0xa0000000ull
+#define PORT_XBOX_PHYSICAL_WINDOW PORT_LOW4G_HOLE_BEGIN
 #define PORT_XBOX_CACHED_READONLY_WINDOW 0xc0000000ull
 #define PORT_PHYSICAL_VIEW_CAPACITY 64
 
@@ -312,9 +313,6 @@ static int port_physical_view_release(void *address)
 // Keep game-visible virtual/physical/heap allocations below 4 GB so 32-bit s_tag_pointer<T> slots and any legacy
 // 32-bit pointer truncations stay valid while Vulkan/D3D12/host allocations freely use full 64-bit space.
 // Skips [0xA0000000, 0xE0000000) which is reserved for the Xbox physical window and its cached read-only alias.
-#define PORT_LOW4G_LO 0x20000000ull
-#define PORT_LOW4G_HOLE_END 0xe0000000ull
-#define PORT_LOW4G_HI 0xf8000000ull
 static port_size port_low4g_cursor = PORT_LOW4G_LO;
 static void *port_low4g_lock;
 
@@ -336,7 +334,6 @@ static port_size port_align_up(port_size value, port_size align)
 // the 2.4 GB window and leaving no room for render targets at higher resolutions. The first allocation here reserves
 // every free 64 KiB-aligned stretch of the window as a guard (MEM_RESERVE, PAGE_NOACCESS) so host allocations go
 // elsewhere; allocations are carved out of guards, and released game memory is guarded again.
-#define PORT_LOW4G_GRANULE 0x10000ull
 #define PORT_LOW4G_GRANULES ((PORT_LOW4G_HI - PORT_LOW4G_LO) / PORT_LOW4G_GRANULE)
 #define PORT_MEM_FREE 0x10000u
 #define PORT_MEM_RESERVE 0x2000u
@@ -347,6 +344,20 @@ static int port_low4g_is_guard(port_size base)
 {
     return base >= PORT_LOW4G_LO && base < PORT_LOW4G_HI && (base & (PORT_LOW4G_GRANULE - 1)) == 0 &&
            port_low4g_guard_len[(base - PORT_LOW4G_LO) / PORT_LOW4G_GRANULE] != 0;
+}
+
+// A reservation can be committed in several pieces and released through
+// either VirtualFree or XPhysicalFree. Keep the full extent and remember
+// whether releasing it must also retire the physical protection entry.
+typedef struct { unsigned physical : 1, pages : 31; } port_low4g_record;
+static port_low4g_record port_low4g_blocks[PORT_LOW4G_GRANULES];
+
+static void port_low4g_record_block(void *base, port_size size, unsigned physical)
+{
+    const port_size a = (port_size)base;
+    if (!port_memory_in_window(a) || size > PORT_LOW4G_HI - a) return;
+    port_low4g_blocks[(a - PORT_LOW4G_LO) / PORT_LOW4G_GRANULE] =
+        (port_low4g_record){physical, (unsigned)(port_align_up(size, 4096) / 4096)};
 }
 
 static port_size port_low4g_guard_end(port_size base)
@@ -494,32 +505,40 @@ static void *port_valloc_low4g(port_size size, port_size align, port_dword type,
 static int port_low4g_release_guarded(void *address)
 {
     const port_size a = (port_size)address;
-    if (!port_low4g_guards_installed || a < PORT_LOW4G_LO || a >= PORT_LOW4G_HI ||
-        (a >= PORT_XBOX_PHYSICAL_WINDOW && a < PORT_LOW4G_HOLE_END))
+    if (!port_memory_in_window(a) || (a & (PORT_LOW4G_GRANULE - 1)))
         return host_VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */) != 0;
-    port_size end = a;
-    for (;;) {
+    // Keep automatic reuse blocked through release and protection cleanup.
+    host_AcquireSRWLockExclusive(&port_low4g_lock);
+    port_low4g_record *slot = &port_low4g_blocks[(a - PORT_LOW4G_LO) / PORT_LOW4G_GRANULE];
+    const port_low4g_record record = *slot;
+    port_size end = a + (port_size)record.pages * 4096;
+    // Keep the existing fallback for untracked host reservations.
+    while (!record.pages && end < PORT_LOW4G_HI) {
         port_memory_info info;
         if (host_VirtualQuery((void *)end, &info, sizeof(info)) != sizeof(info) || info.allocation_base != address ||
             info.state == PORT_MEM_FREE)
             break;
         end = (port_size)info.base + info.region_size;
-        if (end >= PORT_LOW4G_HI)
-            break;
     }
-    if (host_VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */) == 0)
-        return 0;
-    if (end > a) {
-        host_AcquireSRWLockExclusive(&port_low4g_lock);
-        port_low4g_guard_window(a, end);
+    *slot = (port_low4g_record){0};
+    if (host_VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */) == 0) {
+        *slot = record;
         host_ReleaseSRWLockExclusive(&port_low4g_lock);
+        return 0;
     }
+    if (record.physical) port_physical_released(address);
+    if (port_low4g_guards_installed && end > a) {
+        // The allocation can finish partway through its last 64 KiB slot.
+        // Recheck all of that slot and guard only fully free space in it.
+        port_low4g_guard_window(a, port_align_up(end, PORT_LOW4G_GRANULE));
+    }
+    host_ReleaseSRWLockExclusive(&port_low4g_lock);
     return 1;
 }
 
 // Logs a failed allocation of 1 MB or more below 4 GB with its caller's return address (symbolize against the PDB):
 // "port: low4g <tag> <size> @ 0 ra <address>", tag V VirtualAlloc, P XPhysicalAlloc, H RtlAllocateHeap,
-// R port_low4g_reserve_commit.
+// R port_tag_arena_alloc.
 static void port_low4g_note(char tag, port_size size, void *p, void *ra)
 {
     if (p != 0 || size < (1ull << 20))
@@ -538,15 +557,17 @@ static void port_low4g_note(char tag, port_size size, void *p, void *ra)
     port_write_error(line);
 }
 
-void *port_low4g_reserve_commit(port_size size)
+void *port_tag_arena_alloc(port_size size)
 {
     void *p = port_valloc_low4g(size, 0x10000ull, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
     port_low4g_note('R', size, p, __builtin_return_address(0));
+    port_low4g_record_block(p, size, 0);
     return p;
 }
 
-void port_low4g_release(void *base)
+void port_tag_arena_free(void *base, port_size size)
 {
+    (void)size; // MEM_RELEASE requires zero for the entire reservation.
     if (base != 0)
         port_low4g_release_guarded(base);
 }
@@ -556,6 +577,7 @@ void *VirtualAlloc(void *address, port_size size, port_dword type, port_dword pr
     if (address == 0 && (type & 0x2000u /* MEM_RESERVE */) != 0) {
         void *p = port_valloc_low4g(size, 0x10000ull, type, protect);
         port_low4g_note('V', size, p, __builtin_return_address(0));
+        port_low4g_record_block(p, size, 0);
         return p;
     }
     void *p = host_VirtualAlloc(address, size, type, protect);
@@ -569,6 +591,8 @@ void *VirtualAlloc(void *address, port_size size, port_dword type, port_dword pr
         p = port_low4g_claim(a, port_align_up((port_size)address + size - a, 0x1000ull), type, protect, &resume);
         host_ReleaseSRWLockExclusive(&port_low4g_lock);
     }
+    if (p && (type & PORT_MEM_RESERVE) && port_memory_in_window(a))
+        port_low4g_record_block(p, size + ((port_size)address - a), 0);
     return p;
 }
 
@@ -608,13 +632,15 @@ void *RtlAllocateHeap(void *heap, port_dword flags, port_size bytes)
     (void)heap;
     if (bytes == 0)
         bytes = 1;
-    if (bytes > PORT_XBOX_PHYSICAL_WINDOW - PORT_LOW4G_LO - sizeof(port_heap_block))
+    if (bytes > PORT_XBOX_PHYSICAL_WINDOW - PORT_LOW4G_LO - sizeof(port_heap_block)) {
         return 0;
+    }
     port_size total = sizeof(port_heap_block) + bytes;
     if (total > (32u << (PORT_HEAP_CLASSES - 1))) {
         port_size map_sz = port_align_up(total, 0x10000ull);
         void *p = port_valloc_low4g(map_sz, 0x10000ull, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
         port_low4g_note('H', map_sz, p, __builtin_return_address(0));
+        port_low4g_record_block(p, map_sz, 0);
         if (p == 0)
             return 0;
         port_heap_block *b = (port_heap_block *)p;
@@ -635,6 +661,7 @@ void *RtlAllocateHeap(void *heap, port_dword flags, port_size bytes)
         if (port_heap_slab_rem < block_sz) {
             const port_size slab_sz = 2u * 1024u * 1024u;
             void *p = port_valloc_low4g(slab_sz, 0x10000ull, 0x3000, 0x04);
+            port_low4g_record_block(p, slab_sz, 0);
             if (p == 0) {
                 host_ReleaseSRWLockExclusive(&port_heap_lock);
                 return 0;
@@ -690,7 +717,7 @@ void *RtlAllocateHeap(void *heap, port_dword flags, port_size bytes) { return ho
 int RtlFreeHeap(void *heap, port_dword flags, void *memory) { return host_HeapFree(heap, flags, memory) != 0; }
 #endif
 
-void *XPhysicalAlloc(port_size size, port_size address, port_size alignment, port_dword protect)
+void *PORT_MS_ABI XPhysicalAlloc(port_size size, port_size address, port_size alignment, port_dword protect)
 {
     if (address != ~(port_size)0 && (port_dword)address != ~0u) {
         void *where = (void *)(__UINTPTR_TYPE__)(PORT_XBOX_PHYSICAL_WINDOW + (port_dword)address);
@@ -723,6 +750,7 @@ void *XPhysicalAlloc(port_size size, port_size address, port_size alignment, por
     port_size align = alignment > 0x10000ull ? alignment : 0x10000ull;
     void *memory = port_valloc_low4g(size, align, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
     port_low4g_note('P', size, memory, __builtin_return_address(0));
+    port_low4g_record_block(memory, size, 1);
 #else
     (void)alignment;
     void *memory = host_VirtualAlloc(0, size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
@@ -731,16 +759,18 @@ void *XPhysicalAlloc(port_size size, port_size address, port_size alignment, por
         port_physical_allocated(memory, (unsigned long)size, protect);
     return memory;
 }
-void XPhysicalFree(void *address)
+void PORT_MS_ABI XPhysicalFree(void *address)
 {
-    port_physical_released(address);
-    if (!port_physical_view_release(address)) {
-#ifdef _WIN64
-        port_low4g_release_guarded(address);
-#else
-        host_VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */);
-#endif
+    if (port_physical_view_release(address)) {
+        port_physical_released(address);
+        return;
     }
+#ifdef _WIN64
+    port_low4g_release_guarded(address);
+#else
+    if (host_VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */))
+        port_physical_released(address);
+#endif
 }
 // The game also releases XPhysicalAlloc memory with VirtualFree (restricted_memory.cpp): a section view is released
 // as XPhysicalFree releases it; anything else is the host's.

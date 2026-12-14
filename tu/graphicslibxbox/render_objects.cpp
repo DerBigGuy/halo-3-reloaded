@@ -149,7 +149,7 @@
 #include "rasterizer/rasterizer_global_definitions.h"
 #include "game/game_globals.h"
 #if !defined(_XBOX) || defined(__clang__)
-extern "C" void __cdecl port_vk_apply_antialiasing(int x0, int y0, int x1, int y1); // Display > Anti-Aliasing (FXAA / SMAA)
+#include "platform/renderer.h"
 #endif
 #include "rasterizer/rasterizer_state_globals.h"
 #include "render/water_renderer.h"
@@ -2415,7 +2415,7 @@ void c_player_view::render()
 #if !defined(_XBOX) || defined(__clang__)
             // the finished 3D view, before the HUD and text: FXAA / SMAA when Anti-Aliasing asks (off: nothing)
             const rectangle2d &aa_bounds = get_rasterizer_camera()->window_pixel_bounds;
-            port_vk_apply_antialiasing(aa_bounds.x0, aa_bounds.y0, aa_bounds.x1, aa_bounds.y1);
+            port_renderer_apply_antialiasing(aa_bounds.x0, aa_bounds.y0, aa_bounds.x1, aa_bounds.y1);
 #endif
         }
     }

@@ -35,3 +35,32 @@ void port_exit_flush(void)
         flush();
     __atomic_store_n(&g_exit_flush_state, 2, __ATOMIC_RELEASE);
 }
+
+// Window and guide callbacks may hold renderer or UI locks. Only the
+// game thread can stop those workers and retire the current map safely.
+enum { exit_starting, exit_running, exit_requested, exit_draining };
+static int g_game_exit_state;
+
+void PORT_MS_ABI port_game_loop_ready(void)
+{
+    int startup = exit_starting;
+    __atomic_compare_exchange_n(&g_game_exit_state, &startup, exit_running, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+int PORT_MS_ABI port_request_game_exit(void)
+{
+    int running = exit_running;
+    if (__atomic_compare_exchange_n(&g_game_exit_state, &running, exit_requested, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 1;
+    return running != exit_starting;
+}
+
+int PORT_MS_ABI port_begin_game_exit(void)
+{
+    if (__atomic_load_n(&g_game_exit_state, __ATOMIC_ACQUIRE) != exit_requested)
+        return 0;
+    // Single consumer. Save achievements before the game releases profiles.
+    __atomic_store_n(&g_game_exit_state, exit_draining, __ATOMIC_RELEASE);
+    port_exit_flush();
+    return 1;
+}

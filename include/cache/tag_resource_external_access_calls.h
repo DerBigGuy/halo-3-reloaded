@@ -6,7 +6,11 @@ class c_tag_resource_controller_page_table_io_listener;
 struct s_tag_resource_cache_external_access_block_stack;
 struct s_tag_resource_paging_fiber;
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/tag_resource_runtime_access.h"
+#else
 extern "C" void tag_resource_cache_free_block(s_tag_resource_cache_external_access_block_stack *stack, long block_index, void *address);
+#endif
 extern "C" void tag_resource_paging_fiber_dispose(s_tag_resource_paging_fiber *context);
 extern "C" void tag_resource_page_table_dispose_reserved_pages(c_tag_resource_page_table *table);
 extern "C" void tag_resource_page_table_compact_pages(c_tag_resource_page_table *table);

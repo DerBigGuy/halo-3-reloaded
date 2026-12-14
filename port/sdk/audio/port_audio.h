@@ -26,6 +26,11 @@ extern "C" {
 #define PORT_AUDIO_RATE 48000u
 #define PORT_AUDIO_RING_FRAMES 4096u // 85.3 ms: the engine renders at most this far ahead of the device
 
+// Zeroed, host-owned source voice scratch. Never pass these pointers to
+// the game or its effects, or release them through the Xbox heap.
+void *PORT_MS_ABI port_audio_private_alloc(__SIZE_TYPE__ bytes);
+void PORT_MS_ABI port_audio_private_free(void *data);
+
 // 1 when HALO3_NO_AUDIO=1: XAudioInitialize declines, as on a console with audio disabled.
 int PORT_MS_ABI port_audio_disabled(void);
 // Opens the output (idempotent). Returns the channel count frames must have (2 or 6); never fails: without a device

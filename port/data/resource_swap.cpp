@@ -935,6 +935,15 @@ extern "C" int PORT_MS_ABI port_resource_swap_page(const s_port_resource_zone_vi
     return ok;
 }
 
+extern "C" int PORT_MS_ABI port_cache_convert_page(const void *header, const void *tags, unsigned index,
+    void *data, unsigned bytes, enum port_page_order direction)
+{
+    s_port_resource_zone_view view;
+    if (!port_resource_zone_view_init(header, tags, &view))
+        return 0;
+    return port_resource_swap_page(&view, index, data, bytes, direction == port_page_to_host, nullptr);
+}
+
 extern "C" int PORT_MS_ABI port_resource_paged_data_is_host_order(void)
 {
     return g_pages_swapped;
@@ -954,9 +963,12 @@ namespace {
 struct s_host_order_pages {
     uint64_t *slots; // open addressing; 0: empty
     uint32_t capacity, count;
-    volatile long lock;
 };
-s_host_order_pages g_host_order_pages = { NULL, 0, 0, 0 };
+// Only the new map and the incoming relocation window can still own pages.
+// Keep the old hashes readable until that window has been imported in full.
+s_host_order_pages g_host_order_pages = {};
+s_host_order_pages g_relocating_pages = {};
+char g_page_history_lock;
 
 uint64_t page_content_hash(const void *data, uint32_t size)
 {
@@ -977,13 +989,21 @@ uint64_t page_content_hash(const void *data, uint32_t size)
 
 void host_order_lock()
 {
-    while (__atomic_exchange_n(&g_host_order_pages.lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_exchange_n(&g_page_history_lock, 1, __ATOMIC_ACQUIRE) != 0) {
     }
 }
 
 void host_order_unlock()
 {
-    __atomic_store_n(&g_host_order_pages.lock, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_page_history_lock, 0, __ATOMIC_RELEASE);
+}
+
+bool host_order_contains(const s_host_order_pages &set, uint64_t hash)
+{
+    if (!set.capacity) return false;
+    for (uint32_t i = (uint32_t)hash & (set.capacity - 1u); set.slots[i]; i = (i + 1u) & (set.capacity - 1u))
+        if (set.slots[i] == hash) return true;
+    return false;
 }
 
 bool host_order_insert(uint64_t *slots, uint32_t capacity, uint64_t hash)
@@ -996,6 +1016,38 @@ bool host_order_insert(uint64_t *slots, uint32_t capacity, uint64_t hash)
 
 } // namespace
 
+extern "C" void PORT_MS_ABI port_resource_begin_map(void)
+{
+    host_order_lock();
+    uint64_t *expired = g_relocating_pages.slots;
+    g_relocating_pages = g_host_order_pages;
+    g_host_order_pages = {};
+    host_order_unlock();
+    free(expired);
+}
+
+extern "C" void PORT_MS_ABI port_resource_finish_relocation(void)
+{
+    host_order_lock();
+    uint64_t *expired = g_relocating_pages.slots;
+    g_relocating_pages = {};
+    host_order_unlock();
+    free(expired);
+}
+
+// Called after all map workers have drained. There is no next relocation.
+extern "C" void PORT_MS_ABI port_resource_dispose_page_history(void)
+{
+    host_order_lock();
+    uint64_t *current = g_host_order_pages.slots;
+    uint64_t *previous = g_relocating_pages.slots;
+    g_host_order_pages = {};
+    g_relocating_pages = {};
+    host_order_unlock();
+    free(current);
+    free(previous);
+}
+
 extern "C" void port_resource_page_mark_host_order(const void *page_data, uint32_t page_size)
 {
     if (!page_data || page_size == 0) return;
@@ -1003,6 +1055,7 @@ extern "C" void port_resource_page_mark_host_order(const void *page_data, uint32
     host_order_lock();
     s_host_order_pages &set = g_host_order_pages;
     if ((set.count + 1u) * 2u > set.capacity) {
+        if (host_order_contains(set, hash)) { host_order_unlock(); return; }
         const uint32_t capacity = set.capacity ? set.capacity * 2u : 4096u;
         uint64_t *slots = (uint64_t *)calloc(capacity, sizeof(uint64_t));
         if (!slots) { host_order_unlock(); return; }
@@ -1021,12 +1074,7 @@ extern "C" int PORT_MS_ABI port_resource_page_is_host_order(const void *page_dat
     if (!page_data || page_size == 0) return 0;
     const uint64_t hash = page_content_hash(page_data, page_size);
     host_order_lock();
-    const s_host_order_pages &set = g_host_order_pages;
-    int found = 0;
-    if (set.capacity) {
-        for (uint32_t i = (uint32_t)hash & (set.capacity - 1u); set.slots[i] != 0; i = (i + 1u) & (set.capacity - 1u))
-            if (set.slots[i] == hash) { found = 1; break; }
-    }
+    const bool found = host_order_contains(g_host_order_pages, hash) || host_order_contains(g_relocating_pages, hash);
     host_order_unlock();
     return found;
 }

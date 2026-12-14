@@ -331,6 +331,27 @@ static __forceinline void cache_files_dispose_all_tags(s_cache_file_tags_header 
         } while (tag_index < header->interop_fixup_count);
     }
 }
+#if !defined(_XBOX) || defined(__clang__)
+// The physical stage owns the tag bytes. Drop all published aliases before
+// releasing auxiliary storage, including on a load that never reached fixup.
+static void cache_files_release_tag_storage()
+{
+    const void *owner = g_cache_file_globals.tag_cache_base_address;
+    g_cache_file_globals.tags_loaded = false;
+    g_cache_file_globals.tags_header = 0;
+    g_cache_file_globals.tag_cache_base_address = 0;
+    global_tag_instances = 0;
+    global_scenario_index = -1;
+    global_scenario_game_globals_index = -1;
+    global_scenario = 0;
+    global_game_globals = 0;
+    s_exposed_variable::get_global_array()[1].data = 0;
+    s_exposed_variable::get_global_array()[1].identifier = 0;
+    g_exposed_variable_list = 0;
+    port_cache_release_tags(owner);
+}
+#endif
+
 // @address 0x1b1798 scenario_tags_unload
 extern "C" void scenario_tags_unload(void)
 {
@@ -341,8 +362,14 @@ extern "C" void scenario_tags_unload(void)
     }
     cache_file_reset_security_globals();
     g_cache_file_globals.tags_loaded = false;
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_cache_file_globals.tags_header)
+        cache_files_dispose_all_tags(g_cache_file_globals.tags_header);
+    cache_files_release_tag_storage();
+#else
     cache_files_dispose_all_tags(g_cache_file_globals.tags_header);
     g_cache_file_globals.tag_cache_base_address = 0;
+#endif
     memset(&g_cache_file_globals.header, 0, sizeof(g_cache_file_globals.header));
     g_cache_file_globals.tags_header = 0;
 }
@@ -551,7 +578,13 @@ bool cache_file_blocking_read(long file, long offset, long size, void *destinati
     c_synchronized_long done(0);
     c_synchronized_long size_read(0);
     bool success = false;
+#if !defined(_XBOX) || defined(__clang__)
+    // A missing section or rejected submission has no worker to signal done.
+    if (cached_map_file_read_header(file, offset, size, destination, &size_read, &done, 2, 9) == -1)
+        return false;
+#else
     cached_map_file_read_header(file, offset, size, destination, &size_read, &done, 2, 9);
+#endif
     cache_files_async_yield_until_done(&done, false, true, 1, 0);
     if (size_read.peek() == size)
         success = true;
@@ -818,6 +851,28 @@ static void scenario_tags_apply_sound_fixes(long game_globals_index, long scenar
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+static bool cache_files_has_definition(const s_cache_file_tags_header *header, long index)
+{
+    return index != -1 && (unsigned short)index < header->instance_count &&
+        tag_header_get_instances(header)[(unsigned short)index].definition != 0;
+}
+
+// These references are used immediately after publication. A failed lookup
+// must take the ordinary load rollback path before any of them are exposed.
+static bool cache_files_has_scenario_globals(const s_cache_file_tags_header *header)
+{
+    if (header->global_tag_count <= 0 || !header->global_tags)
+        return false;
+    long game_index = cache_file_get_global_tag_index('matg');
+    if (!cache_files_has_definition(header, cache_file_get_global_tag_index('scnr')) ||
+        !cache_files_has_definition(header, game_index))
+        return false;
+    const s_game_globals *globals = (const s_game_globals *)tag_header_get_instances(header)[(unsigned short)game_index].definition;
+    return cache_files_has_definition(header, globals->rasterizer_globals_ref.index);
+}
+#endif
+
 // @address 0x1b1140 ?scenario_tags_load@@YA_NPBD@Z
 bool scenario_tags_load(const char *scenario_path)
 {
@@ -833,7 +888,10 @@ bool scenario_tags_load(const char *scenario_path)
             g_cache_file_globals.tag_cache_base_address = _physical_memory_malloc((memory_stage)5, (const char *)0,
                 cache_file_globals_get_header()->total_tags_size, 4, (const char *)0, -1);
             success = g_cache_file_globals.tag_cache_base_address != 0;
-            XPhysicalProtect(g_cache_file_globals.tag_cache_base_address, cache_file_globals_get_header()->total_tags_size, 4);
+#if !defined(_XBOX) || defined(__clang__)
+            if (success)
+#endif
+                XPhysicalProtect(g_cache_file_globals.tag_cache_base_address, cache_file_globals_get_header()->total_tags_size, 4);
             if (success)
             {
                 loading_basic_progress_phase_begin(1, (unsigned int)cache_file_round_up_read_size(cache_file_globals_get_header()->total_tags_size));
@@ -930,6 +988,10 @@ bool scenario_tags_load(const char *scenario_path)
 #endif
                 if (success)
                     g_cache_file_globals.tags_header = tags_header;
+#if !defined(_XBOX) || defined(__clang__)
+                if (success)
+                    success = cache_files_has_scenario_globals(tags_header);
+#endif
             }
             if (success)
             {
@@ -958,9 +1020,16 @@ bool scenario_tags_load(const char *scenario_path)
 #endif
         if (file_opened)
             global_preferences_invalidate_maps();
+#if !defined(_XBOX) || defined(__clang__)
+        cache_file_close();
+        cache_file_reset_security_globals();
+        cache_files_release_tag_storage();
+        memset(&g_cache_file_globals.header, 0, sizeof(g_cache_file_globals.header));
+#else
         if (g_cache_file_globals.tag_cache_base_address != 0)
             g_cache_file_globals.tag_cache_base_address = 0;
         cache_file_close();
+#endif
     }
     global_scenario_index = scenario_index;
     if (scenario_index != -1)

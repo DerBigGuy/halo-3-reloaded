@@ -1,8 +1,7 @@
 // port/sdk/xam: the Guide (guide.c), the console's system UI over the title (the Xbox Guide; the player sees "Guide"):
 // the Guide button's menu (profiles and guests, achievements, friends and friend requests, messages and game invites,
-// recent players, lobby codes, sign out) and the pages titles open through XShow* calls (sign-in panes, message boxes, the device selector,
-// achievements, friends, game invites, gamercards, player review, ...). Game invites and lobby codes are
-// port/sdk/online/invite.h's; the host clipboard they use is clipboard.h.
+// party chat, recent players, help and sign out) and the pages titles open through XShow* calls.
+// Game invites use online/invite.h. Party voice and friend messages use online/live_social.h.
 //
 // One guide dialog shows at a time, the virtual keyboard included (xam_ui.h): opening one posts XN_SYS_UI (1) and
 // closing it XN_SYS_UI (0), and while it shows the title reads every controller as idle (xam.c). It is operated two ways
@@ -57,7 +56,7 @@ extern "C" {
 #define GUIDE_DEVICES 4
 #define GUIDE_TEXT 1024     // UTF-8 bytes of a message box's text, NUL included
 #define GUIDE_LABEL 64      // UTF-8 bytes of a title, button, item or detail, NUL included
-#define GUIDE_FIELD 192     // UTF-8 bytes of a text field (a gamertag, a lobby code), NUL included
+#define GUIDE_FIELD 192     // UTF-8 bytes of a text field (a gamertag or message), NUL included
 #define GUIDE_TABS 5        // the blades LB / RB switch between at most
 
 // What a request opens.
@@ -81,6 +80,8 @@ enum guide_blade {
     GUIDE_BLADE_FRIEND_REQUEST, // XShowFriendRequestUI
     GUIDE_BLADE_GAMERCARD,      // XShowGamerCardUI
     GUIDE_BLADE_REVIEW,         // XShowPlayerReviewUI
+    GUIDE_BLADE_PARTY,
+    GUIDE_BLADE_PARTY_PICK,
     GUIDE_BLADE_COUNT
 };
 
@@ -93,13 +94,17 @@ enum guide_page {
     GUIDE_PAGE_MESSAGE_BOX,
     GUIDE_PAGE_DEVICES,
     GUIDE_PAGE_BLADE,
-    GUIDE_PAGE_LOBBY_CODE, // the lobby's code
-    GUIDE_PAGE_JOIN_CODE,  // a lobby code to join
     GUIDE_PAGE_INVITE,     // a game invite received
     GUIDE_PAGE_FRIEND,     // a Live friend, or a player with a friend request waiting either way
     GUIDE_PAGE_CATEGORY,   // Settings subpage
     GUIDE_PAGE_KEYBOARD,   // XShowKeyboardUI: in-game virtual keyboard
     GUIDE_PAGE_ADD_FRIEND, // a gamertag to send a friend request to
+    GUIDE_PAGE_HELP,
+    GUIDE_PAGE_HELP_TOPIC,
+    GUIDE_PAGE_WRITE,
+    GUIDE_PAGE_LETTER,
+    GUIDE_PAGE_OFFER,
+    GUIDE_PAGE_MEMBER,
 };
 
 enum guide_item_id {
@@ -120,11 +125,7 @@ enum guide_item_id {
     GUIDE_ITEM_BUTTON,     // arg: button index
     GUIDE_ITEM_DEVICE,     // arg: device index
     GUIDE_ITEM_REVIEW,     // arg: k_review_choices index
-    GUIDE_ITEM_LOBBY_CODE, // the lobby code page
-    GUIDE_ITEM_JOIN_CODE,  // the join code page
-    GUIDE_ITEM_COPY,       // the lobby code to the clipboard again
     GUIDE_ITEM_PASTE,      // the clipboard into the field
-    GUIDE_ITEM_JOIN,       // the field's code accepted
     GUIDE_ITEM_INVITE,     // arg: an inbox index (port_invite_inbox, newest first)
     GUIDE_ITEM_ACCEPT,     // the invite page's invite accepted
     GUIDE_ITEM_DECLINE,    // ... declined
@@ -142,6 +143,24 @@ enum guide_item_id {
     GUIDE_ITEM_FRIEND_ACCEPT,   // the friend page's friend request accepted
     GUIDE_ITEM_FRIEND_DECLINE,  // ... declined
     GUIDE_ITEM_FRIEND_REMOVE,   // the friend page's friend removed, or the request sent to them taken back
+    GUIDE_ITEM_HELP,
+    GUIDE_ITEM_HELP_TOPIC,
+    GUIDE_ITEM_RECENT,
+    GUIDE_ITEM_WRITE,
+    GUIDE_ITEM_SEND,
+    GUIDE_ITEM_LETTER,
+    GUIDE_ITEM_DELETE,
+    GUIDE_ITEM_PARTY_CREATE,
+    GUIDE_ITEM_PARTY_INVITE,
+    GUIDE_ITEM_PARTY_LEAVE,
+    GUIDE_ITEM_PARTY_CHANNEL,
+    GUIDE_ITEM_PARTY_MIC,
+    GUIDE_ITEM_OFFER,
+    GUIDE_ITEM_OFFER_ACCEPT,
+    GUIDE_ITEM_OFFER_DECLINE,
+    GUIDE_ITEM_MEMBER,
+    GUIDE_ITEM_MEMBER_MUTE,
+    GUIDE_ITEM_MEMBER_KICK,
 };
 
 // How a request ended (guide_request::done).
@@ -269,7 +288,7 @@ typedef struct guide_view_pane {
     guide_view_item items[GUIDE_ITEMS];
     int item_count, selected;   // selected: -1 none
     int has_field, focused;
-    int field_readonly;         // the field shows text to read (a lobby code, '\n' between its lines), not to type
+    int field_readonly;         // multi-line read-only field
     int page, page_arg;         // guide_page and the blade or category index
     int depth;                  // pages over the request's first: 0 when going back closes the guide
     // LB / RB (Shift+Tab / Tab) switch the page between these (the blades the menu leads to that it can open now, in

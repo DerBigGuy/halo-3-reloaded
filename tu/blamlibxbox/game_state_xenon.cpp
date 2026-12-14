@@ -163,13 +163,14 @@ bool game_state_read_from_file(long file_index)
         _async_priority_blocking_below_sound, &bytes_read, &done);
     async_block_until_done(&done, simple_yield_function, false, false, 0, 0);
 #if !defined(_XBOX) || defined(__clang__)
+    if (bytes_read.peek() != sizeof(file->buffer))
+        return false;
+    // Direct opens and cached-file scans share this read. Convert a disk
+    // header once, even when the SDK already supplied host-order fields.
+    if (memcmp(file->buffer, "head", 4) == 0 && memcmp(&file->header.footer_signature, "foot", 4) == 0)
+        cache_file_header_to_host(&file->header);
     if (port_config_modded_maps())
     {
-        if (bytes_read.peek() != sizeof(file->buffer))
-            return false;
-        // The normal copy path swaps the disk header before verifying it.
-        // A direct load reads into the session slot itself.
-        cache_file_header_to_host(&file->header);
         s_file_handle handle = { file->file_handle };
         c_synchronized_long size_done(0);
         unsigned long length = 0;

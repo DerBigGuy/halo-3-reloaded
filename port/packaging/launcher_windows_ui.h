@@ -464,6 +464,14 @@ static void ui_layout(void) {
                    L"Start the game straight away next time. Hold Shift while starting to see this screen again.");
     }
 
+    // Offer a separate launcher upgrade below the title, leaving game updates at the right.
+    if (g_ui.can_update && g_cfg.do_update >= 0 && screen != SCREEN_NOTES) {
+        const wchar_t *offer = L"Upgrade to Halo Reloaded";
+        double half = (text_width(g_ui.font_small, offer) + 44) / 2;
+        add_widget(IDC_BTN_RELOADED, WIDGET_BUTTON, UI_W / 2 - half, 92, UI_W / 2 + half, 127, offer,
+                   L"Use one launcher for Halo 3 and ODST. Your games, profiles and saves stay in place.");
+    }
+
     // The top row, left. Under the gamertag is "Change"; while a gamertag is being typed, the field and "Done".
     const wchar_t *change = g_ui.editing_name ? L"Done" : L"Change";
     if (g_ui.editing_name)
@@ -738,6 +746,7 @@ static void ui_render(void) {
             draw_text(dc, g_ui.font_card, COL_LABEL, percent, 400, 365, UI_W - 400, 401, DT_CENTER);
             draw_text(dc, g_ui.font_text, COL_TEXT,
                       repair_mode ? L"Repair keeps your saves and settings. This can take a few minutes." :
+                      g_ui.upgrade_reloaded ? L"Halo Reloaded will open when the upgrade is complete." :
                       g_ui.updating == UPDATE_INSTALLING ? L"Nearly there. Halo 3 restarts by itself in a moment." :
                       g_ui.updating ? L"Halo 3 Reloaded restarts by itself when the update is in place." :
                       g_ui.publishing ? L"Nearly there. Saving the game files." :
@@ -954,12 +963,13 @@ static DWORD WINAPI update_install_proc(LPVOID param) {
 }
 
 static void start_update_install(void) {
-    if (g_ui.busy || (!repair_mode && !g_ui.update_version[0])) return;
+    if (g_ui.busy || (!g_ui.upgrade_reloaded && !repair_mode && !g_ui.update_version[0])) return;
     end_name_edit(0);
     ZeroMemory(&install_result, sizeof(install_result));
     wchar_t name[64], stage[128];
     format_wide(name, 64, L"Local\\Halo3UpdateCancel-%lu", GetCurrentProcessId());
-    if (repair_mode) wcscpy(stage, L"Repair game files");
+    if (g_ui.upgrade_reloaded) wcscpy(stage, L"Upgrading to Halo Reloaded");
+    else if (repair_mode) wcscpy(stage, L"Repair game files");
     else format_wide(stage, 128, L"Updating to %ls", g_ui.update_version);
     g_ui.update_cancel = CreateEventW(NULL, TRUE, FALSE, name);
     g_ui.notes_open = 0;
@@ -973,6 +983,7 @@ static void start_update_install(void) {
         g_ui.update_cancel = NULL;
         g_ui.busy = 0;
         g_ui.updating = UPDATE_IDLE;
+        g_ui.upgrade_reloaded = 0;
         ui_set_status(0, 0, L"", repair_mode ? L"The repair could not start." : L"The update could not start.");
         repair_mode = REPAIR_NONE;
         ui_refresh();
@@ -1268,6 +1279,21 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             else if (g_cfg.profile_count > 1) show_profile_menu(hwnd);
             else begin_name_edit();
             return 0;
+        case IDC_BTN_RELOADED:
+            if (g_ui.update_check || repair_mode || g_ui.switching) {
+                ui_set_status(-1, 0, L"", L"Wait for the current update check to finish, then try again.");
+                return 0;
+            }
+            if (g_ui.editing_name && !end_name_edit(1)) return 0;
+            if (MessageBoxW(hwnd,
+                L"Install or open Halo Reloaded for this user and link existing Halo 3 and ODST installations?\n\n"
+                L"Profiles, settings and saves stay in place. The new launcher updates itself automatically. "
+                L"You can turn this off in its menu.",
+                L"Upgrade to Halo Reloaded", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                g_ui.upgrade_reloaded = 1;
+                start_update_install();
+            }
+            return 0;
         case IDC_LNK_UPDATE:
             start_update_check(1);
             return 0;
@@ -1417,6 +1443,18 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         g_ui.updating = UPDATE_IDLE;
         if (g_ui.update_cancel) CloseHandle(g_ui.update_cancel);
         g_ui.update_cancel = NULL;
+        if (g_ui.upgrade_reloaded) {
+            g_ui.upgrade_reloaded = 0;
+            if (wp == 23) {
+                g_ui.launch_after_ui = 0;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                ui_set_status(0, wp != 14, L"", wp == 14 ? L"Upgrade cancelled." :
+                    L"Upgrade unavailable. Close Halo Reloaded, check your connection and try again.");
+                ui_refresh();
+            }
+            return 0;
+        }
         if (repair_mode) {
             health_programs_done((int)wp);
             if (wp == 10 || wp == 21) {

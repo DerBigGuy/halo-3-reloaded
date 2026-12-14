@@ -47,6 +47,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define IDC_LNK_PROFILE   1009
 #define IDC_CHK_SKIP      1010
 #define IDC_LNK_UPDATE    1011
+#define IDC_BTN_RELOADED  1024
 #define IDC_STATUS_GAME   1012
 #define IDC_BTN_UPDATE    1013
 #define IDC_LNK_NOTES     1014
@@ -153,6 +154,7 @@ typedef struct {
     int      notes_open;  // those notes are on screen
     int      notes_scroll; // how far down they are scrolled, in pixels
     volatile int updating; // it is being installed now: one of UPDATE_*
+    int upgrade_reloaded;  // explicit handoff, never an automatic game update
     HANDLE   update_cancel; // set to ask the updater to stop
     int      switching;    // another version was chosen: what the look for it finds is installed at once
     int      look_again;   // a version was chosen while a look was under way: look again when it is over
@@ -1863,6 +1865,11 @@ static int run_update_script(int force, int report, int check_only, const wchar_
     if (force) argv[n++] = L"-Force";
     if (report) argv[n++] = L"-Report";
     if (check_only) argv[n++] = L"-CheckOnly";
+    if (report && !check_only && !repair_script && g_ui.upgrade_reloaded) {
+        argv[n++] = L"-UpgradeReloaded";
+        argv[n++] = L"-GameData";
+        argv[n++] = g_cfg.data_dir;
+    }
     if (repair_script) argv[n++] = L"-Repair";
     if (follows_beta()) {
         argv[n++] = L"-Channel";

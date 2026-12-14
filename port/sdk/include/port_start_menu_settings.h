@@ -43,7 +43,6 @@ PORT_MS_ABI int port_settings_row_count(int category);
 PORT_MS_ABI void port_settings_prepare(int category);
 PORT_MS_ABI int port_settings_read(int category, int index, int focused, int slot, int capturing, port_settings_row *row);
 PORT_MS_ABI int port_settings_change(int category, int index, int step);
-PORT_MS_ABI int port_settings_bind(int action, int slot, int code);
 PORT_MS_ABI void port_settings_listen(int owner);
 PORT_MS_ABI void port_settings_cancel(int owner);
 PORT_MS_ABI int port_settings_take_key(int owner);
@@ -63,13 +62,6 @@ PORT_MS_ABI const char *port_settings_action_label(int action);
 PORT_MS_ABI int port_settings_action_fixed(int action);
 // Two codes name the same input (equal, or the wheel and one of its directions).
 PORT_MS_ABI int port_settings_codes_overlap(int a, int b);
-// Moves everything input `from` presses onto input `to` (Delete: unbinds them). Returns the bindings changed, 0 when
-// none could be (nothing on `from`, a fixed action), -1 when `to` is reserved (Escape).
-PORT_MS_ABI int port_settings_rebind_input(int from, int to);
-// An input no binding can take: Escape (the pause menu, and what cancels a capture).
-PORT_MS_ABI int port_settings_input_fixed(int code);
-// Binds an action that has no input to input `to` (its primary). Returns 1, 0 when it cannot, -1 when `to` is reserved.
-PORT_MS_ABI int port_settings_bind_action(int action, int to);
 
 #ifdef __cplusplus
 }

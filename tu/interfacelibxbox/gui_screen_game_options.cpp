@@ -72,6 +72,9 @@ class c_gui_selected_item;
 #include "interface/gui_widget.h"
 #include "interface/c_gui_group_widget.h"
 #include "saved_games/saved_game_variant_file_types.h"
+#ifdef HALO3_64BIT
+#include "saved_games/saved_game_files_blf_variant.h"
+#endif
 #include "interface/gui_screen_pregame_lobby_mapeditor_types.h"
 #include "multithreading/synchronized_value.h"
 #include "saved_games/saved_game_file_types.h"
@@ -91,6 +94,38 @@ class c_gui_selected_item;
 #include <string.h>
 #include "networking/session/network_session_interface_types.h"
 #include "cseries/language.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/custom_game_bots.h"
+#include "interface/gui_game_mode_types.h"
+
+static __forceinline bool gui_screen_game_options_can_edit();
+
+static bool show_bot_count(long category)
+{
+    return custom_game_bots::root(category) &&
+        network_life_cycle_squad_session_get_ui_game_mode() == _gui_game_mode_multiplayer &&
+        gui_screen_game_options_can_edit();
+}
+
+bool c_gui_screen_game_options::get_string_by_string_id(long id, c_static_wchar_string<1024> *text)
+{
+    if (id == custom_game_bots::name)
+        text->set(L"Bot Count");
+    else if (id == custom_game_bots::description)
+        text->set(port_config_custom_bots_locked() ? L"Bot count is set by the launch environment." :
+            L"Add bots to this lobby. Human players take priority in the 16 available slots.");
+    else if (id >= custom_game_bots::choice && id < custom_game_bots::choice + custom_game_bots::count)
+    {
+        if (id == custom_game_bots::choice)
+            text->set(L"Off");
+        else
+            text->print(L"%ld", id - custom_game_bots::choice);
+    }
+    else
+        return c_gui_screen_widget::get_string_by_string_id(id, text);
+    return true;
+}
+#endif
 // @address 0x49a518 ??0c_load_screen_message@@QAA@JW4e_controller_index@@W4e_window_index@@J@Z
 // @address 0x49d848 ?get_render_window@c_gui_screen_widget@@QAA?AW4e_window_index@@XZ
 // @address 0x4a3180 ?get_child_widget@c_gui_widget@@QAAPAV1@W4e_gui_widget_type@@J@Z
@@ -187,6 +222,15 @@ static __forceinline const s_text_value_pair *gui_screen_game_options_text_value
 // @address 0x4eb678 ?get_integer_value@c_game_options_parameter_datasource@@UAA_NJJPAJ@Z
 bool c_game_options_parameter_datasource::get_integer_value(long index, long value_name, long *value)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (m_parameter == custom_game_bots::parameter)
+    {
+        if (value_name != _game_options_string_value || (unsigned long)index >= custom_game_bots::count)
+            return false;
+        *value = index;
+        return true;
+    }
+#endif
     bool result = false;
     if (value_name == _game_options_string_value)
     {
@@ -204,6 +248,20 @@ bool c_game_options_parameter_datasource::get_integer_value(long index, long val
 // @address 0x4eb6e8 ?get_string_id_value@c_game_options_parameter_datasource@@UAA_NJJPAJ@Z
 bool c_game_options_parameter_datasource::get_string_id_value(long index, long value_name, long *value)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (m_parameter == custom_game_bots::parameter)
+    {
+        if ((unsigned long)index >= custom_game_bots::count)
+            return false;
+        if (value_name == _game_options_string_description)
+            *value = custom_game_bots::description;
+        else if (value_name == _game_options_string_name || value_name == _game_options_string_value)
+            *value = custom_game_bots::choice + index;
+        else
+            return false;
+        return true;
+    }
+#endif
     const s_text_value_pair *pair = text_value_pair_try_and_get(index);
     bool result = false;
     if (pair)
@@ -232,6 +290,10 @@ bool c_game_options_parameter_datasource::get_string_id_value(long index, long v
 
 long c_game_options_parameter_datasource::get_current_item_count_internal(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (m_parameter == custom_game_bots::parameter)
+        return custom_game_bots::count;
+#endif
     long count;
     const s_text_value_pair_definition *definition = text_value_pair_definition_try_and_get(m_parameter);
     if (definition)
@@ -270,6 +332,18 @@ bool c_game_options_category_datasource::get_string_id_value(long index, long va
 {
     const s_variant_setting_edit_reference *reference = (m_category >= 0 && m_category < 217)
         ? gui_screen_game_options_variant_setting_edit_reference_try_and_get(m_category) : 0;
+#if !defined(_XBOX) || defined(__clang__)
+    if (reference && index == reference->options.count && show_bot_count(m_category))
+    {
+        switch (value_name)
+        {
+        case _game_options_string_name: *value = custom_game_bots::name; return true;
+        case _game_options_string_description: *value = custom_game_bots::description; return true;
+        case _game_options_string_value: *value = custom_game_bots::choice + port_config_custom_bots(); return true;
+        default: return false;
+        }
+    }
+#endif
     bool result = false;
     if (reference && index >= 0 && index < reference->options.count)
     {
@@ -359,6 +433,17 @@ bool c_game_options_category_datasource::get_element(long index, void *element, 
 {
     const s_variant_setting_edit_reference *reference =
         (m_category >= 0 && m_category < 217) ? gui_screen_game_options_variant_setting_edit_reference_try_and_get(m_category) : 0;
+#if !defined(_XBOX) || defined(__clang__)
+    if (element && element_size == sizeof(s_variant_setting_option) && reference &&
+        index == reference->options.count && show_bot_count(m_category))
+    {
+        s_variant_setting_option *bot = (s_variant_setting_option *)element;
+        memset(bot, 0, sizeof(*bot));
+        bot->category.index = bot->template_category.index = bot->parameter.index = NONE;
+        bot->name = custom_game_bots::name;
+        return true;
+    }
+#endif
     bool result;
     if (element && element_size == sizeof(s_variant_setting_option) && reference && index >= 0 && index < reference->options.count)
     {
@@ -381,6 +466,10 @@ long c_game_options_category_datasource::get_current_item_count_internal(void)
         count = reference->options.count;
     else
         count = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    if (reference && show_bot_count(m_category))
+        ++count;
+#endif
     return count;
 }
 
@@ -537,7 +626,29 @@ void c_gui_screen_game_options::initialize_datasource(void)
             for (long index = 0; index < count; index++)
             {
                 s_variant_setting_option element;
+#if !defined(_XBOX) || defined(__clang__)
+                if (!datasource->get_element(index, &element, sizeof(element)))
+                    continue;
+                if (element.name == custom_game_bots::name)
+                {
+                    void *storage = user_interface_malloc_tracked(sizeof(c_game_options_parameter_datasource), 0, 0);
+                    if (storage)
+                    {
+                        c_gui_data *bots = new (storage) c_game_options_parameter_datasource(
+                            (e_game_variant_parameter)custom_game_bots::parameter);
+                        if (bots->initialize(custom_game_bots::name))
+                            add_datasource(bots);
+                        else
+                        {
+                            bots->~c_gui_data();
+                            user_interface_free(bots);
+                        }
+                    }
+                    continue;
+                }
+#else
                 datasource->get_element(index, &element, 60);
+#endif
                 if (element.category.index == -1 && element.template_category.index == -1)
                 {
                     if (element.parameter.index != -1)
@@ -794,7 +905,11 @@ void c_gui_screen_game_options::setup_game_variant_for_write(
     saved_game_files_initialize_metadata((s_saved_game_item_metadata_record *)&blf->get_metadata(), controller,
         game_engine_index_to_saved_game_file_type((e_game_engine_type)engine_type), name, description, identifier, 956);
     blf->get_metadata().game_engine_type = engine_type;
+#ifdef HALO3_64BIT
+    game_variant_encode_blf(&blf->game_variant.game_variant, variant);
+#else
     game_variant_set_from(&blf->game_variant.game_variant, variant);
+#endif
 }
 
 // @address 0x4ede98 gui_screen_game_options_can_back_out
@@ -1370,6 +1485,10 @@ void c_gui_screen_game_options::propagate_changes_from_newly_created_game_varian
 
 static __forceinline bool gui_screen_game_options_user_is_editing_setting(const c_gui_screen_game_options *screen)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (screen->m_editing_parameter == custom_game_bots::parameter)
+        return true;
+#endif
     return screen->m_editing_parameter >= 0 && screen->m_editing_parameter < 0x26d;
 }
 
@@ -1549,6 +1668,22 @@ bool c_gui_screen_game_options::handle_list_item_chosen(
             s_variant_setting_option option;
             if (data->get_element(element_handle, &option, sizeof(option)))
             {
+#if !defined(_XBOX) || defined(__clang__)
+                if (option.name == custom_game_bots::name)
+                {
+                    c_gui_list_widget *list = gui_widget_get_parent_list_widget(item);
+                    if (list && gui_screen_game_options_can_edit() && !port_config_custom_bots_locked() &&
+                        list->invoke_submenu(_game_options_string_spinner, custom_game_bots::name, false))
+                    {
+                        m_editing_parameter = custom_game_bots::parameter;
+                        c_gui_list_widget *spinner = item->get_child_list_widget(_game_options_string_spinner);
+                        if (spinner)
+                            spinner->set_focused_element_handle(port_config_custom_bots(), false);
+                        handled = true;
+                    }
+                    break;
+                }
+#endif
                 if (option.template_category.index != -1)
                 {
                     const s_game_variant_option_tag *definition = option.template_category.index != NONE
@@ -1657,6 +1792,14 @@ bool c_gui_screen_game_options::handle_list_item_chosen(
                 focused_item ? (c_gui_list_widget *)gui_widget_get_parent_list_widget((c_gui_widget *)focused_item) : 0;
             c_gui_data *datasource = parent_list ? parent_list->get_data() : 0;
             long handle = focused_item ? focused_item->get_element_handle() : -1;
+#if !defined(_XBOX) || defined(__clang__)
+            if (m_editing_parameter == custom_game_bots::parameter)
+            {
+                if (datasource && show_bot_count(gui_screen_game_options_get_interface_setting(this)))
+                    port_config_set_custom_bots(handle);
+            }
+            else
+#endif
             if (datasource)
             {
                 long template_setting = gui_screen_game_options_get_template_setting(this);

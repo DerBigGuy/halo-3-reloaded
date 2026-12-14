@@ -999,6 +999,9 @@ bool handle_pointer(c_gui_screen_widget *screen, e_window_index window, const po
 {
     if (port_settings_listening(screen->get_screen_index()))
         return true;
+    if ((event.action == port_ui_mouse_up || event.action == port_ui_mouse_down) &&
+        controls_map_scroll(event.action == port_ui_mouse_up ? -1 : 1))
+        return true;
     if (event.action == port_ui_mouse_back) {
         controller_event(_event_type_button_press, _controller_component_button_b);
         return true;

@@ -156,8 +156,18 @@ void sound_cache_flush_all_sound_guaranteed(void)
         while (xbox_sound_cache_sound_locked(iterator.iterator.index)) {
             async_idle();
             get_geometry_runtime_manager()->update_bulk_reader();
+#if !defined(_XBOX) || defined(__clang__)
+            // The timeout can release audio references, but the host still owns
+            // the buffer and embedded marker until we consume its I/O packet.
+            if (GetTickCount() - start_time >= 5000) {
+                if (sound->io_marker.request_completed())
+                    break;
+                Sleep(1);
+            }
+#else
             if (GetTickCount() - start_time >= 5000)
                 break;
+#endif
         }
         xbox_sound_cache_sound_delete(sound->sound);
     }

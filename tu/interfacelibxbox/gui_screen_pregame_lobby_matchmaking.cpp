@@ -152,7 +152,11 @@ c_gui_bitmap_widget *c_gui_screen_pregame_lobby_matchmaking::create_bitmap_widge
 void c_gui_screen_pregame_lobby_matchmaking::initialize()
 {
     c_gui_screen_pregame_lobby::initialize();
+#if !defined(_XBOX) || defined(__clang__)
+    set_initial_focus_by_name(_pregame_lobby_string_lobby_list, _pregame_lobby_string_name, _pregame_lobby_string_start_game);
+#else
     set_initial_focus(_pregame_lobby_string_lobby_list, 3);
+#endif
     add_game_tag_parser(new (0, 0, _ui_allocation_marker_dummy)
             c_magic_string_game_tag_parser(L"<lobby-matchmaking-hopper", this, parse_xml_lobby_matchmaking_hopper));
     add_game_tag_parser(new (0, 0, _ui_allocation_marker_dummy)

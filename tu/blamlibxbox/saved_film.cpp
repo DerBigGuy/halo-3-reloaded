@@ -215,9 +215,11 @@ struct simulation_update;
 
 #ifdef HALO3_64BIT
 #include "saved_games/game_state_constants.h"
+#include "platform/variant_layout.h"
 #include <stdlib.h>
 
 static const long k_saved_film_snapshot_header_size = 0x10000;
+static_assert(sizeof(s_blf_saved_film) == k_saved_film_snapshot_header_size, "PC film header extent");
 static const long k_saved_film_snapshot_prefix_size = k_saved_film_snapshot_header_size + sizeof(unsigned long);
 
 #ifdef __ELF__
@@ -1266,6 +1268,19 @@ bool saved_film_update_storage_bytes(c_saved_film *film, const void *data, long 
 {
     bool result = false;
     if (film->m_fatal_error_occurred || film->m_storage_position + size <= 0x6400000) {
+#ifdef HALO3_64BIT
+        // Both the initial and final header use this path. Keep the full-size
+        // preflight above, and account for partial writes on each span.
+        if (data == &film->m_blf_saved_film && size == k_saved_film_snapshot_header_size) {
+            return variant_layout::write_film_header(data, size, film->get_options()->game_variant,
+                [film](const void *bytes, long count) {
+                    long written = 0;
+                    film->m_async_buffer.write(bytes, count, &written);
+                    film->m_storage_position += written;
+                    return written == count;
+                });
+        }
+#endif
         long written = 0;
         film->m_async_buffer.write(data, size, &written);
         film->m_storage_position += written;
@@ -1356,15 +1371,15 @@ static __forceinline int saved_film_controller_index_invalid(long controller_ind
 #ifdef HALO3_64BIT
 bool c_saved_film::restore_variant_vtable()
 {
-    // The raw header contains the recording process's vtable address. Restore
-    // only that word before Theater encodes the variant for the session.
+    // Accept both older address-bearing headers and new blank slots.
+    // Only the current process can supply the dispatch pointer.
     c_game_variant &variant = m_blf_saved_film.m_header.options.game_variant;
     long engine_type = variant.get_game_engine_index();
     if ((unsigned long)engine_type >= k_game_engine_type_count)
         return false;
     c_game_variant local;
     local.recreate_variant_vtable_for_game_engine_index((e_game_engine_type)engine_type);
-    memcpy(variant.m_variant_storage, local.m_variant_storage, sizeof(void *));
+    memcpy(variant.m_variant_storage, local.m_variant_storage, variant_layout::k_live_slot);
     return true;
 }
 #endif

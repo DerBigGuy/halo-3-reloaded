@@ -154,6 +154,9 @@ public:
     virtual void dispose();
     virtual void update(unsigned long milliseconds);
     virtual void initialize_datasource();
+#if !defined(_XBOX) || defined(__clang__)
+    virtual bool get_string_by_string_id(long id, c_static_wchar_string<1024> *text);
+#endif
     virtual e_gui_location get_gui_location() const { return _gui_location_pregame_lobby; }
     virtual bool handle_list_item_chosen(const c_controller_input_message *message, long list_name, c_gui_list_item_widget *list_item_widget, c_gui_data *data);
     virtual bool handle_dialog_result(const c_dialog_result_message *dialog_result_message);

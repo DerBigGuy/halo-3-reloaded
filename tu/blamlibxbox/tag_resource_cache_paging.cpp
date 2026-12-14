@@ -1350,8 +1350,20 @@ bool s_saved_film_stream_compressor::initialize(__int64 buffer)
     stream->window_count = 0;
     stream->error_count = 0;
     stream->flags |= 32;
+#if !defined(_XBOX) || defined(__clang__)
+    // process_and_handle retains the decoder even if initialization fails.
+    // A zero status would make finish wait for a fiber that cannot run.
+    stream->status = 0;
+    stream->fiber.result = 0;
+    if (!tag_resource_paging_fiber_initialize(&stream->fiber, tag_resource_cache_paging_decoder_handle_fiber, stream))
+    {
+        stream->status = -1;
+        return false;
+    }
+#else
     ((int (*)(s_tag_resource_paging_fiber *, LPFIBER_START_ROUTINE, void *, int, int, int, int))tag_resource_paging_fiber_initialize)(
         &stream->fiber, tag_resource_cache_paging_decoder_handle_fiber, stream, 0, 0x8000, 0x20000, 0);
+#endif
     return true;
 }
 
@@ -1816,6 +1828,16 @@ extern "C" bool tag_resource_page_table_read_required_pages(c_tag_resource_page_
             table->m_reader->wait_for_io();
             table->update_async_requests(listener);
         }
+#if !defined(_XBOX) || defined(__clang__)
+        // Reservation 3 needs data now. Allocation or submission can fail
+        // before there is a completion to set a read or hash error.
+        const bool required_now = page_is_ready(page.m_page);
+        if (required_now && !page.is_ready() && !tag_resource_cache_paging_has_pending_flags(page))
+        {
+            flag_receiver->report_page_failure();
+            result = false;
+        }
+#endif
         if (page_is_ready(page.m_page) && tag_resource_cache_paging_has_pending_flags(page))
             result = false;
         tag_resource_page_handle_pending_flags(flag_receiver, page);
@@ -1991,8 +2013,18 @@ bool c_tag_resource_page_table::load_required_pages(c_tag_resource_controller_pa
                         tag_resource_page_table_allocate_page(this, handle, listener);
                 }
             }
+#if !defined(_XBOX) || defined(__clang__)
+            // State 0 has no storage. A full batch leaves overflow pages in
+            // state 1 for the next pass. Finish all accepted reads either way.
+            if (page_is_ready(page.m_page) && page.get_state() == 0)
+                complete = false;
+#endif
         }
         more_requests = io.block_until_done();
+#if !defined(_XBOX) || defined(__clang__)
+        if (!complete)
+            flag_receiver->report_page_failure();
+#endif
         unsigned long request_count = io.get_request_count();
         for (unsigned long index = 0; index < request_count; index++)
         {

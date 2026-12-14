@@ -9938,6 +9938,10 @@ void PORT_MS_ABI port_vk_set_display_gamma(uint32_t mode, const uint16_t *words)
 
 static void window_close_and_exit(const char *message, int exit_code = 0)
 {
+    // Keep presenting until the game thread reaches its shutdown boundary.
+    // Device loss and closes before the main loop still exit immediately.
+    if (!exit_code && port_request_game_exit())
+        return;
     if (__atomic_exchange_n(&g_window_closed, 1, __ATOMIC_ACQ_REL) != 0)
         return;
     if (message != 0)

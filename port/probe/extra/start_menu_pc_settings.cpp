@@ -176,6 +176,7 @@ public:
     bool handle_list_item_chosen(const c_controller_input_message *, long name,
         c_gui_list_item_widget *item, c_gui_data *data) override
     {
+        if (dialog.mode) return true;
         if (!rows || name != k_items || data != rows) return false;
         const long element = item->get_element_handle();
         port_settings_row row;
@@ -194,6 +195,21 @@ public:
     bool handle_controller_input_message(const c_controller_input_message *message) override
     {
         const auto event = message->get_event_type();
+        if (dialog.mode) {
+            if (event == _event_type_tab_up || event == _event_type_tab_down)
+                dialog.step(event == _event_type_tab_up ? -1 : 1);
+            else if (event == _event_type_tab_left || event == _event_type_tab_right) {
+                if (dialog.mode == k_bind_pick)
+                    dialog.slot = 1 - dialog.slot;
+                else
+                    dialog_click(event == _event_type_tab_left ? k_bind_prev : k_bind_next);
+            } else if (event == _event_type_button_press) {
+                if (message->get_component() == _controller_component_button_b) dialog_click(k_bind_cancel);
+                if (message->get_component() == _controller_component_none) // A / Enter
+                    dialog_click(dialog.mode == k_bind_pick ? k_bind_assign : k_bind_apply);
+            }
+            return true;
+        }
         if (rows && (rows->capturing != NONE || map_capture)) {
             if (event == _event_type_button_press && message->get_component() == _controller_component_button_b) {
                 if (map_capture)
@@ -328,6 +344,7 @@ public:
     // The keyboard map's state for controls_map_update.
     void publish(controls_map_view *view)
     {
+        view->dialog = dialog;
         view->focused_action = -1;
         view->capture_code = map_capture > 0 ? map_capture : 0;
         view->capture_action = map_capture < 0 ? -map_capture - 1 : -1;
@@ -347,6 +364,12 @@ public:
     void map_click(int code)
     {
         if (!rows || rows->capturing != NONE || map_capture || transitioning_out())
+            return;
+        if (dialog.mode) {
+            dialog_click(code);
+            return;
+        }
+        if (code >= k_controls_target_action + PORT_SETTINGS_ACTIONS)
             return;
         if (code >= k_controls_target_action) {
             const int action = code - k_controls_target_action;
@@ -382,8 +405,19 @@ public:
         }
         rows->selected = list->get_focused_element_handle();
         if (count == 0) {
-            rows->notice = fixed ? "Esc always opens the pause menu. It cannot change." :
-                "Nothing uses this key. Click a lit key, then press this one to move it here.";
+            if (fixed) {
+                rows->notice = "Esc always opens the pause menu. It cannot change.";
+                return;
+            }
+            rows->notice = nullptr;
+            dialog = {};
+            dialog.mode = k_bind_pick;
+            dialog.code = code;
+            memcpy(dialog.edit.before.codes, codes, sizeof(codes));
+            for (int a = 0; a < PORT_SETTINGS_ACTIONS; ++a)
+                if (!port_settings_action_fixed(a))
+                    dialog.entries[dialog.count++] = a;
+            dialog.step(0);
             return;
         }
         strcpy(notice_text, "Press the new key or mouse button for ");
@@ -394,7 +428,43 @@ public:
         port_settings_listen(get_screen_index());
     }
 
+    bool dialog_step(int delta) { return dialog.step(delta); }
+
 private:
+    void apply_binding()
+    {
+        const int saved = port_settings_apply_binding(&dialog.edit);
+        dialog.mode = k_bind_none;
+        rows->notice = saved > 0 ? "Bindings updated." : saved < 0 ? "Bindings updated for this session only. Could not save." :
+            "Bindings changed while editing. Try again.";
+    }
+
+    void propose(int from, int action, int slot, int to)
+    {
+        dialog.mode = k_bind_none;
+        const int status = port_settings_plan_binding(&dialog.edit, from, action, slot, to);
+        if (status == PORT_BIND_REVIEW)
+            dialog.review();
+        else if (status == PORT_BIND_READY)
+            apply_binding();
+        else
+            rows->notice = status == PORT_BIND_RESERVED ? "That key is reserved." : "Not changed.";
+    }
+
+    void dialog_click(int target)
+    {
+        if (target == k_bind_cancel) {
+            dialog.mode = k_bind_none;
+            rows->notice = "Not changed.";
+        } else if (target == k_bind_prev || target == k_bind_next) {
+            dialog.page(target == k_bind_prev ? -1 : 1);
+        } else if (dialog.mode == k_bind_review) {
+            if (target == k_bind_apply) apply_binding();
+        } else if (dialog.select(target)) {
+            propose(0, dialog.entries[dialog.cursor], dialog.slot, dialog.code);
+        }
+    }
+
     void finish_map_capture(int code)
     {
         const int from = map_capture;
@@ -404,14 +474,9 @@ private:
             rows->notice = "Not changed.";
             return;
         }
-        if (from < 0) { // a "Not bound" chip's action
-            const int bound = port_settings_bind_action(-from - 1, code);
-            rows->notice = bound < 0 ? "That key is reserved." : bound == 0 ? "Not changed." : nullptr;
-            return;
-        }
-        const int moved = port_settings_rebind_input(from, code);
-        rows->notice = moved < 0 ? "That key is reserved." : moved == 0 ? "Not changed." :
-            code == k_port_key_delete ? "Unbound." : nullptr;
+        const int to = code == k_port_key_delete ? PORT_KBM_NONE : code;
+        if (from < 0) propose(0, -from - 1, 0, to);
+        else propose(from, 0, 0, to);
     }
 
     bool controller_event_should_go_to_parent(const c_controller_input_message *) override { return false; }
@@ -420,12 +485,13 @@ private:
         port_settings_row row;
         if (rows->read(rows->capturing, row)) {
             if (code == k_port_key_escape) rows->notice = "Not changed.";
-            else if (!port_settings_bind(row.arg, rows->slot, code)) rows->notice = "That key is reserved.";
+            else propose(0, row.arg, rows->slot, code == k_port_key_delete ? PORT_KBM_NONE : code);
         }
         port_settings_cancel(get_screen_index());
         rows->capturing = NONE;
     }
     int category;
+    controls_binding_dialog dialog = {};
     c_pc_settings_data *rows = nullptr;
     c_gui_list_widget *list = nullptr;
     int map_capture = 0; // the input the keyboard map is moving (port_kbm_code), or -1 - the action a chip binds; 0 none
@@ -556,6 +622,12 @@ void controls_map_update()
         g_map_hit_count = 0;
 }
 
+bool controls_map_scroll(int delta)
+{
+    auto *page = controls_page();
+    return page && page->get_name() == kbm_pane_name() && static_cast<c_pc_settings_pane *>(page)->dialog_step(delta);
+}
+
 bool controls_map_pointer(float x, float y, bool choose)
 {
     int target = 0;
@@ -567,6 +639,12 @@ bool controls_map_pointer(float x, float y, bool choose)
                 if (x >= hit.x0 && x < hit.x1 && y >= hit.y0 && y < hit.y1)
                     target = hit.target;
             }
+        // A render snapshot can lag one tick behind opening or closing a dialog.
+        const bool modal = g_map_view.dialog.mode != k_bind_none;
+        if (modal != (target >= k_bind_cancel)) {
+            g_map_hover = 0;
+            return true;
+        }
         g_map_hover = target;
     }
     if (!target)

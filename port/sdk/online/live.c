@@ -1635,6 +1635,8 @@ PORT_MS_ABI int port_live_post(void (PORT_MS_ABI *run)(const void *data), const 
     return 0;
 }
 
+#include "live_social.inl"
+
 // Waits up to timeout_ms for the queue to be done (XOnlineCleanup: the last session calls reach the server).
 static void live_drain(unsigned int timeout_ms)
 {
@@ -3429,6 +3431,7 @@ void port_live_sign_out(unsigned long user_index)
     clear_live_user(user);
     g_live.register_pending &= ~(1u << user_index);
     if (user_index == 0) {
+        social_logout_locked();
         g_live.started = 0;
         g_live.signin_failures = 0;
         __builtin_memset(g_live.hosted, 0, sizeof(g_live.hosted));
@@ -3529,6 +3532,7 @@ PORT_MS_ABI void port_live_cleanup(void)
     for (unsigned int u = 0; u < 4; u++)
         clear_live_user(&g_live.users[u]);
     g_live.stop_heartbeat = 1;
+    social_logout_locked();
     g_live.register_pending = 0;
     g_live.started = 0;
     g_live.signin_failures = 0;
@@ -5600,7 +5604,15 @@ static int poll_invites(void)
     char *resp = (char *)lan_host_pages_alloc(LIVE_RESP_BUF_SIZE);
     if (resp == 0)
         return -1;
-    const int status = live_http_request("GET", "/xlive/v1/invites/poll", 0, resp, LIVE_RESP_BUF_SIZE);
+    live_host_lock();
+    const u64 owner = g_live.users[0].xuid;
+    const u32 generation = g_live.users[0].generation, revision = g_social.revision + 1;
+    const int social = social_secure() && g_live.users[0].signed_in;
+    char token[LIVE_TOKEN_CAPACITY];
+    __builtin_memcpy(token,g_live.users[0].token,sizeof(token));
+    live_host_unlock();
+    const int status = live_http_request_auth("GET", social ? "/xlive/v1/invites/poll?social=1" :
+        "/xlive/v1/invites/poll", 0, token, resp, LIVE_RESP_BUF_SIZE);
     int result = -1;
     if (status == 404) {
         live_unsupported(&g_live.invites_unsupported, "game invites");
@@ -5641,6 +5653,7 @@ static int poll_invites(void)
             }
         }
         poll_friends(resp);
+        if (social) social_update(resp,owner,generation,revision);
     }
     lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
     return result;

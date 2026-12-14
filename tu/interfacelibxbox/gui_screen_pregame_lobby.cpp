@@ -115,6 +115,87 @@ enum e_session_game_start_error;
 #include "interface/gui_screens/game_options/gui_screen_game_options.h"
 #include "networking/logic/life_cycle/life_cycle_globals_types.h"
 #include "interface/user_interface.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/pc_context_settings.h"
+#include "interface/list_widget_definition.h"
+#include "tag_files/tag_groups.h"
+
+bool c_gui_screen_pregame_lobby::get_string_by_string_id(long id, c_static_wchar_string<1024> *text)
+{
+    return pc_context_settings::resolve(id, text) || c_gui_screen_widget::get_string_by_string_id(id, text);
+}
+
+// Keep the lobby header, status line and button prompts in place. The items
+// and their children have absolute bounds, both authored and display-scaled.
+static void lobby_fit_row(c_gui_widget *widget, float authored_delta, float display_delta,
+    float authored_pitch, float display_pitch)
+{
+    s_runtime_core_widget_definition *core = widget->get_core_definition();
+    if (!core) return;
+    real_rectangle2d *bounds[] = { &core->authored_bounds, &core->current_bounds };
+    for (int i = 0; i < 2; ++i)
+    {
+        real_rectangle2d &rect = *bounds[i];
+        const float center = (rect.y0 + rect.y1) * 0.5f + (i ? display_delta : authored_delta);
+        float height = rect.y1 - rect.y0;
+        const float pitch = i ? display_pitch : authored_pitch;
+        if (widget->m_type != _gui_text_widget && height > pitch)
+            height = pitch;
+        rect.y0 = center - height * 0.5f;
+        rect.y1 = center + height * 0.5f;
+    }
+    for (c_gui_widget *child = widget->get_children(); child; child = child->get_next())
+        lobby_fit_row(child, authored_delta, display_delta, authored_pitch, display_pitch);
+}
+
+static void lobby_fit_option(c_gui_list_widget *list)
+{
+    // Only expand a full, single-column retail list. Other layouts retain
+    // their existing slots and the list widget's built-in scrolling.
+    const s_tag_block &slots = list->m_definition.list_items;
+    const long n = slots.count;
+    if (n < 2 || n > 8 || list->get_item_count(true) != n || list->m_definition.skin_index == NONE ||
+        (list->m_definition.rows > 1 && list->m_definition.rows != n) ||
+        list->get_data()->get_current_item_count() != n + 1)
+        return;
+    c_gui_list_item_widget *items[9] = {};
+    for (c_gui_widget *child = list->get_children(); child; child = child->get_next())
+    {
+        if (child->m_type != _gui_list_item_widget) continue;
+        c_gui_list_item_widget *item = static_cast<c_gui_list_item_widget *>(child);
+        long index = item->get_list_item_index();
+        if (index < 0 || index >= n || items[index]) return;
+        items[index] = item;
+    }
+    for (long i = 0; i < n; ++i)
+        if (!items[i]) return;
+    const s_runtime_core_widget_definition *first = items[0]->get_core_definition();
+    const s_runtime_core_widget_definition *last = items[n - 1]->get_core_definition();
+    float top = first->authored_bounds.y0, screen_top = first->current_bounds.y0;
+    float pitch = (last->authored_bounds.y1 - top) / (n + 1);
+    float screen_pitch = (last->current_bounds.y1 - screen_top) / (n + 1);
+    if (pitch <= 0 || screen_pitch <= 0) return;
+    const s_list_item_widget_block *block = &((const s_list_item_widget_block *)slots.address)[n - 1];
+    const s_gui_skin_definition *skin = (const s_gui_skin_definition *)tag_get('skn3', list->m_definition.skin_index);
+    if (!skin) return;
+    items[n] = list->get_parent_screen()->create_list_item_widget(block);
+    if (!items[n]) return;
+    gui_widget_append_child(list, items[n]);
+    items[n]->set_list_item_index(n);
+    items[n]->initialize(block);
+    items[n]->create_and_add_children_from_skin_definition(skin, items[n]->m_definition.animation_definition_index,
+        (short)items[n]->get_core_definition()->font);
+    if (list->m_definition.rows == n) ++list->m_definition.rows;
+    for (long i = 0; i <= n; ++i)
+    {
+        const s_runtime_core_widget_definition *core = items[i]->get_core_definition();
+        float y = (core->authored_bounds.y0 + core->authored_bounds.y1) * 0.5f;
+        float screen_y = (core->current_bounds.y0 + core->current_bounds.y1) * 0.5f;
+        lobby_fit_row(items[i], top + (i + 0.5f) * pitch - y, screen_top + (i + 0.5f) * screen_pitch - screen_y,
+            pitch, screen_pitch);
+    }
+}
+#endif
 
 void c_gui_screen_pregame_lobby::initialize()
 {
@@ -599,6 +680,11 @@ bool c_gui_screen_pregame_lobby::handle_list_item_chosen(
     bool handled = false;
 
     if (list_name == _pregame_lobby_string_lobby_list) {
+#if !defined(_XBOX) || defined(__clang__)
+        if (pc_context_settings::change(data, list_item_widget->get_element_handle(), 1,
+            network_life_cycle_squad_local_peer_is_leader() && !user_interface_squad_in_or_after_countdown()))
+            return true;
+#endif
         handled = false;
         long value = -1;
         if (data->get_string_id_value(list_item_widget->get_element_handle(), _pregame_lobby_string_target, &value)) {
@@ -1029,6 +1115,15 @@ void c_gui_screen_pregame_lobby::initialize_datasource()
             data->~c_gui_data();
             user_interface_free(data);
         }
+    }
+    const long mode = get_gui_game_mode();
+    if (mode == _gui_game_mode_campaign || mode == _gui_game_mode_matchmaking)
+    {
+        c_gui_list_widget *list = get_child_list_widget(_pregame_lobby_string_lobby_list);
+        pc_context_settings::install(this, list,
+            mode == _gui_game_mode_campaign ? PORT_CONTEXT_COOP : PORT_CONTEXT_BACKFILL, _pregame_lobby_string_start_game);
+        if (list && list->get_datasource_name() == pc_context_settings::data_id)
+            lobby_fit_option(list);
     }
 }
 #endif

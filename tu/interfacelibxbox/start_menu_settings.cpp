@@ -866,6 +866,7 @@ extern "C" void start_menu_settings_update_preview_bitmap(s_gui_start_menu_setti
 
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_start_menu_settings.h"
+#include "port_display_settings.h"
 #include "../../port/sdk/input/port_input.h"
 #include "interface/user_interface_data.h"
 #include "text/ascii_wchar_conversion.h"
@@ -880,7 +881,7 @@ class c_pc_start_menu_settings_data : public c_gui_tag_datasource
 public:
     explicit c_pc_start_menu_settings_data(const c_gui_tag_datasource &source) :
         c_gui_tag_datasource(source), m_native_count(c_gui_tag_datasource::get_current_item_count_internal()),
-        m_display_group(NONE)
+        m_display_row(NONE), m_display_group(NONE)
     {
         port_settings_categories(&m_all_count);
         m_category_count = port_settings_listed_count(); // Keyboard & Mouse is Game Controls' other view
@@ -889,31 +890,45 @@ public:
             long pane;
             if (c_gui_tag_datasource::get_string_id_value(i, _start_menu_string_screen_name, &pane) &&
                 pane == _start_menu_string_start_menu_settings_display)
+            {
+                m_display_row = i;
                 c_gui_tag_datasource::get_string_id_value(i, k_display_group_column, &m_display_group);
+                break;
+            }
         }
     }
 
     virtual long get_current_item_count_internal()
     {
-        return m_native_count + m_category_count + 1;
+        return m_native_count + m_category_count + 1 - (m_display_row != NONE);
     }
 
     virtual bool get_string_id_value(long element, long column, long *value)
     {
-        if (element < m_native_count)
-            return c_gui_tag_datasource::get_string_id_value(element, column, value);
-        if (element >= get_current_item_count_internal())
+        if (element < 0 || element >= get_current_item_count_internal())
             return false;
-        // the Reset row keeps the id after the last category's
-        const long category = element - m_native_count < m_category_count ? element - m_native_count : m_all_count;
+        if (element < m_native_count && element != m_display_row)
+            return c_gui_tag_datasource::get_string_id_value(element, column, value);
+
+        // Reuse the native slot so focus, mouse hits and pane navigation agree.
+        // Tags without Screen Settings still get Display in the appended list.
+        long category = element - m_native_count;
+        if (element == m_display_row)
+            category = PORT_DISPLAY_CATEGORY;
+        else if (m_display_row != NONE && category >= PORT_DISPLAY_CATEGORY)
+            ++category;
+        if (category == m_category_count)
+            category = m_all_count; // Reset skips the hidden Keyboard & Mouse category
         if (column == _start_menu_string_name || column == _start_menu_string_display_name)
             *value = PORT_SETTINGS_TITLE_ID + category;
-        else if (column == _start_menu_string_screen_name && element < m_native_count + m_category_count)
+        else if (column == _start_menu_string_screen_name && category < m_category_count)
             *value = PORT_SETTINGS_PANE_ID + category;
         else if (column == k_display_group_column && m_display_group != NONE)
             *value = m_display_group;
         else if (column == _start_menu_string_description)
             *value = PORT_SETTINGS_HINT_ID + category;
+        else if (element == m_display_row)
+            return c_gui_tag_datasource::get_string_id_value(element, column, value);
         else
             return false;
         return true;
@@ -921,12 +936,13 @@ public:
 private:
     enum { k_display_group_column = 0x10012 };
     long m_native_count;
+    long m_display_row;
     long m_display_group;
     int m_category_count, m_all_count;
 };
 
-// The retail skin has nine slots. Extend its last row by one authored
-// row pitch so the reset action is visible with the four retail entries.
+// The consolidated list normally fits the nine retail slots. Extend the
+// last row by one authored row pitch only for tags with additional entries.
 // Longer datasources still scroll using the list widget's own rules.
 static void start_menu_settings_add_reset_slot(c_gui_list_widget *list)
 {

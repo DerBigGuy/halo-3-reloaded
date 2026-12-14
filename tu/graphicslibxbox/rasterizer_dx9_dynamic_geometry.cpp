@@ -1056,7 +1056,13 @@ static __forceinline void rasterizer_dx9_dynamic_geometry_screen_normalize(float
 }
 
 // @address 0x19fee8 rasterizer_draw_dynamic_screen_quad
+#if !defined(_XBOX) || defined(__clang__)
+// Vector UI shapes use the same shaders, viewport and blend state as a bitmap.
+static void draw_screen_geometry(const rasterizer_dynamic_screen_geometry_parameters *parameters,
+    rasterizer_vertex_screen *vertices, long vertex_count)
+#else
 extern "C" void rasterizer_draw_dynamic_screen_quad(const rasterizer_dynamic_screen_geometry_parameters *parameters, rasterizer_vertex_screen *vertices)
+#endif
 {
     s_game_globals *globals = ((s_game_globals *)global_game_globals);
     c_rasterizer_globals *rasterizer_globals = globals->rasterizer_globals_ref.index != NONE
@@ -1138,6 +1144,19 @@ extern "C" void rasterizer_draw_dynamic_screen_quad(const rasterizer_dynamic_scr
             }
             float inverse_width = 1.0f / (float)(bounds.x1 - bounds.x0);
             float inverse_height = 1.0f / (float)(bounds.y1 - bounds.y0);
+#if !defined(_XBOX) || defined(__clang__)
+            if (vertex_count != 4)
+            {
+                rasterizer_dx9_dynamic_geometry_screen_normalize(inverse_width, inverse_height, vertices, vertex_count,
+                    (float)bounds.x0 * inverse_width * k_rasterizer_screen_x_offset_scale,
+                    (float)bounds.y0 * inverse_height * 2.0f);
+                D3DDevice_SetVertexDeclaration(c_rasterizer::get_device(),
+                    rasterizer_get_vertex_declaration(_vertex_type_screen, _transfer_vector_vertex_none, _entry_point_default));
+                c_rasterizer::draw_textured_screen_triangle_list(vertices, vertex_count / 3);
+                c_rasterizer::set_z_buffer_mode(c_rasterizer::_z_buffer_mode_read_only);
+                return;
+            }
+#endif
             rasterizer_dx9_dynamic_geometry_screen_normalize(inverse_width, inverse_height,
                 vertices, 4,
                 (float)bounds.x0 * inverse_width * k_rasterizer_screen_x_offset_scale,
@@ -1146,6 +1165,21 @@ extern "C" void rasterizer_draw_dynamic_screen_quad(const rasterizer_dynamic_scr
         }
     }
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void rasterizer_draw_dynamic_screen_quad(const rasterizer_dynamic_screen_geometry_parameters *parameters,
+    rasterizer_vertex_screen *vertices)
+{
+    draw_screen_geometry(parameters, vertices, 4);
+}
+
+extern "C" void rasterizer_draw_dynamic_screen_triangles(const rasterizer_dynamic_screen_geometry_parameters *parameters,
+    rasterizer_vertex_screen *vertices, long vertex_count)
+{
+    if (vertex_count > 0 && vertex_count % 3 == 0)
+        draw_screen_geometry(parameters, vertices, vertex_count);
+}
+#endif
 
 // @address 0x470428 rasterizer_render_displacement_pass
 void rasterizer_render_displacement_pass(const rectangle2d *bounds, s_displacement_motion_blur_transforms transforms, bool motion_blur)

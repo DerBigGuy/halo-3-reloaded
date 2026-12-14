@@ -88,7 +88,11 @@ long c_gui_screen_pregame_lobby_campaign::get_gui_game_mode()
 void c_gui_screen_pregame_lobby_campaign::initialize()
 {
     c_gui_screen_pregame_lobby::initialize();
+#if !defined(_XBOX) || defined(__clang__)
+    set_initial_focus_by_name(_pregame_lobby_campaign_string_lobby_list, _pregame_lobby_string_name, _pregame_lobby_string_start_game);
+#else
     set_initial_focus(_pregame_lobby_campaign_string_lobby_list, 4);
+#endif
     add_game_tag_parser(new (0, 0, _ui_allocation_marker_dummy)
             c_magic_string_game_tag_parser(L"<lobby-campaign-level", this, parse_xml_lobby_campaign_map_name));
     add_game_tag_parser(new (0, 0, _ui_allocation_marker_dummy)

@@ -3,6 +3,7 @@
 // counters, and the cache-line copy routines. Some reach the port under the game's own names for them (noted).
 #include "../runtime/port_runtime.h"
 #include "../audio/port_audio.h"
+#include "pc_memory.h"
 
 typedef unsigned int port_dword;
 typedef __SIZE_TYPE__ port_size_t;
@@ -10,8 +11,6 @@ typedef __SIZE_TYPE__ port_size_t;
 void *malloc(port_size_t size);
 void free(void *memory);
 void PORT_MS_ABI SetLastError(port_dword error);
-void *PORT_MS_ABI XPhysicalAlloc(port_dword size, port_dword address, port_dword alignment, port_dword protect);
-void PORT_MS_ABI XPhysicalFree(void *address);
 
 // ---- XMemAllocDefault / XMemFreeDefault / XMemSizeDefault ----
 //
@@ -57,24 +56,32 @@ void *PORT_MS_ABI XMemAllocDefault(port_size_t size, port_dword attributes)
             PORT_PAGE_READWRITE | PORT_PAGE_WRITECOMBINE, PORT_PAGE_READWRITE | PORT_PAGE_NOCACHE, PORT_PAGE_READWRITE,
             PORT_PAGE_READWRITE | PORT_PAGE_WRITECOMBINE,
         };
-        memory = XPhysicalAlloc(size != 0 ? size : 1, ~0u, alignment, k_protect[PORT_XALLOC_PROTECT(attributes)]);
+        memory = XPhysicalAlloc(size != 0 ? size : 1, ~(port_size_t)0, alignment, k_protect[PORT_XALLOC_PROTECT(attributes)]);
         if (memory == 0)
             return 0;
+        int recorded = 0;
         port_xmem_lock();
         for (int i = 0; i < PORT_XMEM_PHYSICAL_CAPACITY; i++) {
             if (port_xmem_physical[i].address == 0) {
                 port_xmem_physical[i].address = memory;
                 port_xmem_physical[i].size = size;
+                recorded = 1;
                 break;
             }
         }
         port_xmem_unlock();
+        if (!recorded) {
+            XPhysicalFree(memory);
+            return 0;
+        }
     } else {
         // XALLOC_ALIGNMENT_4 / 8 / 16 are codes 1 / 2 / 4 (4 bytes each); the default is 16, the strictest the game's
         // heap data needs (vectors).
         port_size_t alignment = alignment_code == 0 ? 16u : alignment_code * 4u;
         if (alignment < sizeof(void *))
             alignment = sizeof(void *);
+        if (size > __SIZE_MAX__ - alignment - sizeof(port_xmem_header))
+            return 0;
         unsigned char *block = (unsigned char *)malloc(size + alignment + sizeof(port_xmem_header));
         if (block == 0)
             return 0;

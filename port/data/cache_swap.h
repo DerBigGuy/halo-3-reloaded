@@ -8,16 +8,11 @@
 #include "../sdk/runtime/port_abi.h"
 #endif
 
+#include "../../include/platform/map_data.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/*
- * Swaps all integer/pointer/timestamp fields in a 0x3000-byte Halo 3 s_cache_file_header
- * in place (symmetric involution: BE <-> LE), preserving char[], SHA-1 digest, and RSA-2048
- * signature byte arrays untouched.
- */
-void PORT_MS_ABI port_cache_swap_header(void *header_0x3000);
 
 /*
  * Diagnostics / statistics populated optionally by port_cache_swap_tags.
@@ -65,14 +60,9 @@ struct s_port_cache_swap_stats {
  * `tag_buffer` points to the loaded `total_tags_size` bytes corresponding to
  * `[header->tag_memory_base .. header->tag_memory_base + header->total_tags_size)`.
  *
+ * The public declaration is in platform/map_data.h.
  * Returns 1 on clean swap (0 bounds errors and 0 unknown tag groups), 0 on error.
  */
-int PORT_MS_ABI port_cache_swap_tags(
-    const void *swapped_header_0x3000,
-    void *tag_buffer,
-    int from_big_endian,
-    struct s_port_cache_swap_stats *out_stats);
-
 #ifdef __cplusplus
 }
 #endif

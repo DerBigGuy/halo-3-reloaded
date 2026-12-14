@@ -1845,7 +1845,11 @@ static __forceinline bool multiplayer_game_hopper_unpack_game_variant(const void
         c_bitstream stream;
         bitstream_initialize(&stream, (const unsigned char *)buffer, buffer_size);
         stream.reset(3);
+#if !defined(_XBOX) || defined(__clang__)
+        success = game_variant_decode(game_variant, &stream);
+#else
         game_variant_decode(game_variant, &stream);
+#endif
         stream.finish_reading();
     }
     return success;

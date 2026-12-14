@@ -93,6 +93,7 @@
 #include "rasterizer/rasterizer.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "rasterizer/rasterizer_globals.h"
+#include "main/port_game_exit.h"
 #endif
 
 #include "interface/user_interface_externs.h"
@@ -250,6 +251,11 @@ void user_interface_update(float elapsed_seconds)
     {
         if (g_utility_drive_mounted)
             XFlushUtilityDrive();
+#if !defined(_XBOX) || defined(__clang__)
+        // The frame loop owns the render lock during orderly shutdown.
+        if (port_request_game_exit())
+            return;
+#endif
         _internal_halt_render_thread_and_lock_resources("..\\interface\\user_interface.cpp", 400);
         XLaunchNewImage(0, 0);
     }

@@ -160,7 +160,11 @@ static __forceinline void font_cache_pixels_delete()
         g_font_cache_globals->pixel_lru = 0;
     }
     if (g_font_cache_globals->pixels) {
+        // On PC the pixels are a slice of the runtime state buffer. The shell
+        // owns that buffer, so there is no individual heap allocation to free.
+#if defined(_XBOX) && !defined(__clang__)
         RtlFreeHeap(GetProcessHeap(), 0, g_font_cache_globals->pixels);
+#endif
         g_font_cache_globals->pixels = 0;
     }
 }

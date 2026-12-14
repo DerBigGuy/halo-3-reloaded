@@ -485,7 +485,7 @@ extern "C" float rasterizer_xenon_decode_10bit_float(unsigned short index)
 // views follow c_rasterizer::render_globals.
 extern "C" int port_config_resolution(unsigned long *width, unsigned long *height);
 extern "C" unsigned int __cdecl port_config_shadow_resolution(void);
-extern "C" unsigned int port_vk_config_revision(void);
+#include "platform/renderer.h"
 extern "C" void rasterizer_render_targets_update_tiling_settings(void);
 extern "C" void rasterizer_main_release_surfaces_for_resize(void);
 extern "C" void rasterizer_main_recreate_surfaces_for_resize(void);
@@ -526,7 +526,7 @@ static void rasterizer_xenon_main_check_live_resolution(D3DDevice *device)
     if (device == NULL)
         return;
     static unsigned int s_last_res_revision = 0;
-    const unsigned int revision = port_vk_config_revision();
+    const unsigned int revision = port_renderer_config_revision();
     if (revision == s_last_res_revision)
         return;
     s_last_res_revision = revision;

@@ -217,6 +217,40 @@ typedef struct {
 } local_talker;
 
 static local_talker g_local[XHV_VOICE_USERS];
+static local_talker g_party_out;
+static volatile unsigned g_channel;
+static unsigned g_capture_channel, g_packet_epoch[LOCAL_RING];
+
+void xhv_party_channel(unsigned channel)
+{
+    unsigned old = atomic_load(&g_channel);
+    atomic_store(&g_channel, ((old + 4u) & ~3u) | channel);
+}
+
+int xhv_party_active(void)
+{
+    unsigned mode = atomic_load(&g_channel) & 3u;
+    return mode == XHV_PARTY_CHAT || mode == XHV_PARTY_MUTED;
+}
+
+unsigned xhv_party_read(unsigned char *data, unsigned capacity)
+{
+    unsigned epoch = atomic_load(&g_channel);
+    unsigned write = atomic_load(&g_party_out.write), read = g_party_out.read;
+    unsigned n = 0;
+    if (write - read > LOCAL_KEEP)
+        read = write - LOCAL_KEEP;
+    while (read != write && n + 2 * PACKET <= capacity) {
+        if ((epoch & 3u) == XHV_PARTY_CHAT && g_packet_epoch[read % LOCAL_RING] == epoch) {
+            copy_bytes(data + n, g_party_out.packets[read % LOCAL_RING], PACKET);
+            copy_bytes(data + n + PACKET, g_party_out.packets[(read+1) % LOCAL_RING], PACKET);
+            n += 2 * PACKET;
+        }
+        read += 2;
+    }
+    atomic_store(&g_party_out.read, read);
+    return n;
+}
 
 enum { k_source_none, k_source_microphone, k_source_test_voice };
 
@@ -284,6 +318,8 @@ static void local_push_frame(local_talker *talker, const short *pcm, int reset)
         return; // the game has not polled for 640 ms: this frame is lost, the queue keeps what it has
     copy_bytes(talker->packets[write % LOCAL_RING], packets, PACKET);
     copy_bytes(talker->packets[(write + 1u) % LOCAL_RING], packets + PACKET, PACKET);
+    if (talker == &g_party_out)
+        g_packet_epoch[write % LOCAL_RING] = g_capture_channel;
     atomic_store(&talker->write, write + 2u);
     atomic_store(&g_capture.packets_sent, g_capture.packets_sent + 2u);
 }
@@ -291,7 +327,18 @@ static void local_push_frame(local_talker *talker, const short *pcm, int reset)
 // One 20 ms frame of user 0's source (the capture thread).
 static void local_process(const short *pcm)
 {
-    local_talker *talker = &g_local[0];
+    unsigned channel = atomic_load(&g_channel);
+    if (channel != g_capture_channel) {
+        // Discard the microphone's pre-roll and codec history at every
+        // handoff. Never put a private syllable into the game queue.
+        g_capture_channel = channel;
+        g_capture.history_count = 0;
+        g_capture.enabled_seen = 0;
+        g_capture.dc_x = g_capture.dc_y = 0;
+        atomic_store(&g_local[0].talking, 0);
+        return;
+    }
+    local_talker *talker = (channel & 3u) ? &g_party_out : &g_local[0];
     float x[FRAME];
     for (int n = 0; n < FRAME; n++) {
         float in = (float)pcm[n];
@@ -325,7 +372,7 @@ static void local_process(const short *pcm)
     }
     atomic_store(&talker->talking, (unsigned)g_capture.active);
 
-    unsigned enabled = atomic_load(&talker->enabled);
+    unsigned enabled = (channel & 3u) ? (channel & 3u) == XHV_PARTY_CHAT : atomic_load(&talker->enabled);
     if (g_capture.active && enabled) {
         if (!was_active || !g_capture.enabled_seen) {
             // a new spurt: the pre-roll first, the codec reset on its first frame
@@ -640,11 +687,13 @@ typedef struct {
     volatile unsigned packets_received, decoded_total;
 } remote_talker;
 
-static remote_talker g_remote[XHV_VOICE_TALKERS];
+#define PARTY_SLOTS 8
+#define ALL_TALKERS (XHV_VOICE_TALKERS + PARTY_SLOTS)
+static remote_talker g_remote[ALL_TALKERS];
 
 void PORT_MS_ABI xhv_voice_remote_open(unsigned slot)
 {
-    if (slot >= XHV_VOICE_TALKERS)
+    if (slot >= ALL_TALKERS)
         return;
     remote_talker *t = &g_remote[slot];
     unsigned char *p = (unsigned char *)t;
@@ -665,7 +714,7 @@ void PORT_MS_ABI xhv_voice_remote_close(unsigned slot)
 
 unsigned PORT_MS_ABI xhv_voice_remote_submit(unsigned slot, const unsigned char *data, unsigned packets)
 {
-    if (slot >= XHV_VOICE_TALKERS || !atomic_load(&g_remote[slot].open))
+    if (slot >= ALL_TALKERS || !atomic_load(&g_remote[slot].open))
         return 0;
     remote_talker *t = &g_remote[slot];
     unsigned write = t->write, accepted = 0;
@@ -791,7 +840,7 @@ int PORT_MS_ABI xhv_voice_remote_render(unsigned slot, short *pcm)
 {
     for (int n = 0; n < FRAME; n++)
         pcm[n] = 0;
-    if (slot >= XHV_VOICE_TALKERS || !atomic_load(&g_remote[slot].open))
+    if (slot >= ALL_TALKERS || !atomic_load(&g_remote[slot].open))
         return 0;
     remote_talker *t = &g_remote[slot];
     atomic_store(&t->last_render, xhv_host_time_ms() | 1u); // never 0, which means "never"
@@ -906,7 +955,80 @@ int PORT_MS_ABI xhv_voice_remote_render(unsigned slot, short *pcm)
         }
     }
     atomic_store(&t->talking, t->hold > 0 ? 1u : 0u);
+    if (slot < XHV_VOICE_TALKERS && xhv_party_active()) {
+        for (int i = 0; i < FRAME; ++i) pcm[i] = 0;
+        return 0;
+    }
     return voice;
+}
+
+// One network producer, one mixer. Only the mixer touches the extra
+// decoders. A roster change can reuse a slot without mixing two speakers.
+typedef struct {
+    unsigned long long user;
+    unsigned epoch;
+    unsigned char bytes[XHV_CODEC_FRAME_BYTES];
+} party_frame;
+static struct {
+    volatile unsigned read, write;
+    party_frame frames[32];
+    unsigned long long speaker;
+    unsigned epoch;
+} g_party_audio[PARTY_SLOTS];
+
+void xhv_party_receive(unsigned slot, unsigned long long user, const unsigned char *data, unsigned bytes)
+{
+    if (slot >= PARTY_SLOTS || !user) return;
+    unsigned epoch = atomic_load(&g_channel);
+    for (; bytes >= XHV_CODEC_FRAME_BYTES; bytes -= XHV_CODEC_FRAME_BYTES, data += XHV_CODEC_FRAME_BYTES) {
+        unsigned w = g_party_audio[slot].write;
+        if (w - atomic_load(&g_party_audio[slot].read) >= 32) return;
+        party_frame *f = &g_party_audio[slot].frames[w % 32];
+        f->user = user;
+        f->epoch = epoch;
+        copy_bytes(f->bytes, data, XHV_CODEC_FRAME_BYTES);
+        atomic_store(&g_party_audio[slot].write, w + 1);
+    }
+}
+
+void xhv_party_mix(float *frames, unsigned count, unsigned channels, float gain)
+{
+    static float mix[FRAME];
+    static unsigned cursor, last_epoch;
+    unsigned epoch = atomic_load(&g_channel);
+    if ((epoch & 3u) != XHV_PARTY_CHAT && (epoch & 3u) != XHV_PARTY_MUTED) return;
+    if (epoch != last_epoch) {
+        last_epoch = epoch;
+        cursor = 0;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        if (!cursor) {
+            for (unsigned k = 0; k < FRAME; ++k) mix[k] = 0;
+            for (unsigned s = 0; s < PARTY_SLOTS; ++s) {
+                unsigned slot = XHV_VOICE_TALKERS + s;
+                unsigned r = g_party_audio[s].read, w = atomic_load(&g_party_audio[s].write);
+                for (; r != w; ++r) {
+                    const party_frame *f = &g_party_audio[s].frames[r % 32];
+                    if (f->epoch != epoch) continue;
+                    if (g_party_audio[s].epoch != epoch || g_party_audio[s].speaker != f->user) {
+                        xhv_voice_remote_open(slot);
+                        g_party_audio[s].epoch = epoch;
+                        g_party_audio[s].speaker = f->user;
+                    }
+                    xhv_voice_remote_submit(slot, f->bytes, 2);
+                }
+                atomic_store(&g_party_audio[s].read, r);
+                short pcm[FRAME];
+                if (g_party_audio[s].epoch == epoch && xhv_voice_remote_render(slot, pcm))
+                    for (unsigned k = 0; k < FRAME; ++k) mix[k] += pcm[k] / 32768.0f;
+            }
+        }
+        // The mastering stream is 48 kHz. Party speech is 16 kHz mono.
+        float sample = mix[cursor / 3] * gain;
+        frames[i * channels] += sample;
+        frames[i * channels + 1] += sample;
+        cursor = (cursor + 1) % (FRAME * 3);
+    }
 }
 
 int PORT_MS_ABI xhv_voice_remote_talking(unsigned slot)

@@ -33,7 +33,8 @@ unsigned int PORT_MS_ABI port_storage_rename_replace(const char *xbox_from, cons
 // of the cache0 / cache1 drives, which the game may format), the directory created. For files the port keeps for
 // itself, such as the renderer's pipeline cache. A name may hold directories ("profiles/<xuid>/achievements.bin"), which
 // are created. Returns 1, or 0 when there is no data directory or the path is too long.
-int port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH]);
+// Bot logging also calls this directly from the game ABI on Unix hosts.
+int PORT_MS_ABI port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH]);
 // Whole-file access to the files of the data directory (port_storage_data_file). Each returns 0 (ERROR_SUCCESS) or a
 // Win32 error. Read: *size the file's length; ERROR_FILE_NOT_FOUND when there is none, ERROR_INSUFFICIENT_BUFFER when it
 // holds more than `capacity` bytes. Write replaces the file atomically and durably (<name>.tmp, flushed, renamed over
@@ -52,8 +53,10 @@ unsigned int port_storage_data_lock(const char *name);
 // mounted over. A read-only drive (downloadable content) refuses every path translated for writing with
 // ERROR_ACCESS_DENIED. Mount returns 0, ERROR_INVALID_NAME, ERROR_ALREADY_EXISTS (the name is in use) or
 // ERROR_TOO_MANY_OPEN_FILES (16 are mounted); unmount 0 or ERROR_NOT_FOUND. port_storage_mounted_root says whether
-// the name is mounted, and copies its host directory when `host_directory` is not 0.
+// the name is mounted, and copies its host path (directory or loose BLF) when `host_directory` is not 0.
 unsigned int port_storage_mount(const char *name, const char *host_directory, int read_only);
+// A loose Forge BLF exposes only the saved-map filename on its virtual drive.
+unsigned int port_storage_mount_forge(const char *name, const char *host_file);
 unsigned int port_storage_unmount(const char *name);
 int port_storage_mounted_root(const char *name, char host_directory[PORT_STORAGE_PATH]);
 int port_volume_information(const char *root, char *volume_name, unsigned int volume_name_size,

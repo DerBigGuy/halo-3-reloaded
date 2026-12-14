@@ -7,6 +7,9 @@
 // @address 0x22b6e8 ?update@c_sound_cache_bulk_reader@@UAAXK@Z
 // @address 0x3ea90 ??_7c_sound_cache_file_reader@@6B@
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/native_streaming.h"
+#endif
 #include <xtl.h>
 #include "cseries/crt_xdk.h"
 #include "cseries/xdk_memory.h"
@@ -95,28 +98,48 @@ void c_asynchronous_io_arena::update_with_quantum_entanglement(bool block_on_com
     if (block_on_completion_port) {
         main_update_idle_tasks();
     }
+#if !defined(_XBOX) || defined(__clang__)
+    pump_io_completions(block_on_completion_port);
+}
+
+void c_asynchronous_io_arena::pump_io_completions(bool block_on_completion_port)
+{
+#endif
     if (outstanding_io_requests <= 0) {
         return;
     }
+#if defined(_XBOX) && !defined(__clang__)
     int timeout = block_on_completion_port ? -1 : 0;
+#endif
     int ok;
     do {
         unsigned int bytes_transferred;
-#if defined(_WIN64)
-        unsigned __int64 completion_key = 0;
-        c_asynchronous_io_marker *marker;
-        ok = GetQueuedCompletionStatus(completion_port, (unsigned long *)&bytes_transferred, &completion_key,
-            (struct _OVERLAPPED **)&marker, timeout);
-        int file_index = (int)completion_key;
-#else
         int file_index;
         c_asynchronous_io_marker *marker;
+#if !defined(_XBOX) || defined(__clang__)
+        port_cache_completion completion;
+        int result = port_cache_io_next(this, completion_port, block_on_completion_port, &completion);
+        if (!result) return;
+        marker = (c_asynchronous_io_marker *)completion.marker;
+        file_index = (int)completion.slot;
+        bytes_transferred = completion.bytes;
+        ok = result > 0;
+#else
+#if defined(_WIN64)
+        {
+            unsigned __int64 completion_key = 0;
+            ok = GetQueuedCompletionStatus(completion_port, (unsigned long *)&bytes_transferred, &completion_key,
+                (struct _OVERLAPPED **)&marker, timeout);
+            file_index = (int)completion_key;
+        }
+#else
         ok = GetQueuedCompletionStatus(completion_port, (unsigned long *)&bytes_transferred, (unsigned long *)&file_index,
             (struct _OVERLAPPED **)&marker, timeout);
 #endif
         if (!ok) {
             GetLastError();
         }
+#endif
         if (marker) {
             files[file_index].outstanding_io_count -= 1;
             c_asynchronous_io_marker *io_marker = marker;
@@ -166,17 +189,29 @@ void cache_file_bulk_reader_complete_request(s_cache_file_tag_resource_page_requ
 bool c_asynchronous_io_arena::submit_async_read(
     long file_index, unsigned long offset, unsigned long size, c_basic_buffer<void> buffer, c_asynchronous_io_marker *marker)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (!port_cache_io_available(marker)) return false;
+    if ((unsigned long)file_index >= 32 || !valid_files.test(file_index)) {
+        cache_file_bulk_reader_set_io_status(marker, 0);
+        return false;
+    }
+#endif
     void *handle = files[file_index].handle;
     marker->offset = offset;
     marker->offset_high = 0;
     marker->event = 0;
     marker->requested_size = size;
+#if !defined(_XBOX) || defined(__clang__)
+    bool success = port_cache_io_submit(this, file_index, handle, offset, size,
+        buffer.m_size, buffer.m_address, marker) != 0;
+#else
     unsigned long aligned_size = (size + 4095) & ~4095;
     unsigned long count = aligned_size <= buffer.m_size ? aligned_size : buffer.m_size;
     unsigned long bytes_read;
     long submitted = ReadFile(handle, buffer.m_address, count, &bytes_read, (struct _OVERLAPPED *)marker);
     unsigned long error = GetLastError();
     bool success = submitted != 0 || error == 997;
+#endif
     if (success) {
         ++outstanding_io_requests;
         ++files[file_index].outstanding_io_count;
@@ -196,6 +231,10 @@ bool c_asynchronous_io_arena::submit_async_read(
 
 void c_asynchronous_io_arena::close_file(long file_index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if ((unsigned long)file_index >= 32)
+        return;
+#endif
     if (valid_files.test(file_index)) {
         s_async_io_last_read *last = &last_read;
         if (file_index == last->file_index) {
@@ -204,10 +243,21 @@ void c_asynchronous_io_arena::close_file(long file_index)
         }
         if (files[file_index].outstanding_io_count > 0) {
             do {
+#if !defined(_XBOX) || defined(__clang__)
+                // Sound idle can drain this same port. Once it retires our last
+                // read, blocking on the shared port would wait on another file.
+                main_update_idle_tasks();
+                if (files[file_index].outstanding_io_count > 0)
+                    pump_io_completions(true);
+#else
                 update_with_quantum_entanglement(true);
+#endif
             } while (files[file_index].outstanding_io_count > 0);
         }
         CloseHandle(files[file_index].handle);
+#if !defined(_XBOX) || defined(__clang__)
+        files[file_index].handle = NULL;
+#endif
         valid_files.set(file_index, false);
     }
 }
@@ -370,7 +420,13 @@ void cache_file_bulk_reader_finish_pending_reads(s_sound_cache_hash_state *state
                 unsigned long bytes_read;
                 bool success;
                 while (!reader->read_complete(stream_index, &bytes_read, &success)) {
+#if !defined(_XBOX) || defined(__clang__)
+                    // This drain must finish before the task can be reused.
+                    // A native sibling read may still be on disk.
+                    reader->update(port_cache_io_poll_delay_ms());
+#else
                     reader->update(0);
+#endif
                 }
             }
             stream_index++;
@@ -394,6 +450,15 @@ bool c_sound_cache_file_reader::read_complete(long request_index, unsigned long 
         {
             unsigned long size = m_completions[request_index].bytes_read;
             unsigned long remaining = m_total_size - m_contexts[request_index].offset + m_base_offset;
+#if !defined(_XBOX) || defined(__clang__)
+            // Submission already advanced past this block. A short host read can
+            // omit alignment padding, but missing payload would strand the hash cursor.
+            if (size < remaining && size < m_completions[request_index].requested_size)
+            {
+                *success = false;
+                return true;
+            }
+#endif
             if (size <= remaining)
                 remaining = size;
             *bytes_read = remaining;
@@ -436,6 +501,9 @@ e_async_completion cache_file_bulk_reader_handle_async_read(s_async_task *task, 
                 __lwsync();
             }
             if (cancelled) {
+#if !defined(_XBOX) || defined(__clang__)
+                request->reader.cancel_pending_reads();
+#endif
                 cache_file_bulk_reader_finish_pending_reads(hash, &request->reader);
                 *request->success = false;
                 completion = _async_completion_done;
@@ -490,6 +558,9 @@ bool c_sound_cache_file_reader::start_read(c_basic_buffer<void> buffer, unsigned
     unsigned long total = m_total_size;
     if (offset <= total) {
         s_async_read_context *context = &m_contexts[request_index];
+#if !defined(_XBOX) || defined(__clang__)
+        if (!port_cache_io_available(context)) return false;
+#endif
         unsigned long size = buffer.m_size;
         unsigned long aligned = (total + 4095) & (unsigned long)~4095;
         unsigned long available = aligned - offset;
@@ -501,9 +572,15 @@ bool c_sound_cache_file_reader::start_read(c_basic_buffer<void> buffer, unsigned
         context->completion = completion;
         completion->requested_size = clamped;
         completion->done.set(0);
+#if !defined(_XBOX) || defined(__clang__)
+        unsigned long logical = size < total - offset ? size : total - offset;
+        if (!port_cache_io_read_page(m_handle, buffer.m_address, logical, clamped,
+            context, (void *)lruv_complete_request))
+#else
         unsigned long submit_available = ((m_total_size + 4095) & (unsigned long)~4095) - offset;
         if (ReadFileEx(m_handle, buffer.m_address, (size > submit_available ? submit_available : size),
                 (OVERLAPPED *)context, (LPOVERLAPPED_COMPLETION_ROUTINE)lruv_complete_request) == 0)
+#endif
         {
             GetLastError();
         } else {
@@ -524,7 +601,12 @@ void asynchronous_io_arena_dispose(void)
     for (long file_index = 0; file_index < 32; file_index++) {
         g_asynchronous_io_arena.close_file(file_index);
     }
+#if !defined(_XBOX) || defined(__clang__)
+    port_cache_io_close(g_asynchronous_io_arena.completion_port);
+    g_asynchronous_io_arena.completion_port = NULL;
+#else
     CloseHandle(g_asynchronous_io_arena.completion_port);
+#endif
 }
 
 #if !defined(_XBOX) || defined(__clang__)
@@ -535,7 +617,7 @@ __attribute__((constructor)) static void asynchronous_io_arena_initialize(void)
 {
     g_asynchronous_io_arena.outstanding_io_requests = 0;
     g_asynchronous_io_arena.valid_files.fill(32, 0);
-    g_asynchronous_io_arena.completion_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    g_asynchronous_io_arena.completion_port = port_cache_io_open();
     atexit(asynchronous_io_arena_dispose);
 }
 #endif

@@ -6,8 +6,8 @@
 //   xdk_sleep_ex (SleepEx): the alertable wait, which runs those completion routines;
 //   xdk_set_file_information_by_handle (SetFileInformationByHandle).
 //
-// The transfer itself is done before the call returns (port_file_transfer_at, xapi_io.h); what stays asynchronous
-// is what a caller can observe: the completion routine never runs inside the call, only from an alertable wait of
+// The compatibility transfer finishes inside the call. The native page reader instead reserves a queue entry
+// and supplies a nonblocking poll. Both deliver the completion routine only from an alertable wait of
 // the issuing thread, in issue order, with (error, bytes transferred, OVERLAPPED), and OVERLAPPED::Internal /
 // InternalHigh hold the status and byte count, as the Xbox kernel leaves them. Every alertable wait the game makes
 // is a SleepEx (its WaitForSingleObjectEx calls are not alertable), so SleepEx is where completions are delivered.
@@ -20,6 +20,7 @@ typedef unsigned int port_dword;
 port_dword PORT_MS_ABI GetCurrentThreadId(void);
 void PORT_MS_ABI SetLastError(port_dword error);
 void PORT_MS_ABI Sleep(port_dword milliseconds);
+unsigned long PORT_MS_ABI GetTickCount(void);
 int PORT_MS_ABI SetFileInformationByHandle(void *handle, int info_class, void *info, port_dword bytes);
 
 #define PORT_ERROR_NOT_ENOUGH_MEMORY 8ul
@@ -28,20 +29,12 @@ int PORT_MS_ABI SetFileInformationByHandle(void *handle, int info_class, void *i
 #define PORT_STATUS_SUCCESS 0ul
 #define PORT_STATUS_END_OF_FILE 0xc0000011ul
 
-// The game's completion routines: void (DWORD error, DWORD bytes, LPOVERLAPPED), ms_abi on x86_64.
-typedef void (PORT_MS_ABI *port_completion_routine)(port_dword error, port_dword bytes, void *overlapped);
-
-// OVERLAPPED: Internal, InternalHigh, Offset, OffsetHigh, hEvent (the game keeps its own pointer in hEvent).
-typedef struct port_overlapped {
-    port_dword internal, internal_high, offset, offset_high;
-    void *event;
-} port_overlapped;
-
 typedef struct port_apc {
     port_dword thread;
     port_completion_routine routine;
     port_dword error, bytes;
     void *overlapped;
+    port_apc_poll poll;
 } port_apc;
 
 // Completions queued and not yet delivered, oldest first. The game keeps a handful in flight per thread (the sound
@@ -59,59 +52,76 @@ static void port_apc_lock(void)
 }
 static void port_apc_unlock(void) { __atomic_clear(&port_apc_busy, __ATOMIC_RELEASE); }
 
-static int port_apc_reserve(void)
+int port_apc_reserve(void)
 {
+    port_dword thread = GetCurrentThreadId();
     port_apc_lock();
     int ok = port_apc_count < PORT_APC_CAPACITY;
     if (ok)
-        port_apcs[port_apc_count++] = (port_apc){0, 0, 0, 0, 0}; // a placeholder: no thread matches it until filled
+        port_apcs[port_apc_count++] = (port_apc){ .thread = thread };
     port_apc_unlock();
     return ok;
 }
 
-// Fills in the placeholder port_apc_reserve made (the oldest one), or drops it (routine 0).
-static void port_apc_commit(port_completion_routine routine, port_dword error, port_dword bytes, void *overlapped)
+// Use this thread's reservation. Another issuer can finish first, with
+// a keyboard or other completion queued between the two reservations.
+void port_apc_commit(port_completion_routine routine, port_dword error, port_dword bytes, void *overlapped,
+    port_apc_poll poll)
 {
     port_dword thread = GetCurrentThreadId();
     port_apc_lock();
     for (int i = 0; i < port_apc_count; i++) {
-        if (port_apcs[i].thread != 0 || port_apcs[i].routine != 0)
+        if (port_apcs[i].thread != thread || port_apcs[i].routine != 0)
             continue;
         if (routine == 0) {
             for (int j = i + 1; j < port_apc_count; j++)
                 port_apcs[j - 1] = port_apcs[j];
             port_apc_count--;
         } else {
-            port_apcs[i] = (port_apc){thread, routine, error, bytes, overlapped};
+            port_apcs[i] = (port_apc){thread, routine, error, bytes, overlapped, poll};
         }
         break;
     }
     port_apc_unlock();
 }
 
-// Runs the calling thread's queued completions in order; returns how many ran. A routine may issue more transfers
-// (and so queue more completions); those run too, as Windows delivers APCs queued during an alertable wait.
-static int port_apc_deliver(void)
+static int port_apc_first(port_dword thread)
+{
+    int i = 0;
+    while (i < port_apc_count && port_apcs[i].thread != thread) i++;
+    return i;
+}
+
+// A routine may issue more transfers. Deliver those in order in the same
+// alertable wait, up to the first unfinished request for this thread.
+static int port_apc_deliver(int *pending)
 {
     port_dword thread = GetCurrentThreadId();
     int delivered = 0;
+    *pending = 0;
     for (;;) {
-        port_apc apc;
-        int found = 0;
         port_apc_lock();
-        for (int i = 0; i < port_apc_count; i++) {
-            if (port_apcs[i].thread == thread) {
-                apc = port_apcs[i];
-                for (int j = i + 1; j < port_apc_count; j++)
-                    port_apcs[j - 1] = port_apcs[j];
-                port_apc_count--;
-                found = 1;
-                break;
-            }
-        }
-        port_apc_unlock();
-        if (!found)
+        int i = port_apc_first(thread);
+        if (i == port_apc_count || !port_apcs[i].routine) {
+            port_apc_unlock();
             return delivered;
+        }
+        port_apc apc = port_apcs[i];
+        if (apc.poll) {
+            // No disk polling under the queue lock. Only this thread consumes
+            // its own entries, but another thread can move the index.
+            port_apc_unlock();
+            if (!apc.poll(apc.overlapped, &apc.error, &apc.bytes)) {
+                *pending = 1;
+                return delivered;
+            }
+            port_apc_lock();
+            i = port_apc_first(thread);
+        }
+        for (int j = i + 1; j < port_apc_count; j++)
+            port_apcs[j - 1] = port_apcs[j];
+        port_apc_count--;
+        port_apc_unlock();
         apc.routine(apc.error, apc.bytes, apc.overlapped);
         delivered++;
     }
@@ -119,7 +129,7 @@ static int port_apc_deliver(void)
 
 static int port_transfer_ex(void *handle, void *buffer, port_dword bytes, void *overlapped, void *routine, int write)
 {
-    port_overlapped *request = (port_overlapped *)overlapped;
+    port_callback_context *request = (port_callback_context *)overlapped;
     if (request == 0 || routine == 0) {
         SetLastError(PORT_ERROR_INVALID_PARAMETER);
         return 0;
@@ -134,7 +144,7 @@ static int port_transfer_ex(void *handle, void *buffer, port_dword bytes, void *
     if (error != 0) {
         // the transfer did not start (a read at or past the end of the file, a bad handle): the call fails and no
         // completion is queued, as ReadFileEx / WriteFileEx report errors they detect at once
-        port_apc_commit(0, 0, 0, 0);
+        port_apc_commit(0, 0, 0, 0, 0);
         request->internal = error == PORT_ERROR_HANDLE_EOF ? PORT_STATUS_END_OF_FILE : error;
         request->internal_high = 0;
         SetLastError(error);
@@ -142,7 +152,7 @@ static int port_transfer_ex(void *handle, void *buffer, port_dword bytes, void *
     }
     request->internal = PORT_STATUS_SUCCESS;
     request->internal_high = done;
-    port_apc_commit((port_completion_routine)routine, 0, done, overlapped);
+    port_apc_commit((port_completion_routine)routine, 0, done, overlapped, 0);
     SetLastError(0);
     return 1;
 }
@@ -159,11 +169,18 @@ int PORT_MS_ABI WriteFileEx(void *handle, const void *buffer, port_dword bytes, 
 
 port_dword PORT_MS_ABI SleepEx(port_dword milliseconds, int alertable)
 {
-    if (alertable && port_apc_deliver() != 0)
-        return PORT_WAIT_IO_COMPLETION;
-    Sleep(milliseconds);
-    if (alertable && port_apc_deliver() != 0)
-        return PORT_WAIT_IO_COMPLETION;
+    int pending = 0;
+    if (alertable && port_apc_deliver(&pending)) return PORT_WAIT_IO_COMPLETION;
+    if (pending && milliseconds) {
+        const port_dword start = (port_dword)GetTickCount();
+        do {
+            Sleep(1);
+            if (port_apc_deliver(&pending)) return PORT_WAIT_IO_COMPLETION;
+        } while (milliseconds == 0xffffffffu || (port_dword)GetTickCount() - start < milliseconds);
+    } else {
+        Sleep(milliseconds);
+        if (alertable && port_apc_deliver(&pending)) return PORT_WAIT_IO_COMPLETION;
+    }
     return 0;
 }
 
@@ -199,7 +216,7 @@ int PORT_MS_ABI port_apc_queue_thread(port_dword thread, void *routine, port_dwo
     port_apc_lock();
     const int queued = port_apc_count < PORT_APC_CAPACITY;
     if (queued)
-        port_apcs[port_apc_count++] = (port_apc){thread, (port_completion_routine)routine, error, bytes, context};
+        port_apcs[port_apc_count++] = (port_apc){thread, (port_completion_routine)routine, error, bytes, context, 0};
     port_apc_unlock();
     return queued;
 }

@@ -1,0 +1,2 @@
+# AppRun is executed directly by Linux, including from Windows-built packages.
+AppRun text eol=lf

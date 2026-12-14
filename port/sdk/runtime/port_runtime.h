@@ -23,6 +23,10 @@ void port_install_crash_handler(void);
 void PORT_MS_ABI port_set_exit_flush(void (PORT_MS_ABI *flush)(void));
 void port_exit_flush(void);
 
+// After the game loop starts, ordinary quit requests are consumed at a
+// frame boundary. A zero return leaves startup's immediate exit path intact.
+#include "../../../include/main/port_game_exit.h"
+
 // Poisoned data (port/tools/stubgen): retail data with real values that the game does not define in source yet.
 // Each datum has pages of its own; port_poison_table lists them, ending with a row of zeros.
 typedef struct port_poisoned_datum {

@@ -109,7 +109,7 @@ struct s_game_engine_setting_variant;
 
 #include "saved_games/saved_game_variant_file_types.h"
 #ifdef HALO3_64BIT
-#include "saved_games/saved_game_files_blf_variant.h"
+#include "platform/variant_layout.h"
 #include "saved_games/saved_game_files.h"
 #endif
 
@@ -170,7 +170,11 @@ public:
 
 typedef s_game_engine_setting_variant c_game_engine_variant;
 
-inline c_game_engine_base_variant *c_game_variant::get_active_variant_writeable()
+// PC saved-game metadata edits call this from saved_game_files.cpp.
+#if defined(_XBOX) && !defined(__clang__)
+inline
+#endif
+c_game_engine_base_variant *c_game_variant::get_active_variant_writeable()
 {
     c_game_engine_base_variant *variant = (c_game_engine_base_variant *)variant_storage;
     variant->set_built_in(false);
@@ -474,6 +478,24 @@ void c_game_variant::encode(c_bitstream *packet) const
 // @address 0x1d2708 game_variant_decode
 extern "C" bool game_variant_decode(c_game_variant *variant, c_bitstream *packet)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // The stream position tracks bytes fetched into a 64-bit window.
+    // Its last word is zero-padded. Check bits actually consumed as well.
+    const auto read_failed = [packet]() {
+        return packet->error_occurred() ||
+               packet->m_current.current_memory_bit_position > packet->m_data_size_bytes * 8;
+    };
+    const long engine = packet->read_integer("game-engine-index", 4);
+    if (read_failed() || engine < _game_engine_ctf || engine >= k_game_engine_type_count)
+        return false;
+    c_game_variant decoded;
+    decoded.set_game_engine_index((e_game_engine_type)engine);
+    decoded.get_active_variant_writeable()->decode(packet);
+    if (read_failed())
+        return false;
+    game_variant_set_from(variant, &decoded);
+    return true;
+#else
     bool result = false;
     variant->set_game_engine_index((e_game_engine_type)packet->read_integer("game-engine-index", 4));
     if (variant->get_game_engine_index() != _game_engine_base_variant)
@@ -482,6 +504,7 @@ extern "C" bool game_variant_decode(c_game_variant *variant, c_bitstream *packet
         result = true;
     }
     return result;
+#endif
 }
 // the size of the variant's engine structure, by engine type (callers pass the
 // engine type in r4 too; the body switches on the variant's own)
@@ -489,7 +512,9 @@ extern "C" bool game_variant_decode(c_game_variant *variant, c_bitstream *packet
 extern "C" long game_variant_get_size(const c_game_variant *variant, long engine_type)
 {
 #ifdef HALO3_64BIT
-    const long vptr_extra = (long)(sizeof(void *) - 4);
+    static_assert(offsetof(c_game_engine_slayer_variant, m_score_to_win) == 0x1b0 + variant_layout::k_shift,
+                  "Slayer score offset");
+    const long vptr_extra = variant_layout::k_shift;
 #else
     const long vptr_extra = 0;
 #endif
@@ -549,6 +574,14 @@ static void game_options_blf_swap_traits(c_player_traits &traits)
     game_options_blf_swap(traits.m_sensor_traits.m_motion_tracker_range);
 }
 
+// Swapping byte order is not an edit. The writable accessors clear the
+// built-in bit, potentially while the flag word is still in foreign byte order.
+template<typename t_mode>
+static t_mode &game_options_blf_mode(c_game_variant *variant)
+{
+    return *reinterpret_cast<t_mode *>(variant->variant_storage);
+}
+
 static void game_options_blf_swap_variant(c_game_variant *variant)
 {
     game_options_blf_swap(variant->m_checksum);
@@ -584,7 +617,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     {
     case _game_engine_ctf:
     {
-        c_game_engine_ctf_variant &ctf = *variant->get_ctf_variant_writeable();
+        auto &ctf = game_options_blf_mode<c_game_engine_ctf_variant>(variant);
         game_options_blf_swap(ctf.m_option_d);
         game_options_blf_swap(ctf.m_option_e);
         game_options_blf_swap(ctf.m_option_f);
@@ -594,7 +627,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_slayer:
     {
-        c_game_engine_slayer_variant &slayer = *variant->get_slayer_variant_writeable();
+        auto &slayer = game_options_blf_mode<c_game_engine_slayer_variant>(variant);
         game_options_blf_swap(slayer.m_score_to_win);
         game_options_blf_swap(slayer.m_kill_points);
         game_options_blf_swap_traits(slayer.m_leader_traits);
@@ -602,7 +635,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_oddball:
     {
-        c_game_engine_oddball_variant &oddball = *variant->get_oddball_variant_writeable();
+        auto &oddball = game_options_blf_mode<c_game_engine_oddball_variant>(variant);
         game_options_blf_swap(oddball.m_flags);
         game_options_blf_swap(oddball.m_score_to_win);
         game_options_blf_swap(oddball.m_carrying_points);
@@ -613,7 +646,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_king:
     {
-        c_game_engine_king_variant &king = *variant->get_king_variant_writeable();
+        auto &king = game_options_blf_mode<c_game_engine_king_variant>(variant);
         game_options_blf_swap(king.m_flags);
         game_options_blf_swap(king.m_score_to_win);
         game_options_blf_swap_traits(king.m_inside_hill_traits);
@@ -621,14 +654,14 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_sandbox:
     {
-        c_game_engine_sandbox_variant &sandbox = *variant->get_sandbox_variant_writeable();
+        auto &sandbox = game_options_blf_mode<c_game_engine_sandbox_variant>(variant);
         game_options_blf_swap(sandbox.m_respawn_time);
         game_options_blf_swap_traits(sandbox.m_player_traits);
         break;
     }
     case _game_engine_vip:
     {
-        c_game_engine_vip_variant &vip = *variant->get_vip_variant_writeable();
+        auto &vip = game_options_blf_mode<c_game_engine_vip_variant>(variant);
         game_options_blf_swap(vip.m_score_to_win_round);
         game_options_blf_swap(vip.m_variant_flags);
         game_options_blf_swap(vip.m_influence_radius);
@@ -639,14 +672,14 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_juggernaut:
     {
-        c_game_engine_juggernaut_variant &juggernaut = *variant->get_juggernaut_variant_writeable();
+        auto &juggernaut = game_options_blf_mode<c_game_engine_juggernaut_variant>(variant);
         game_options_blf_swap(juggernaut.m_score_to_win);
         game_options_blf_swap_traits(juggernaut.m_juggernaut_traits);
         break;
     }
     case _game_engine_territories:
     {
-        c_game_engine_territories_variant &territories = *variant->get_territories_variant_writeable();
+        auto &territories = game_options_blf_mode<c_game_engine_territories_variant>(variant);
         game_options_blf_swap(territories.m_flags);
         game_options_blf_swap(territories.m_respawn_on_capture);
         game_options_blf_swap(territories.m_capture_time);
@@ -656,7 +689,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_assault:
     {
-        c_game_engine_assault_variant &assault = *variant->get_assault_variant_writeable();
+        auto &assault = game_options_blf_mode<c_game_engine_assault_variant>(variant);
         game_options_blf_swap(assault.m_assault_flags);
         game_options_blf_swap(assault.m_respawn);
         game_options_blf_swap(assault.m_game_type);
@@ -673,7 +706,7 @@ static void game_options_blf_swap_variant(c_game_variant *variant)
     }
     case _game_engine_infection:
     {
-        c_game_engine_infection_variant &infection = *variant->get_infection_variant_writeable();
+        auto &infection = game_options_blf_mode<c_game_engine_infection_variant>(variant);
         game_options_blf_swap(infection.m_safe_haven_movement_time);
         game_options_blf_swap_traits(infection.m_traits);
         game_options_blf_swap_traits(infection.m_first_zombie_traits);
@@ -688,12 +721,12 @@ void game_variant_encode_blf(void *destination, const c_game_variant *variant)
 {
     s_blf_game_variant_payload payload = {};
     payload.engine_type = variant->get_game_engine_index();
-    const long size = game_variant_get_size(variant, payload.engine_type) - sizeof(void *);
-    memcpy(payload.engine_data, variant->variant_storage + sizeof(void *), size);
+    const long size = game_variant_get_size(variant, payload.engine_type) - variant_layout::k_live_slot;
+    memcpy(payload.engine_data, variant_layout::fields(variant), size);
     memcpy(destination, &payload, sizeof(payload));
 }
 
-static bool game_options_decode_blf_variant(const char *chunk, long payload_size, bool swap, c_game_variant *variant)
+bool game_variant_decode_blf(const char *chunk, long payload_size, bool swap, c_game_variant *variant)
 {
     if (payload_size != sizeof(s_blf_game_variant_payload))
         return false;
@@ -706,7 +739,7 @@ static bool game_options_decode_blf_variant(const char *chunk, long payload_size
         return false;
 
     variant->recreate_variant_vtable_for_game_engine_index((e_game_engine_type)payload.engine_type);
-    const long size = game_variant_get_size(variant, payload.engine_type) - sizeof(void *);
+    const long size = game_variant_get_size(variant, payload.engine_type) - variant_layout::k_live_slot;
     const char *data = payload.engine_data;
 
     // Older PC builds wrote the native vptr. Identify the widened layout using
@@ -717,15 +750,16 @@ static bool game_options_decode_blf_variant(const char *chunk, long payload_size
         const size_t type_offset = offsetof(c_game_variant, file_type) - offsetof(c_game_variant, m_checksum);
         const long expected_type = game_engine_index_to_saved_game_file_type((e_game_engine_type)payload.engine_type);
         long native_engine, native_type, disk_engine, disk_type;
-        memcpy(&native_engine, data + engine_offset + 4, sizeof(native_engine));
-        memcpy(&native_type, data + type_offset + 4, sizeof(native_type));
+        memcpy(&native_engine, data + engine_offset + variant_layout::k_shift, sizeof(native_engine));
+        memcpy(&native_type, data + type_offset + variant_layout::k_shift, sizeof(native_type));
         memcpy(&disk_engine, data + engine_offset, sizeof(disk_engine));
         memcpy(&disk_type, data + type_offset, sizeof(disk_type));
         if (native_engine == payload.engine_type && native_type == expected_type &&
             (disk_engine != payload.engine_type || disk_type != expected_type))
-            data += 4;
+            data += variant_layout::k_shift;
     }
-    memcpy(variant->variant_storage + sizeof(void *), data, size);
+    memcpy(variant_layout::fields(variant), data, size);
+    memset(variant_layout::fields(variant) + size, 0, sizeof(variant->variant_storage) - variant_layout::k_live_slot - size);
     if (swap)
         game_options_blf_swap_variant(variant);
     return true;
@@ -766,7 +800,7 @@ bool s_blffile_game_variant::copy_to_and_validate(c_game_variant *variant, bool 
                 bool validated = false;
 #ifdef HALO3_64BIT
                 c_game_variant decoded;
-                if (!game_options_decode_blf_variant(chunk, payload_size, swap, &decoded))
+                if (!game_variant_decode_blf(chunk, payload_size, swap, &decoded))
                     break;
                 variant->copy_from_and_validate(&decoded);
 #else
@@ -2077,11 +2111,11 @@ bool c_game_engine_base_variant::can_be_cast_to(e_game_engine_type engine_type, 
 // addressed by offset: the union of engine variants starts at +4 and each parameter reads its own
 // byte, word or bit. A parameter whose value is a name reads its index and returns the name's id.
 #ifdef HALO3_64BIT
-#define U8(b, o) (*(unsigned char *)((char *)(b) + (o) + (sizeof(void *) - 4)))
-#define S8(b, o) (*(signed char *)((char *)(b) + (o) + (sizeof(void *) - 4)))
-#define U16(b, o) (*(unsigned short *)((char *)(b) + (o) + (sizeof(void *) - 4)))
-#define S16(b, o) (*(short *)((char *)(b) + (o) + (sizeof(void *) - 4)))
-#define U32(b, o) (*(unsigned int *)((char *)(b) + (o) + (sizeof(void *) - 4)))
+#define U8(b, o) (*(unsigned char *)((char *)(b) + (o) + variant_layout::k_shift))
+#define S8(b, o) (*(signed char *)((char *)(b) + (o) + variant_layout::k_shift))
+#define U16(b, o) (*(unsigned short *)((char *)(b) + (o) + variant_layout::k_shift))
+#define S16(b, o) (*(short *)((char *)(b) + (o) + variant_layout::k_shift))
+#define U32(b, o) (*(unsigned int *)((char *)(b) + (o) + variant_layout::k_shift))
 #else
 #define U8(b, o) (*(unsigned char *)((char *)(b) + (o)))
 #define S8(b, o) (*(signed char *)((char *)(b) + (o)))
@@ -9744,7 +9778,7 @@ bool c_game_variant::is_equal_to(const c_game_variant *other) const
     {
         long variant_size = game_variant_get_size(this, get_game_engine_index());
 #ifdef HALO3_64BIT
-        equal &= memcmp(&variant_storage[sizeof(void *)], &other->variant_storage[sizeof(void *)], variant_size - (long)sizeof(void *)) == 0;
+        equal &= memcmp(variant_layout::fields(this), variant_layout::fields(other), variant_size - variant_layout::k_live_slot) == 0;
 #else
         equal &= memcmp(&variant_storage[4], &other->variant_storage[4], variant_size - 4) == 0;
 #endif
@@ -9803,10 +9837,14 @@ void c_game_variant::recreate_variant_vtable_for_game_engine_index(e_game_engine
 // @address 0x1d2780 game_variant_set_from
 extern "C" void game_variant_set_from(c_game_variant *variant, const c_game_variant *source)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (variant == source)
+        return;
+#endif
     variant->recreate_variant_vtable_for_game_engine_index((e_game_engine_type)source->engine_type);
     long size = game_variant_get_size(variant, source->engine_type);
 #ifdef HALO3_64BIT
-    memcpy(variant->variant_storage + sizeof(void *), source->variant_storage + sizeof(void *), size - (long)sizeof(void *));
+    memcpy(variant_layout::fields(variant), variant_layout::fields(source), size - variant_layout::k_live_slot);
 #else
     memcpy(variant->variant_storage + 4, source->variant_storage + 4, size - 4);
 #endif
@@ -9906,6 +9944,29 @@ extern "C" void game_engine_variant_set_metadata(void *variant, const s_saved_ga
 extern "C" unsigned __int64 game_variant_compute_unique_id(const c_game_variant *variant)
 {
     s_network_http_request_hash hash;
+#ifdef HALO3_64BIT
+    // Preserve retail date normalization. Hash the original 604-byte input
+    // with deterministic padding, independent of the dispatch address.
+    s_blf_game_variant_payload payload;
+    if (variant->get_active_variant()->get_built_in())
+    {
+        c_game_variant copy;
+        game_variant_set_from(&copy, variant);
+        s_saved_game_item_metadata_packed metadata;
+        memcpy(&metadata, &copy.get_active_variant()->m_metadata, sizeof(metadata));
+        metadata.date = 0;
+        game_engine_variant_set_metadata(copy.variant_storage, &metadata);
+        game_variant_encode_blf(&payload, &copy);
+    }
+    else
+    {
+        game_variant_encode_blf(&payload, variant);
+    }
+    security_calculate_hash(payload.engine_data, sizeof(payload.engine_data), false, &hash);
+    unsigned __int64 id;
+    memcpy(&id, hash.hash, sizeof(id));
+    return id;
+#else
     s_saved_game_item_metadata_packed metadata;
     const char *data;
     if (variant->get_active_variant()->get_built_in())
@@ -9923,4 +9984,5 @@ extern "C" unsigned __int64 game_variant_compute_unique_id(const c_game_variant 
     }
     security_calculate_hash(data, sizeof(variant->variant_storage) - 4, false, &hash);
     return *(const unsigned __int64 *)hash.hash;
+#endif
 }

@@ -1,6 +1,9 @@
 // blamlibxbox/cache_file_tag_resource_runtime.obj: from the records 0x86410 0x86628 0x866c8 0x86740 0x86878 0x86918 0x86ac8 0x86b08 0x879a0 0x879d8 0x87a10 0x87a40 0x88570 0x88b10 0x88bd8 0x88d50 0x101958 0x1019e0 0x141860 0x141b80 0x15fe58 0x19a168 0x1acb38 0x1aefc8 0x1aefe0 0x1af008 0x1af018 0x1af0a0 0x1af0e0 0x1af1d0 0x1af210 0x1af2b8 0x1af2c8 0x1af3b0 0x1af400 0x1af5e0 0x1af798 0x1af880 0x1afa20 0x1afa30 0x1afa40 0x1afa48 0x1afa68 0x1afb50 0x1afda8 0x1afe48 0x1aff08 0x1b0230 0x1b03a0 0x1b0400 0x1b05d8 0x1b12e0 0x1b13d8 0x1b13f8 0x1b1658 0x1b1ac8 0x1b1b68 0x1b1bf8 0x1b1c80 0x1b1e38 0x1b1f80 0x1b21e0 0x1b2290 0x1b22f8 0x1b23d0 0x1b24b0 0x1b26e8 0x1b2790 0x1b27c8 0x1b2838 0x1b2ab0 0x1b2c60 0x1b2cc8 0x1b2ce8 0x1b2d00 0x1b2d40 0x1b2e68 0x1b2f18 0x1b2f40 0x1b2f50 0x1b2fc8 0x1b30c8 0x1b3270 0x1b3368 0x1b33c0 0x1b3428 0x1b3460 0x1b3498 0x1b3508 0x1b3828 0x1b3a50 0x1b3b40 0x1b3c18 0x1b3d08 0x1b3e10 0x1b3f00 0x1b3fd8 0x1b4130 0x1b4220 0x1b4298 0x1b4308 0x1b4360 0x1b43c8 0x1b44a0 0x1b4520 0x1b4750 0x1b48f0 0x1b4e00 0x1b5468 0x1b5670 0x1b5750 0x1b58c8 0x1b5a78 0x1b5c60 0x1b5d80 0x1b5ef8 0x1b6ef0 0x21a688 0x21abb8 0x21ae60 0x21ba88 0x21bb78 0x21bc58 0x21bcd0 0x21bfd8 0x21c168 0x21c278 0x21c388 0x21c490 0x21c4f8 0x21c6e8 0x21fe50 0x21ff58 0x21ffc8 0x220028 0x220088 0x220168 0x220218
 // @flags /TP /O2 /Oc
 #include "saved_games/game_state_xenon_externs.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/native_streaming.h"
+#endif
 #include "shell/utility_drive.h"
 #include "memory/runtime_state_allocation.h"
 #include "memory/physical_memory_map_types.h"
@@ -25,6 +28,7 @@
 #include "cache/cache_file_globals.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "cache/cache_file_mods.h"
+#include "cache/cache_file_lifecycle.h"
 extern "C" int __cdecl port_mod_map_is_overlay(const char *xbox_path);
 static bool g_local_mod_resources;
 #endif
@@ -819,6 +823,18 @@ static __forceinline void cache_file_tag_resource_runtime_bit_vector_clear(unsig
 void *s_cache_file_tag_resource_slots::try_and_get(int slot_index, int load_mode, int token, c_game_state_proc_listener *listener)
 {
     void *result = NULL;
+#if !defined(_XBOX) || defined(__clang__)
+    // A released slot may still own storage below another live allocation.
+    // Keep its physical size for the eventual window advance. A larger request
+    // must retry after the slots above it have been released.
+    const s_cache_file_tag_resource_request &held = request_data.requests[slot_index];
+    if (held.resource != NULL)
+    {
+        if (token > held.token)
+            return NULL;
+        token = held.token;
+    }
+#endif
     cache_file_tag_resource_runtime_prepare(&request_data, slot_index, token);
     if (request_data.requests[(__int64)slot_index].resource == NULL)
     {
@@ -3437,15 +3453,26 @@ extern "C" bool asynchronous_io_arena_open_file(c_asynchronous_io_arena *arena, 
     file_location_get_full_path(file.location, file.path, full_path.get_buffer(), 256);
     void *handle = CreateFileA(full_path.get_string(), 0x80000000, 3, 0, 3, 0x70000000, 0);
     if (handle != (void *)-1) {
+#if !defined(_XBOX) || defined(__clang__)
+        if (!port_cache_io_bind(arena->completion_port, handle, file_index)) {
+            CloseHandle(handle);
+            return false;
+        }
+#else
         CreateIoCompletionPort(handle, arena->completion_port, file_index, 1);
+#endif
         arena->files[file_index].handle = handle;
         arena->files[file_index].outstanding_io_count = 0;
         arena->valid_files.set(file_index, true);
         return true;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    return false;
+#else
     c_static_string<256> error;
     error.print("failed to open '%s', GetLastError()==%d", full_path.get_string(), GetLastError());
     main_halt_and_display_errors();
+#endif
 }
 
 // @address 0x22b700 asynchronous_io_arena_handle_bulk_reads
@@ -4158,6 +4185,11 @@ void c_cache_file_tag_resource_runtime_manager::initialize_for_new_map(tag_heade
     c_wrapped_array<const s_cache_file_tag_resource_vtable *> resource_vtables, s_cache_file_tag_resource_codec_resolver *codec_resolver)
 {
     c_cache_file_tag_resource_runtime_manager_storage *manager = (c_cache_file_tag_resource_runtime_manager_storage *)this;
+#if !defined(_XBOX) || defined(__clang__)
+    // Start here, after tag validation. Failed opens must not consume the
+    // previous map's relocation history before a retry can use it.
+    port_resource_begin_map();
+#endif
     long previous_game_mode = manager->m_previous_game_mode;
     cache_file_tag_resource_physical_memory_push_stage();
     c_basic_buffer<void> region = cache_file_tag_resource_physical_memory_get_stage_buffer();
@@ -4335,6 +4367,11 @@ void c_cache_file_tag_resource_runtime_manager::initialize_for_new_map(tag_heade
         manager->m_relocations.reset();
         manager->m_locked = false;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    // Every adopted page passed through set_page_ready, which recorded
+    // its converted contents in the new table. Drop everything left over.
+    port_resource_finish_relocation();
+#endif
 }
 
 

@@ -168,13 +168,21 @@ static __forceinline void render_cameras_calculate_safe_bounds(const rectangle2d
     if (bounds->y0 < safe->y0) clipped->y0 = safe->y0;
     if (bounds->y1 > safe->y1) clipped->y1 = safe->y1;
 }
+#if !defined(_XBOX) || defined(__clang__)
+#include "platform/renderer.h"
+#else
 extern "C" unsigned int port_vk_render_resolution_scale(void);
+#endif
 
 const view_config &splitscreen_view_config(bool widescreen, long count, long screen)
 {
     if (widescreen && ((count == 2 && screen < 2) || (count == 3 && screen == 0)) &&
         (c_rasterizer::render_globals.width != 1152 || c_rasterizer::render_globals.height != 640 ||
+#if !defined(_XBOX) || defined(__clang__)
+            port_renderer_resolution_scale() > 1))
+#else
             port_vk_render_resolution_scale() > 1))
+#endif
     {
         // The standard-aspect row also selects the full-width, half-height intermediate render target.
         return k_interface_splitscreen_view_configs[0][count - 1][screen];

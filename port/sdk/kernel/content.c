@@ -7,6 +7,9 @@
 // header beside it holds the package's own file name and display name (XCONTENT_DATA). The host name is the file name
 // in lower case (the Xbox's file names ignore case, Linux's do not) with every byte but a-z 0-9 _ - and an inner .
 // written as %XX, so any file name the title makes is one host directory on both hosts.
+// Halo 3 Forge maps also have a loose-file representation. Save As writes a single
+// content/<owner>/4D5307E6/00000001/forge/<name>.blf. The shared drop-in folder
+// is <data>/forge. Both use the BLF's own header as the catalogue record.
 //
 // Downloadable content (marketplace packages every profile shares: owner 0, XCONTENTTYPE_MARKETPLACE) comes from more
 // places, so that a map pack can be dropped in as it was downloaded:
@@ -24,6 +27,7 @@
 // write through the drive are ERROR_ACCESS_DENIED. A name found in several places is the first: the type directory's
 // package directories, its STFS files, then the drop-in directory's.
 #include "content.h"
+#include "forge_blf.h"
 #include "stfs.h"
 #include "storage.h"
 #include "storage_host.h"
@@ -326,7 +330,7 @@ static port_dword port_make_package(const char *directory, const char *header, c
 
 // ---- downloadable content: where it comes from ----
 
-enum { k_source_package, k_source_stfs, k_source_folder };
+enum { k_source_package, k_source_stfs, k_source_folder, k_source_forge };
 
 static int port_is_dlc(unsigned long long owner, port_dword content_type)
 {
@@ -624,6 +628,124 @@ port_dword PORT_MS_ABI port_content_device_space(unsigned long long *total, unsi
     return port_host_disk_space(path, total, available);
 }
 
+// Loose Forge maps. Keep the game's "usermap..." identity, but mount one .blf,
+// without creating a package, header, extracted copy or persistent index.
+static int port_forge_owner(unsigned long long owner, port_dword title_id, port_dword type)
+{
+    return owner != 0 && title_id == 0x4d5307e6 && type == 1;
+}
+
+static int port_forge_generated(const char *name, port_size length)
+{
+    // "usermap" followed by %016lX%lX (time and the title's counter).
+    if (length < 24 || length > 31 || !port_same_bytes((const unsigned char *)name,
+            (const unsigned char *)"usermap", 7))
+        return 0;
+    for (port_size i = 7; i < length; ++i)
+        if (port_hex_digit(name[i]) < 0)
+            return 0;
+    return 1;
+}
+
+static int port_forge_name(const char *entry, int dropped, char name[PORT_CONTENT_FILE_NAME + 1])
+{
+    const port_size length = port_length(entry);
+    if (entry[0] == '.' || length <= 4 || length >= PORT_CONTENT_HOST_ENTRY ||
+        !port_same_name_ignoring_case(entry + length - 4, ".blf"))
+        return 0;
+    if (!dropped && port_forge_generated(entry, length - 4)) {
+        __builtin_memcpy(name, entry, length - 4);
+        name[length - 4] = 0;
+        return 1;
+    }
+    // Arbitrary names, including long names, need a stable 42-byte catalogue key.
+    // Never use the title or the metadata ID as a filename: both can be duplicated.
+    unsigned long long hash = 14695981039346656037ull;
+    for (port_size i = 0; i < length; ++i)
+        hash = (hash ^ (unsigned char)entry[i]) * 1099511628211ull;
+    __builtin_memcpy(name, dropped ? "usermap-d" : "usermap-p", 9);
+    port_hex_text(hash, 16, name + 9);
+    return 1;
+}
+
+typedef struct port_forge_lookup {
+    const char *key;
+    int dropped;
+    char entry[PORT_CONTENT_HOST_ENTRY];
+} port_forge_lookup;
+
+static int port_forge_match(void *context, const char *entry, int is_directory)
+{
+    port_forge_lookup *find = (port_forge_lookup *)context;
+    char name[PORT_CONTENT_FILE_NAME + 1];
+    if (!is_directory && port_forge_name(entry, find->dropped, name) &&
+        port_same_name_ignoring_case(name, find->key)) {
+        __builtin_memcpy(find->entry, entry, port_length(entry) + 1);
+        return 0;
+    }
+    return 1;
+}
+
+// Resolve a saved map under the content lock. Legacy package directories take
+// precedence. Only a game-generated name may create a new file in a profile.
+static port_dword port_forge_target(const port_content_package *package, int create,
+    char path[PORT_STORAGE_PATH], int *exists, int *loose)
+{
+    if (!port_forge_owner(package->owner, package->title_id, package->content_type))
+        return PORT_ERROR_SUCCESS;
+    char key[PORT_CONTENT_HOST_NAME], directory[PORT_STORAGE_PATH];
+    if (!port_host_name(package->file_name, key))
+        return PORT_ERROR_INVALID_NAME;
+    if (port_same_text(key, "forge"))
+        return PORT_ERROR_ACCESS_DENIED; // never treat the whole saved-map directory as one package
+    if (*exists)
+        return PORT_ERROR_SUCCESS;
+    port_size length = port_length(key);
+    const int generated = port_forge_generated(key, length);
+    int dropped = 0;
+    if (!generated) {
+        if (length != 25 || !port_same_bytes((const unsigned char *)key, (const unsigned char *)"usermap-", 8) ||
+            (key[8] != 'p' && key[8] != 'd'))
+            return PORT_ERROR_SUCCESS;
+        dropped = key[8] == 'd';
+    }
+    *loose = 1;
+    if (dropped) {
+        if (!port_storage_data_file("forge", directory))
+            return PORT_ERROR_PATH_NOT_FOUND;
+    } else {
+        char type[PORT_STORAGE_PATH];
+        port_size n;
+        if (!port_type_directory(package->owner, package->title_id, package->content_type, type, &n) ||
+            !port_join(directory, type, "forge"))
+            return PORT_ERROR_FILENAME_EXCED_RANGE;
+    }
+    if (!generated) {
+        port_forge_lookup find = { key, dropped, { 0 } };
+        port_dword result = port_host_list_directory(directory, port_forge_match, &find);
+        if (result || !find.entry[0])
+            return result ? result : PORT_ERROR_FILE_NOT_FOUND;
+        if (!port_join(path, directory, find.entry))
+            return PORT_ERROR_FILENAME_EXCED_RANGE;
+        *exists = 1;
+        return PORT_ERROR_SUCCESS;
+    }
+    __builtin_memcpy(key + length, ".blf", 5);
+    if (!port_join(path, directory, key))
+        return PORT_ERROR_FILENAME_EXCED_RANGE;
+    port_host_match_case(path, port_length(directory));
+    void *file;
+    unsigned long long size;
+    port_dword result = port_host_open_read(path, &file, &size);
+    if (result == PORT_ERROR_SUCCESS) {
+        *exists = 1;
+        return port_host_close(file, 0);
+    }
+    if (result != PORT_ERROR_FILE_NOT_FOUND && result != PORT_ERROR_PATH_NOT_FOUND)
+        return result;
+    return create ? port_host_make_directories(directory) : PORT_ERROR_SUCCESS;
+}
+
 static int port_dlc_resolve(const port_content_package *package, int *kind, char source[PORT_STORAGE_PATH]);
 
 // Downloadable content found outside the type directory (an STFS package file, a drop-in directory): opened read-only,
@@ -684,7 +806,13 @@ port_dword PORT_MS_ABI port_content_open(const char *root, const port_content_pa
             return port_content_open_dlc(root, kind, source, creation, disposition);
     }
     port_content_lock();
-    const int exists = port_host_directory_exists(directory);
+    int exists = port_host_directory_exists(directory), loose = 0;
+    result = port_forge_target(package, creation == k_create_new || creation == k_create_always ||
+        creation == k_open_always, directory, &exists, &loose);
+    if (result != PORT_ERROR_SUCCESS) {
+        port_content_unlock();
+        return result;
+    }
     const int root_in_use = port_find_open_root(root) != 0 || port_storage_mounted_root(root, 0);
     int outcome = k_disposition_none;
     switch (creation) {
@@ -697,7 +825,7 @@ port_dword PORT_MS_ABI port_content_open(const char *root, const port_content_pa
     case k_create_always:
         if (exists && !root_in_use)
             result = port_directory_is_open(directory) ? PORT_ERROR_SHARING_VIOLATION
-                                                       : port_remove_package(directory, header);
+                : loose ? PORT_ERROR_SUCCESS : port_remove_package(directory, header);
         if (result == PORT_ERROR_SUCCESS)
             outcome = k_disposition_created;
         break;
@@ -717,7 +845,7 @@ port_dword PORT_MS_ABI port_content_open(const char *root, const port_content_pa
             result = PORT_ERROR_ALREADY_EXISTS; // a console opens the package before it empties it
         else if (port_directory_is_open(directory))
             result = PORT_ERROR_SHARING_VIOLATION;
-        else if ((result = port_host_empty_directory(directory)) == PORT_ERROR_SUCCESS)
+        else if (loose || (result = port_host_empty_directory(directory)) == PORT_ERROR_SUCCESS)
             outcome = k_disposition_opened;
         break;
     default:
@@ -726,19 +854,27 @@ port_dword PORT_MS_ABI port_content_open(const char *root, const port_content_pa
     }
     if (outcome != k_disposition_none && root_in_use) {
         // a create on a root in use still makes the package, as a console's does; nothing is mounted
-        if (outcome == k_disposition_created && !port_host_directory_exists(directory))
+        if (outcome == k_disposition_created && !loose && !port_host_directory_exists(directory))
             (void)port_make_package(directory, header, package);
         result = outcome == k_disposition_created ? PORT_ERROR_DUP_NAME : PORT_ERROR_ALREADY_EXISTS;
         outcome = k_disposition_none;
     }
-    if (outcome == k_disposition_created)
+    if (outcome == k_disposition_created && !loose)
         result = port_make_package(directory, header, package);
     port_open_package *slot = 0;
     if (outcome != k_disposition_none && result == PORT_ERROR_SUCCESS) {
         for (int i = 0; i < PORT_CONTENT_OPEN_CAPACITY && slot == 0; i++)
             if (port_open_packages[i].root[0] == 0)
                 slot = &port_open_packages[i];
-        result = slot == 0 ? PORT_ERROR_TOO_MANY_OPEN_FILES : port_storage_mount(root, directory, 0);
+        result = slot == 0 ? PORT_ERROR_TOO_MANY_OPEN_FILES :
+            loose ? port_storage_mount_forge(root, directory) : port_storage_mount(root, directory, 0);
+        // Reserve a new name until the async save arrives. For an overwrite the
+        // previous map remains intact until the atomic write succeeds.
+        if (result == PORT_ERROR_SUCCESS && loose && !exists) {
+            result = port_host_create_file_atomic(directory, "", 0);
+            if (result != PORT_ERROR_SUCCESS)
+                (void)port_storage_unmount(root);
+        }
     }
     if (outcome != k_disposition_none && result == PORT_ERROR_SUCCESS) {
         __builtin_memcpy(slot->directory, directory, port_length(directory) + 1);
@@ -783,12 +919,20 @@ port_dword PORT_MS_ABI port_content_delete(const port_content_package *package)
     int kind = k_source_package;
     char source[PORT_STORAGE_PATH];
     port_content_lock();
-    if (!port_host_directory_exists(directory))
+    int exists = port_host_directory_exists(directory), loose = 0;
+    result = port_forge_target(package, 0, directory, &exists, &loose);
+    if (result != PORT_ERROR_SUCCESS) {
+        port_content_unlock();
+        return result;
+    }
+    if (!exists)
         result = port_is_dlc(package->owner, package->content_type) && port_dlc_resolve(package, &kind, source)
                      ? PORT_ERROR_ACCESS_DENIED // downloadable content: the game does not delete it
                      : PORT_ERROR_FILE_NOT_FOUND;
     else if (port_directory_is_open(directory))
         result = PORT_ERROR_SHARING_VIOLATION;
+    else if (loose)
+        result = port_host_remove_file(directory);
     else
         result = port_remove_package(directory, header);
     port_content_unlock();
@@ -803,9 +947,10 @@ port_dword PORT_MS_ABI port_content_delete(const port_content_package *package)
 
 typedef struct port_list_item {
     char name[PORT_CONTENT_FILE_NAME + 1];   // the file name the title sees, terminated
-    unsigned char kind;                      // k_source_package, k_source_stfs, k_source_folder
+    unsigned char kind;                      // k_source_*
     unsigned char dropped;                   // found in the drop-in directory (else the type directory)
     char entry[PORT_CONTENT_HOST_ENTRY];     // its host directory entry
+    unsigned short forge_name[16];           // saved map title, from chdr
 } port_list_item;
 
 typedef struct port_listing {
@@ -814,6 +959,7 @@ typedef struct port_listing {
     port_dword seen;  // packages found
     char type_directory[PORT_STORAGE_PATH];
     char drop_directory[PORT_STORAGE_PATH]; // "" when the listing has none
+    char forge_directory[PORT_STORAGE_PATH];
     // the directory being visited
     int dropped;
     int dlc;
@@ -830,13 +976,13 @@ static int port_compare_names_ignoring_case(const char *a, const char *b)
     return (unsigned char)port_lower(a[i]) - (unsigned char)port_lower(b[i]);
 }
 
-static void port_list_add(port_listing *listing, const char *name, int kind, const char *entry)
+static port_list_item *port_list_add(port_listing *listing, const char *name, int kind, const char *entry)
 {
     if (port_length(entry) >= PORT_CONTENT_HOST_ENTRY)
-        return;
+        return 0;
     for (port_dword i = 0; i < listing->count; i++)
         if (port_compare_names_ignoring_case(listing->items[i].name, name) == 0)
-            return; // found before, in a place that comes first
+            return 0; // found before, in a place that comes first
     // insertion into file-name order
     port_dword at = listing->count;
     while (at > 0 && port_compare_names_ignoring_case(listing->items[at - 1].name, name) > 0)
@@ -844,7 +990,7 @@ static void port_list_add(port_listing *listing, const char *name, int kind, con
     listing->seen++;
     if (listing->count == PORT_CONTENT_LIST_CAPACITY) {
         if (at == PORT_CONTENT_LIST_CAPACITY)
-            return; // after every name kept
+            return 0; // after every name kept
         listing->count--; // the last name kept makes room
     }
     for (port_dword i = listing->count; i > at; i--)
@@ -856,6 +1002,32 @@ static void port_list_add(port_listing *listing, const char *name, int kind, con
     item->dropped = (unsigned char)listing->dropped;
     __builtin_memcpy(item->entry, entry, port_length(entry) + 1);
     listing->count++;
+    return item;
+}
+
+// The catalogue is paged. Read only the prefix during enumeration, then
+// validate the complete file when the player selects it.
+static int port_list_forge(void *context, const char *entry, int is_directory)
+{
+    port_listing *listing = (port_listing *)context;
+    char name[PORT_CONTENT_FILE_NAME + 1], path[PORT_STORAGE_PATH];
+    const char *directory = listing->dropped ? listing->drop_directory : listing->forge_directory;
+    if (is_directory || !port_forge_name(entry, listing->dropped, name) || !port_join(path, directory, entry))
+        return 1;
+    unsigned long long size;
+    void *file;
+    if (port_host_open_read(path, &file, &size) != PORT_ERROR_SUCCESS)
+        return 1;
+    unsigned char prefix[PORT_FORGE_VARIANT], metadata[PORT_FORGE_METADATA_SIZE];
+    if (size >= PORT_FORGE_FILE_SIZE && size <= PORT_FORGE_MAX_SIZE &&
+        port_host_read_at(file, 0, prefix, sizeof(prefix)) == PORT_ERROR_SUCCESS &&
+        port_forge_blf_header(prefix, sizeof(prefix), metadata)) {
+        port_list_item *item = port_list_add(listing, name, k_source_forge, entry);
+        if (item)
+            __builtin_memcpy(item->forge_name, metadata + 8, sizeof(item->forge_name));
+    }
+    port_host_close(file, 0);
+    return 1;
 }
 
 static int port_list_visit(void *context, const char *name, int is_directory)
@@ -867,6 +1039,8 @@ static int port_list_visit(void *context, const char *name, int is_directory)
         return 1;
     }
     if (is_directory) {
+        if (listing->forge_directory[0] && port_same_name_ignoring_case(name, "forge"))
+            return 1; // reserved for loose maps, never a package itself
         char file_name[PORT_CONTENT_FILE_NAME + 1];
         if (port_length(name) >= PORT_CONTENT_HOST_NAME || !port_file_name_from_host(name, file_name))
             return 1;
@@ -901,10 +1075,23 @@ static port_dword port_list_sources(unsigned long long owner, port_dword title_i
     listing->drop_directory[0] = 0;
     if (!port_type_directory(owner, title_id, content_type, listing->type_directory, &length))
         return PORT_ERROR_PATH_NOT_FOUND;
+    listing->forge_directory[0] = 0;
+    if (port_forge_owner(owner, title_id, content_type) &&
+        !port_join(listing->forge_directory, listing->type_directory, "forge"))
+        return PORT_ERROR_FILENAME_EXCED_RANGE;
     listing->dropped = 0;
     port_dword result = port_host_list_directory(listing->type_directory, port_list_visit, listing);
     if (result == PORT_ERROR_PATH_NOT_FOUND)
         result = PORT_ERROR_SUCCESS; // nothing of this type yet
+    if (result == PORT_ERROR_SUCCESS && listing->forge_directory[0]) {
+        // Optional drop-in folders must not hide other saves if unreadable.
+        (void)port_host_list_directory(listing->forge_directory, port_list_forge, listing);
+        if (port_storage_data_file("forge", listing->drop_directory)) {
+            (void)port_host_make_directories(listing->drop_directory);
+            listing->dropped = 1;
+            (void)port_host_list_directory(listing->drop_directory, port_list_forge, listing);
+        }
+    }
     if (result == PORT_ERROR_SUCCESS && listing->dlc && port_drop_directory(listing->drop_directory)) {
         listing->dropped = 1;
         const port_dword dropped = port_host_list_directory(listing->drop_directory, port_list_visit, listing);
@@ -956,7 +1143,9 @@ port_dword PORT_MS_ABI port_content_list(unsigned long long owner, port_dword ti
             char path[PORT_STORAGE_PATH], real_name[PORT_CONTENT_HOST_NAME], package_name[PORT_CONTENT_DLC_NAME + 1];
             port_content_package named = *package;
             port_stfs_summary summary;
-            if (item->kind == k_source_package && port_join(path, directory, item->entry) &&
+            if (item->kind == k_source_forge) {
+                __builtin_memcpy(package->display_name, item->forge_name, sizeof(item->forge_name));
+            } else if (item->kind == k_source_package && port_join(path, directory, item->entry) &&
                 port_length(path) + sizeof(".header") <= PORT_STORAGE_PATH) {
                 __builtin_memcpy(path + port_length(path), ".header", sizeof(".header"));
                 if (port_read_header(path, &named) && port_host_name(named.file_name, real_name) &&

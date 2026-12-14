@@ -9,6 +9,8 @@
 // NaNs and infinities never reach the device (they become silence).
 #include "port_audio.h"
 #include "audio_host.h"
+#include "../xhv/xhv_voice.h"
+#include "../runtime/port_config.h"
 
 #define RING_FRAMES PORT_AUDIO_RING_FRAMES
 #define MASTER_CHANNELS 6
@@ -78,6 +80,13 @@ unsigned PORT_MS_ABI port_audio_write(const float *frames, unsigned count)
         float *slot = &g_ring[((head + i) % RING_FRAMES) * MASTER_CHANNELS];
         for (unsigned c = 0; c < MASTER_CHANNELS; c++)
             slot[c] = frames[i * MASTER_CHANNELS + c];
+    }
+    if (xhv_party_active()) {
+        unsigned start = head % RING_FRAMES;
+        unsigned n = count < RING_FRAMES - start ? count : RING_FRAMES - start;
+        float gain = port_config_voice_chat_gain();
+        xhv_party_mix(g_ring + start * MASTER_CHANNELS, n, MASTER_CHANNELS, gain);
+        if (n < count) xhv_party_mix(g_ring, count - n, MASTER_CHANNELS, gain);
     }
     __atomic_store_n(&g_ring_head, head + count, __ATOMIC_RELEASE);
     return count;

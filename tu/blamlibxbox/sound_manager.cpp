@@ -596,8 +596,17 @@ static __forceinline void sound_manager_sound_playback_controllers_dispose()
 void sound_dispose()
 {
     if (--g_sound_initialization_count == 0) {
+#if !defined(_XBOX) || defined(__clang__)
+        // Voice callbacks borrow cache data. Release voices and join the
+        // mixer before disposing their samples and allocation records.
+        sound_manager_platform_sound_dispose();
+        sound_manager_sound_cache_delete();
+        g_sound_cache_globals.sounds = 0;
+        g_sound_cache_globals.lruv = 0;
+#else
         sound_manager_sound_cache_delete();
         sound_manager_platform_sound_dispose();
+#endif
         sound_manager_sound_effect_manager_dispose();
         sound_manager_looping_sound_dispose();
         sound_manager_sound_playback_controllers_dispose();
@@ -3074,6 +3083,11 @@ extern "C" {
 // @address 0x1b2bc8 ?sound_idle@@YAXXZ
 void sound_idle(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // A blocking file close can pump idle work during shell teardown.
+    if (!g_sound_manager_globals || g_sound_initialization_count <= 0 || g_thread_should_exit[5].peek())
+        return;
+#endif
     unsigned long now = GetTickCount();
     s_sound_manager_globals *globals = sound_manager_globals_view_get();
     long elapsed = (long)now - (long)globals->reset_time;

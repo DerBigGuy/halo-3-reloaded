@@ -906,7 +906,12 @@ extern "C" unsigned char main_game_load_scenario(game_options *options)
                     out_state.required_designer_zone_mask |= entry->designer_zone_required_mask;
                     long zone_data = scenario_zone_set_get_data();
                     cache_file_tag_resource_set_active_state(g_geometry_globals.manager, global_scenario_index, zone_data, &out_state);
+#if !defined(_XBOX) || defined(__clang__)
+                    // A failed initial zone can still unwind the entire map.
+                    advance = scenario_try_commit_zone_resources(true);
+#else
                     advance = scenario_commit_zone_resources(1);
+#endif
                 }
                 if (advance != 0)
                     result = true;
@@ -925,7 +930,13 @@ extern "C" unsigned char main_game_load_scenario(game_options *options)
             main_game_globals.status = 0;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    // main_game_change_immediate already recovers a failed level through
+    // main_game_load_panic. Never recurse if the recovery menu itself fails.
+    if (!result && (options->game_mode == 3 || g_main_game_load_panic_in_progress))
+#else
     if (!result)
+#endif
         main_halt_and_display_errors();
     input_abstraction_globals.last_update_milliseconds = GetTickCount();
     input_update();

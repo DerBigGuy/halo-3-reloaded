@@ -49,13 +49,13 @@ enum { k_kind_choice, k_kind_number, k_kind_rate, k_kind_flag, k_kind_text, k_ki
 #define CONFIG_RESOLUTION_MAX_WIDTH 7680ul
 #define CONFIG_RESOLUTION_MAX_HEIGHT 4320ul
 #define CONFIG_RESOLUTION_MAX_PIXELS (5120ul * 2160ul)
-enum { k_section_display, k_section_audio, k_section_network, k_section_paths, k_section_input, k_section_bindings,
-       k_section_count };
+enum { k_section_display, k_section_audio, k_section_network, k_section_paths, k_section_input, k_section_engine,
+       k_section_bindings, k_section_count };
 
 // The Live server a new halo3.ini names: Halo 3 Online. A file still naming the old default (SlopBox Live, written by
 // earlier builds as their default) is taken as this one.
 #define PORT_CONFIG_DEFAULT_LIVE_SERVER "https://34-68-131-83.sslip.io"
-static const char *const k_sections[k_section_count] = { "display", "audio", "network", "paths", "input", "bindings" };
+static const char *const k_sections[k_section_count] = { "display", "audio", "network", "paths", "input", "engine", "bindings" };
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
 static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", 0 };
@@ -199,6 +199,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "original",
       "how a controller's look stick turns the view: original (Halo 3's own) or modern (a small round\n"
       "dead zone, even diagonals, turn acceleration only with the stick pushed right over)" },
+    { k_section_engine, "native_streaming", "HALO3_NATIVE_STREAMING", k_kind_flag, 0, 0, 0, 0, "1",
+      "Use native map and sound reads (1) or the compatibility reader (0). Restart to apply." },
 #define CONFIG_BINDING_ROW(id, key, label, modern, classic) \
     { k_section_bindings, key, "", k_kind_binding, 1, 0, 0, 0, modern, "" },
     PORT_KBM_ACTIONS(CONFIG_BINDING_ROW)
@@ -213,6 +215,7 @@ static int binding_setting(int setting)
 // These settings still have subsystem readers that take their start-up values from the environment.
 static int exported(int setting)
 {
+    // [engine] reads the launch snapshot directly, even when Settings has a pending change.
     return k_settings[setting].section < k_section_input &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
            setting != PORT_SETTING_ANTIALIASING && setting != PORT_SETTING_ASPECT_RATIO &&
@@ -1660,6 +1663,12 @@ PORT_MS_ABI int port_config_modded_maps(void)
     return same(g_config.launch[PORT_SETTING_MODDED_MAPS], "1");
 }
 
+// Keep each open file and its outstanding completions on the same reader.
+PORT_MS_ABI int port_config_native_streaming(void)
+{
+    return same(g_config.launch[PORT_SETTING_NATIVE_STREAMING], "1");
+}
+
 PORT_MS_ABI int port_config_bot_backfill(void)
 {
     char value[PORT_CONFIG_VALUE];
@@ -1687,6 +1696,21 @@ PORT_MS_ABI int port_config_custom_bots(void)
     if (n > 15)
         n = 15;
     return n;
+}
+
+PORT_MS_ABI int port_config_custom_bots_locked(void)
+{
+    return port_config_locked(PORT_SETTING_CUSTOM_BOTS);
+}
+
+PORT_MS_ABI void port_config_set_custom_bots(int count)
+{
+    if (count < 0 || count > 15)
+        return;
+    char value[PORT_CONFIG_VALUE];
+    number_text((unsigned long)count, value);
+    if (port_config_set(PORT_SETTING_CUSTOM_BOTS, value) > 0)
+        port_config_save();
 }
 
 PORT_MS_ABI int port_config_bot_telemetry(void)

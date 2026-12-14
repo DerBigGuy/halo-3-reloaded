@@ -26,7 +26,7 @@ __declspec(thread) s_camera_fx_globals *camera_fx_globals;
 
 #ifdef HALO3_64BIT
 #include "cseries/crt_xdk.h"
-extern "C" unsigned int port_vk_frame_rate();
+#include "platform/renderer.h"
 #endif
 
 // Minimum of the last N samples of a 60-entry ring buffer.
@@ -181,7 +181,7 @@ const c_camera_fx_settings::s_real_exposure_parameter *c_camera_fx_values::updat
     // The adaptation coefficients and history samples assume 30 updates per second.
     // Use display time so exposure can still adapt while a paused film's camera moves.
     const unsigned long interval = (unsigned long)(GetTickCount() * 30ull / 1000ull);
-    const bool advance_exposure = port_vk_frame_rate() == 30 || self->last_update_interval != interval;
+    const bool advance_exposure = port_renderer_frame_rate() == 30 || self->last_update_interval != interval;
     self->last_update_interval = interval;
     if (advance_exposure)
         exposure->calculate_new_value(*self, flags, target, adjustment, minimum, maximum);

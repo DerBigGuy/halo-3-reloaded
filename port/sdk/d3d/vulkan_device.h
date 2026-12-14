@@ -55,7 +55,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
 int PORT_MS_ABI port_vulkan_device_active(void);
 extern int g_port_vulkan_device_started;
 static inline int port_vulkan_device_active_fast(void) { return __atomic_load_n(&g_port_vulkan_device_started, __ATOMIC_ACQUIRE) > 0; }
-/* Waits for the GPU and releases every GPU object (tests; the game never shuts the device down). */
+/* Drains the recording worker and GPU before releasing device resources. */
 void PORT_MS_ABI port_vulkan_device_shutdown(void);
 
 /* ---- register shadows (the D3DDevice's m_Constants) ---- */

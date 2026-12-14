@@ -21,6 +21,65 @@ BIN="$HERE/usr/bin"
 SHARE="$HERE/usr/share/halo3"
 ORIG_ARGS=("$@")
 
+# Explicit handoff only. Do not run this during Play, Setup, a game update,
+# or on behalf of an external package manager. No sudo or changes to this game.
+upgrade_reloaded() {
+  [[ -z "${FLATPAK_ID:-}" && ! -f /.flatpak-info && "${RECOMPLAUNCHER:-}" != 1 &&
+     -z "${RECOMPLAUNCHER_DATA:-}" && $# -le 1 ]] || return 2
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}" entry="${APPIMAGE:-$HERE/AppRun}"
+  [[ "$data" == /* && "$entry" == /* && -x "$entry" && -f "$entry" ]] || return 2
+  if [[ $# == 1 && "$1" == /* ]]; then export HALO3_DATA="$1"
+  elif [[ $# != 0 ]]; then return 2; fi
+  local app="$data/halo-reloaded/launcher" bundle version size digest pointer actual
+  local base='https://github.com/madebyjordan/halo-reloaded-launcher/releases/download/halo-reloaded/HaloReloaded-Linux-x86_64.run'
+  local semver='[1-9][0-9]{0,4}\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})'
+  local format="^($semver) ([1-9][0-9]{0,8}) ([0-9a-f]{64})$"
+  bundle="$app/HaloReloaded"
+  version=""
+  if [[ -f "$bundle" && -x "$bundle" && -f "$app/.halo-reloaded" && -f "$app/.launcher-version" &&
+        "$(wc -c < "$app/.halo-reloaded")" -lt 128 && "$(wc -c < "$app/.launcher-version")" -lt 64 &&
+        "$(<"$app/.halo-reloaded")" == 'Halo Reloaded launcher 1' ]]; then
+    version="$(<"$app/.launcher-version")"
+  fi
+  unset APPDIR APPIMAGE ARGV0
+  if [[ ! "$version" =~ ^$semver$ || "$version" == 1.0.* ]]; then
+    local -a get=(curl -q -fsSL --globoff --proto '=https' --proto-redir '=https'
+                  --connect-timeout 8 --max-redirs 5 --speed-time 45 --speed-limit 1024)
+    echo 'PROGRESS 2 Checking for Halo Reloaded'
+    pointer="$("${get[@]}" --max-time 20 --max-filesize 256 "$base.update")"
+    [[ "${pointer%$'\r'}" =~ $format ]] || return 1
+    version="${BASH_REMATCH[1]}"
+    size="${BASH_REMATCH[4]}"
+    digest="${BASH_REMATCH[5]}"
+    [[ "$version" != 1.0.* && "$size" -le 167772160 ]] || return 1
+    mkdir -p -- "$data/halo-reloaded"
+    upgrade_tmp="$(mktemp -d -- "$data/halo-reloaded/.upgrade.XXXXXXXX")"
+    trap 'rm -f -- "$upgrade_tmp/HaloReloaded" && rmdir -- "$upgrade_tmp"' EXIT
+    bundle="$upgrade_tmp/HaloReloaded"
+    echo "PROGRESS 10 Downloading Halo Reloaded $version"
+    "${get[@]}" --max-time 600 --max-filesize "$size" --output "$bundle" "$base" &
+    transfer=$!
+    trap 'kill "$transfer" 2>/dev/null || true; exit 1' TERM INT
+    wait "$transfer"
+    trap - TERM INT
+    echo 'PROGRESS 90 Verifying Halo Reloaded'
+    [[ "$(wc -c < "$bundle")" -eq "$size" ]] || return 1
+    actual="$(sha256sum < "$bundle")"
+    [[ "${actual%% *}" == "$digest" ]] || return 1
+    chmod 700 -- "$bundle"
+    "$bundle" --check-package "$version"
+  fi
+  echo 'PROGRESS 96 Linking existing games and profiles'
+  # Detach the new window from the progress pipe before it outlives this process.
+  "$bundle" --upgrade-from halo3 "$entry" </dev/null >/dev/null 2>&1
+}
+
+if [[ "${1:-}" == --upgrade-reloaded ]]; then
+  shift
+  upgrade_reloaded "$@"
+  exit 0
+fi
+
 LOCAL_VERSION="unknown"
 [[ -f "$SHARE/VERSION" ]] && LOCAL_VERSION="$(tr -d '\r\n' < "$SHARE/VERSION")"
 

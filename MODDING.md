@@ -1,4 +1,32 @@
-# Offline Xbox 360 map mods
+# Halo 3 maps and Forge variants
+
+## Xbox 360 Forge maps
+
+1. Install the original multiplayer level and any DLC it requires. A Forge variant stores changes to that level.
+2. With the game closed, put a copy of the plain `.blf` file directly in the `forge` folder below. Create the folder if needed.
+3. Start Halo 3, sign in to a local profile and choose the map variant in **Forge** or **Custom Games**. Look for the title saved inside the file. The filename can be different.
+
+| Installation | Shared Forge folder |
+| --- | --- |
+| Halo Reloaded on Windows | `%LOCALAPPDATA%\Halo Reloaded\data\halo3\forge` |
+| Halo Reloaded on Linux | `~/.local/share/halo-reloaded/data/halo3/forge` |
+| Halo Reloaded on macOS | `~/Library/Application Support/Halo 3 macOS/forge` |
+| Standalone Windows portable | `data\forge` beside `Halo3.exe` |
+| Standalone Windows installed | `%LOCALAPPDATA%\halo3\forge` |
+| Standalone Linux | `~/.local/share/halo3/forge` |
+| Custom data directory | `<HALO3_DATA>/forge` |
+
+On Linux, substitute your `XDG_DATA_HOME` for `~/.local/share` if configured. A linked installation may use its original data directory.
+
+**Sharing a map.** Use **Save As** in Forge. New saves go into `content/<profile XUID>/4D5307E6/00000001/forge/` under the same Halo 3 data directory. Sort by modification time to find the new `usermap….blf`. Send that single file. You can give a copy a descriptive filename. For a private import, put the copy directly in that profile's `forge` folder.
+
+**Keeping originals.** The top-level `forge` folder is shared by local profiles. Overwriting, renaming or deleting a shared map in the game affects that file. Keep a separate original and use **Save As** for edits. Existing PC saves in `usermap…/sandbox.map` remain readable. Use **Save As** to export one.
+
+**File format.** Use a raw Xbox 360 Halo 3 BLF beginning with `_blf` and containing `chdr`, uncompressed [`mapv` version 12.1](https://github.com/Blam-Network/blf/blob/main/blf_lib/src/blf/chunks/halo3/v12070_08_09_05_2031_halo3_ship/s_blf_chunk_map_variant.rs) and `_eof`. New files are big-endian and end at `_eof` (57,833 bytes). The reader also accepts zero-padded Xbox saves up to 61,440 bytes. For an Xbox storage package, extract the raw `sandbox.map` payload first and give that payload a `.blf` extension. Changing the extension of a CON, LIVE, PIRS or ZIP file alone won't work. Packed `mvar` network files and MCC variants are outside this format.
+
+The **Modded Maps** setting applies to the level cache files described below. Leave it off for ordinary Forge variants.
+
+## Offline Xbox 360 map mods
 
 Use a build that includes the local mods directory. Earlier builds with the Modded Maps switch still checked the header digest and did not scan this directory. This feature handles Xbox 360 Halo 3 cache files. Forge variants use the game's saved-content system.
 
@@ -57,6 +85,10 @@ For an override in `mods/maps`, a resource page stored in the active map can hav
 For a bug report, include the build, OS, editor version, original level, replacement or new ID, smallest edit that fails, and relevant log lines. Remove personal paths. Keep retail files, extracted assets and proprietary headers out of issues and commits.
 
 ## Contributor checks
+
+Run `python port/tools/tests/forge_maps.py` with Clang available. You can pass additional paths to loose Xbox Forge BLFs. The test uses temporary data directories and checks byte-for-byte conversion, discovery, saving, metadata edits, invalid inputs and legacy PC imports. The [Xbox Chaos custom games archive](https://xboxchaos.haloman30.com/topic/4365-old-custom-games-wdownload-links/index.html) lists **Jenga Tower X** on Standoff, an example used for compatibility testing. Keep downloaded files outside source control.
+
+On a machine suitable for gameplay testing, open a Forge variant on its base map, move an object, use **Save As**, restart and load the saved copy in both Forge and Custom Games. Verify that the change persisted and that the original remains available.
 
 The synthetic tests in [modded_maps.cpp](port/tools/tests/modded_maps.cpp) and [modded_storage.c](port/tools/tests/modded_storage.c) exercise layout bounds, BLF framing, filename validation, offline selection and retail fallback. Use the game target's C++ flags for the former and a host C compiler for the latter. Both return zero on success or the failing line number.
 

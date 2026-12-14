@@ -1,4 +1,7 @@
 #include "../include/port_start_menu_settings.h"
+#include "../include/port_binding_edit.h"
+#include "../include/port_display_settings.h"
+#include "../include/port_context_settings.h"
 #include "../input/port_input.h"
 #include "../xhv/xhv_voice.h"
 #include "port_config.h"
@@ -17,17 +20,21 @@ static port_setting_descriptor k_display_rows[] = {
       { "windowed", "borderless", "fullscreen" }, { "Windowed", "Borderless", "Fullscreen" } },
     { PORT_SETTING_ASPECT_RATIO, "Aspect Ratio", "The shape of the Resolution presets: Auto matches your display, or choose 16:9, 16:10 or 21:9 ultrawide.",
       { "auto", "16:9", "16:10", "21:9" }, { "Auto (Display)", "16:9", "16:10", "21:9 (Ultrawide)" } },
-    { PORT_SETTING_RESOLUTION, "Resolution", "The size the game renders at. Wider than 16:9 widens the view; menus and HUD stay 16:9.",
+    { PORT_SETTING_RESOLUTION, "Resolution", "Choose Original to use Resolution Scale. Wider resolutions expand the view while menus and the HUD stay at 16:9.",
       { "native" }, { "Original (1152x640)" } },
+    { PORT_SETTING_RES_SCALE, "Resolution Scale", "Multiplies the original 1152x640 render size. Higher values improve detail and use more GPU memory.",
+      { "1", "2", "3" }, { "1x (Original)", "2x", "3x" } },
     { PORT_SETTING_FPS_CAP, "FPS Cap", "Frames a second. Above 30 the frames between the game's ticks are blended.",
       { "30", "60", "120", "144", "240", "0" }, { "30", "60", "120", "144", "240", "Uncapped" } },
     { PORT_SETTING_VSYNC, "VSync", "Waits for the display's refresh. Auto: on at 30 FPS, off above.",
       { "auto", "1", "0" }, { "Auto", "On", "Off" } },
+    { PORT_DISPLAY_BRIGHTNESS, "Brightness", "Adjust how light or dark the picture looks.",
+      { "0", "1", "2", "3", "4" }, { "Darkest", "Darker", "Default", "Brighter", "Brightest" } },
+    { PORT_DISPLAY_SUBTITLES, "Subtitles", "Auto shows subtitles when the cinematic audio and game languages differ.",
+      { "0", "1", "2" }, { "Auto", "On", "Off" } },
 };
 
 static const port_setting_descriptor k_graphics_rows[] = {
-    { PORT_SETTING_RES_SCALE, "Resolution Scale", "Draws the game at 1, 2 or 3 times its own resolution.",
-      { "1", "2", "3" }, { "1x (Native)", "2x (1440p)", "3x (4K)" } },
     { PORT_SETTING_DRAW_DISTANCE, "Draw Distance", "Extends object and decorator visibility and keeps higher object detail farther away.",
       { "1", "2", "4" }, { "Original", "High (2x)", "Ultra (4x)" } },
     { PORT_SETTING_ANISOTROPY, "Anisotropic Filtering", "Sharpens textures viewed at oblique angles.",
@@ -45,18 +52,27 @@ static const port_setting_descriptor k_gameplay_rows[] = {
     { PORT_SETTING_FIELD_OF_VIEW, "Field of View",
       "How wide the view is, in degrees: 70 (Halo 3's own) to 90. The weapon in hand widens with it.",
       { 0 }, { 0 } },
+    { PORT_SETTING_NATIVE_STREAMING, "Native Streaming",
+      "Use native map and sound reads. Turn off to use the compatibility reader.",
+      { "0", "1" }, { "Off", "On" } },
     { PORT_SETTING_CROSSHAIR_POSITION, "Crosshair Position",
       "Lowered: Halo 3's own reticle below center. Centered: moves the first-person reticle and aim to the middle of the screen.",
       { "lowered", "centered" }, { "Lowered (Original)", "Centered" } },
-    { PORT_SETTING_CONTROLLER_AIMING, "Controller Aiming",
-      "Original: Halo 3's own stick feel. Modern: a smaller dead zone, smooth diagonals and steadier turning. Aim assist is the same in both.",
-      { "original", "modern" }, { "Original", "Modern" } },
-    { PORT_SETTING_VIBRATION, "Controller Vibration", "How strongly controllers rumble. Off turns rumble off.",
-      { "0", "25", "50", "75", "100" }, { "Off", "25%", "50%", "75%", "100%" } },
     { PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, "Split-Screen HUD Margins", "Symmetric gives each player equal margins. Retail TV uses the outer edges of the display.",
       { "0", "1" }, { "Retail TV", "Symmetric" } },
-    { PORT_SETTING_COOP_4P, "4-Player Campaign Co-op", "Allows up to 4 players in local and System Link campaign co-op.",
+};
+
+static const port_setting_descriptor k_context_rows[PORT_CONTEXT_COUNT] = {
+    [PORT_CONTEXT_AIMING] = { PORT_SETTING_CONTROLLER_AIMING, "Controller Aiming",
+      "Modern reduces the dead zone and smooths diagonal movement and turning. Both modes use the same aim assist.",
+      { "original", "modern" }, { "Original", "Modern" } },
+    [PORT_CONTEXT_VIBRATION] = { PORT_SETTING_VIBRATION, "Controller Vibration", "Adjust rumble strength for all controllers.",
+      { "0", "25", "50", "75", "100" }, { "Off", "25%", "50%", "75%", "100%" } },
+    [PORT_CONTEXT_COOP] = { PORT_SETTING_COOP_4P, "4-Player Campaign Co-op", "Allow up to four players in local and System Link campaign co-op.",
       { "0", "1" }, { "Off", "On" } },
+    [PORT_CONTEXT_BACKFILL] = { PORT_SETTING_BOT_BACKFILL, "Bot Backfill",
+      "Fill empty slots after a short search, wait 45 seconds for people first, or play with humans only.",
+      { "normal", "delay", "off" }, { "Normal", "Delay 45s", "Humans Only" } },
 };
 
 // The volumes have no list: they step ten percent at a time (volume_step).
@@ -80,16 +96,6 @@ static const port_setting_descriptor k_audio_rows[] = {
 static const port_setting_descriptor k_network_rows[] = {
     { PORT_SETTING_LAN, "System Link (LAN)", "System Link games with other PCs on this network.",
       { "1", "0" }, { "On", "Off" } },
-    { PORT_SETTING_BOT_BACKFILL, "Bot Backfill",
-      "Normal: fill empty Matchmaking slots with bots after a short search. Delay 45s: wait 45s for humans first. Humans Only: no bots.",
-      { "normal", "delay", "off" }, { "Normal", "Delay 45s", "Humans Only" } },
-    { PORT_SETTING_CUSTOM_BOTS, "Custom Game Bots",
-      "Adds built-in bot players to your Custom Games lobby when hosting.",
-      { "0", "1", "3", "5", "7", "11", "15" },
-      { "Off", "1 Bot", "3 Bots", "5 Bots", "7 Bots", "11 Bots", "15 Bots" } },
-    { PORT_SETTING_BOT_TELEMETRY, "Bot Training Telemetry",
-      "Opt-in anonymous gameplay data sent after matches to improve bots. Off: nothing sent. Match Summary: compact stats (~15 KB). Full Recording: includes match playback (~400 KB).",
-      { "off", "summary", "full" }, { "Off", "Match Summary", "Full Recording" } },
     { PORT_SETTING_UPNP, "Automatic Port Forwarding",
       "Asks your router (UPnP / NAT-PMP) to open the game's UDP port so other players connect to you directly.",
       { "1", "0" }, { "On", "Off" } },
@@ -132,13 +138,20 @@ static const port_setting_descriptor k_kbm_rows[] = {
       "By Hand: left click fires the left weapon, right click the right one (as on MCC). Triggers: left click fires the right weapon, as the right trigger does.",
       { "0", "1" }, { "Triggers", "By Hand" } },
 };
+static const port_setting_descriptor k_privacy_rows[] = {
+    { PORT_SETTING_BOT_TELEMETRY, "Bot Training Telemetry",
+      "Share anonymous gameplay data after matches to improve bots. Off sends nothing. Match Summary sends stats (~15 KB). Full Recording includes match playback (~400 KB).",
+      { "off", "summary", "full" }, { "Off", "Match Summary", "Full Recording" } },
+};
+
 #define ROW_COUNT(rows) (int)(sizeof(rows) / sizeof((rows)[0]))
 static const port_settings_category k_categories[] = {
-    { "Display", "Window mode, output resolution and frame pacing.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
+    [PORT_DISPLAY_CATEGORY] = { "Display", "Window mode, resolution, frame rate, brightness and subtitles.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
-    { "Gameplay / HUD", "Field of view, crosshair position, controller aiming and vibration, co-op and split-screen HUD.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
+    { "Gameplay / HUD", "Field of view, crosshair position and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio", "Stereo or 5.1 speakers, the volume of music, dialogue, sound effects, menus and voice chat, and the microphone.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
-    { "Network", "System Link, bots and multiplayer connectivity.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
+    { "Network", "System Link, port forwarding, lobby friends and modded maps.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
+    { "Privacy", "Choose whether to share gameplay data for bot training.", k_privacy_rows, ROW_COUNT(k_privacy_rows), 0 },
     // Not in the Settings list: Game Controls' Keyboard & Mouse view (LB / RB, or Q / E, switch the views).
     { "Game Controls", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },
 };
@@ -486,16 +499,24 @@ static int setting_step(const port_setting_descriptor *row, int step)
 }
 
 // A setting's row: its value, whether it can change and why not, what it does.
-static void setting_item(const port_setting_descriptor *row, port_settings_row *item)
+static void setting_item(const port_setting_descriptor *row, port_settings_row *item, int context)
 {
     char *locked_why = item->hint;
     const unsigned long why_capacity = sizeof(item->hint);
     item->id = PORT_ROW_SETTING;
-    item->arg = (unsigned long)row->setting;
+    item->arg = row->setting;
     copy(item->text, sizeof(item->text), row->label);
+    if (row->setting < 0) {
+        const int index = port_display_preference_get(row->setting);
+        item->enabled = index >= 0 && index < setting_value_count(row);
+        copy(item->detail, sizeof(item->detail), item->enabled ? row->names[index] : "Unavailable");
+        copy(item->hint, sizeof(item->hint), row->about);
+        return;
+    }
     char value[PORT_CONFIG_VALUE];
     port_config_value(row->setting, value, sizeof(value));
     const int index = setting_index(row, value);
+    if (context) item->arg = index;
     if (is_decimal_setting(row->setting))
         decimal_setting_detail(row->setting, item->detail, sizeof(item->detail));
     else if (row->setting == PORT_SETTING_MIC_DEVICE)
@@ -517,7 +538,10 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
             append(item->detail, sizeof(item->detail), "%");
         }
     }
-    else
+    else if (row->setting == PORT_SETTING_VIBRATION && index < 0) {
+        copy(item->detail, sizeof(item->detail), value);
+        append(item->detail, sizeof(item->detail), "%");
+    } else
         copy(item->detail, sizeof(item->detail), index >= 0 ? row->names[index] : value);
     const int restart = port_config_restart_pending(row->setting);
 
@@ -549,7 +573,7 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
             copy(item->detail, sizeof(item->detail), "1x (Custom Resolution)");
 
             item->enabled = 0;
-            copy(locked_why, why_capacity, "Resolution Scale applies when Resolution is set to Native.");
+            copy(locked_why, why_capacity, "Set Resolution to Original (1152x640) to change Resolution Scale.");
         }
     }
     if (!item->enabled) return;
@@ -557,6 +581,25 @@ static void setting_item(const port_setting_descriptor *row, port_settings_row *
     append(item->hint, sizeof(item->hint), port_config_live(row->setting) ? " Applies now."
                                              : restart ? " Restart Halo 3 to apply the change."
                                                        : " Applies when Halo 3 starts.");
+}
+
+PORT_MS_ABI int port_context_read(int option, port_settings_row *row)
+{
+    if ((unsigned)option >= PORT_CONTEXT_COUNT || !row)
+        return 0;
+    __builtin_memset(row, 0, sizeof(*row));
+    setting_item(&k_context_rows[option], row, 1);
+    return 1;
+}
+
+PORT_MS_ABI int port_context_change(int option, int step)
+{
+    if ((unsigned)option >= PORT_CONTEXT_COUNT || (step != 1 && step != -1))
+        return 0;
+    if (!setting_step(&k_context_rows[option], step))
+        return 0;
+    port_config_save();
+    return 1;
 }
 
 PORT_MS_ABI int port_settings_is_pane(int name)
@@ -590,7 +633,7 @@ PORT_MS_ABI int port_settings_read(int category, int index, int focused, int slo
     __builtin_memset(row, 0, sizeof(*row));
     const port_settings_category *c = &k_categories[category];
     if (index < c->row_count) {
-        setting_item(&c->rows[index], row);
+        setting_item(&c->rows[index], row, 0);
         // Game Controls' hint is one line under its list (the map takes the rest) and all of it applies at once
         static const char k_live[] = " Applies now.";
         const int length = (int)text_length(row->hint), live = (int)sizeof(k_live) - 1;
@@ -618,6 +661,14 @@ PORT_MS_ABI int port_settings_change(int category, int index, int step)
         return 0;
     int changed = 0;
     if (row.id == PORT_ROW_SETTING) {
+        if (row.arg < 0) {
+            const int count = setting_value_count(&k_categories[category].rows[index]);
+            const int current = port_display_preference_get(row.arg);
+            const int next = ((current + step) % count + count) % count;
+            if (current == next) return 0;
+            port_display_preference_set(row.arg, next);
+            return 1;
+        }
         changed = setting_step(&k_categories[category].rows[index], step);
         if (changed && row.arg == PORT_SETTING_MIC_DEVICE)
             xhv_voice_refresh();
@@ -637,10 +688,17 @@ PORT_MS_ABI int port_settings_change(int category, int index, int step)
 PORT_MS_ABI void port_settings_reset_defaults(void)
 {
     int changed = 0;
+    // Moving these options out of the PC pages doesn't change reset coverage.
+    for (int i = 0; i < PORT_CONTEXT_COUNT; ++i) {
+        const int setting = k_context_rows[i].setting;
+        if (!port_config_locked(setting))
+            changed |= port_config_set(setting, port_config_default(setting)) > 0;
+    }
     for (int c = 0; c < ROW_COUNT(k_categories); ++c) {
         if (k_categories[c].has_bindings) continue;
         for (int i = 0; i < k_categories[c].row_count; ++i) {
             const int setting = k_categories[c].rows[i].setting;
+            if (setting < 0) continue; // game preferences have their own defaults
             if (!port_config_locked(setting) && port_config_set(setting, port_config_default(setting)) > 0) {
                 changed = 1;
                 if (setting == PORT_SETTING_MIC_DEVICE) xhv_voice_refresh();
@@ -649,25 +707,6 @@ PORT_MS_ABI void port_settings_reset_defaults(void)
     }
     refresh_resolutions();
     if (changed) port_config_save();
-}
-
-PORT_MS_ABI int port_settings_bind(int action, int slot, int code)
-{
-    port_kbm_bindings bindings;
-    port_kbm_assign_result result;
-    port_config_kbm_bindings(&bindings);
-    if (!port_kbm_assign(&bindings, action, slot, code == k_port_key_delete ? PORT_KBM_NONE : code, &result))
-        return 0;
-    if (result.changed && port_config_set_kbm_bindings(&bindings) > 0) port_config_save();
-    const char *trace = port_config_host_getenv("HALO3_KBM_TRACE");
-    if (trace && same_text(trace, "1")) {
-        port_write_error("settings: capture ");
-        port_write_error(port_kbm_code_name(code));
-        port_write_error(" for ");
-        port_write_error(port_kbm_action_key(action));
-        port_write_error("\n");
-    }
-    return 1;
 }
 
 // ---- Game Controls' Keyboard & Mouse view (port/probe/extra/start_menu_pc_settings.cpp: its keyboard map) ----
@@ -702,45 +741,63 @@ PORT_MS_ABI const char *port_settings_action_label(int action) { return port_kbm
 PORT_MS_ABI int port_settings_action_fixed(int action) { return port_kbm_action_fixed(action); }
 PORT_MS_ABI int port_settings_codes_overlap(int a, int b) { return port_kbm_codes_overlap(a, b); }
 
-// The key no binding takes: Escape (the pause menu, and what cancels a capture).
-PORT_MS_ABI int port_settings_input_fixed(int code)
+PORT_MS_ABI int port_settings_plan_binding(port_binding_edit *edit, int from, int action, int slot, int to)
 {
-    return code == k_port_key_escape;
+    if ((unsigned)from >= PORT_KBM_CODE_COUNT || (unsigned)to >= PORT_KBM_CODE_COUNT ||
+        to == k_port_key_escape || from == k_port_key_escape ||
+        (!from && ((unsigned)action >= PORT_KBM_ACTION_COUNT || (unsigned)slot >= PORT_KBM_BINDS)))
+        return PORT_BIND_RESERVED;
+    port_config_kbm_bindings(&edit->before);
+    edit->after = edit->before;
+    if (from && to && port_kbm_codes_overlap(from, to))
+        return PORT_BIND_UNCHANGED;
+
+    // Find the requested slots in the original snapshot. One input can be
+    // shared across contexts, and an exchange can affect several actions.
+    unsigned char requested[PORT_KBM_ACTION_COUNT][PORT_KBM_BINDS] = {0};
+    int review = to == PORT_KBM_NONE;
+    for (int a = 0; a < PORT_KBM_ACTION_COUNT; ++a) {
+        for (int i = 0; i < PORT_KBM_BINDS; ++i) {
+            const int old = edit->before.codes[a][i];
+            if (from ? (!old || !port_kbm_codes_overlap(old, from)) : (a != action || i != slot))
+                continue;
+            requested[a][i] = 1;
+            port_kbm_assign_result result;
+            if (!port_kbm_assign(&edit->after, a, i, to, &result))
+                return PORT_BIND_RESERVED;
+            if (!from && old && old != to)
+                review = 1;
+        }
+    }
+    int changed = 0;
+    for (int a = 0; a < PORT_KBM_ACTION_COUNT; ++a) {
+        for (int i = 0; i < PORT_KBM_BINDS; ++i) {
+            if (edit->after.codes[a][i] == edit->before.codes[a][i]) continue;
+            changed = 1;
+            if (!requested[a][i]) review = 1;
+        }
+    }
+    return !changed ? PORT_BIND_UNCHANGED : review ? PORT_BIND_REVIEW : PORT_BIND_READY;
 }
 
-PORT_MS_ABI int port_settings_bind_action(int action, int to)
+PORT_MS_ABI int port_settings_apply_binding(const port_binding_edit *edit)
 {
-    if (action < 0 || action >= PORT_KBM_ACTION_COUNT || to <= PORT_KBM_NONE || to == k_port_key_delete)
+    port_kbm_bindings current;
+    port_config_kbm_bindings(&current);
+    if (__builtin_memcmp(&current, &edit->before, sizeof(current)) || !port_config_set_kbm_bindings(&edit->after))
         return 0;
-    if (port_settings_input_fixed(to))
-        return -1;
-    return port_settings_bind(action, 0, to);
-}
-
-PORT_MS_ABI int port_settings_rebind_input(int from, int to)
-{
-    if (from <= PORT_KBM_NONE || to <= PORT_KBM_NONE)
-        return 0;
-    if (port_settings_input_fixed(to))
-        return -1;
-    port_kbm_bindings bindings;
-    port_config_kbm_bindings(&bindings);
-    // what `from` presses now, taken before any of it moves (a move may hand another action an input in exchange)
-    int actions[PORT_KBM_ACTION_COUNT * PORT_KBM_BINDS], slots[PORT_KBM_ACTION_COUNT * PORT_KBM_BINDS], count = 0;
-    for (int action = 0; action < PORT_KBM_ACTION_COUNT; ++action) {
-        if (port_kbm_action_fixed(action))
-            continue;
-        for (int slot = 0; slot < PORT_KBM_BINDS; ++slot) {
-            if (bindings.codes[action][slot] && port_kbm_codes_overlap(bindings.codes[action][slot], from)) {
-                actions[count] = action;
-                slots[count++] = slot;
+    const char *trace = port_config_host_getenv("HALO3_KBM_TRACE");
+    if (trace && same_text(trace, "1")) {
+        for (int a = 0; a < PORT_KBM_ACTION_COUNT; ++a) {
+            for (int i = 0; i < PORT_KBM_BINDS; ++i) {
+                if (edit->before.codes[a][i] == edit->after.codes[a][i]) continue;
+                port_write_error("settings: capture ");
+                port_write_error(port_kbm_code_name(edit->after.codes[a][i]));
+                port_write_error(" for ");
+                port_write_error(port_kbm_action_key(a));
+                port_write_error("\n");
             }
         }
     }
-    if (count == 0 || port_kbm_codes_overlap(from, to))
-        return 0;
-    int changed = 0;
-    for (int i = 0; i < count; ++i)
-        changed += port_settings_bind(actions[i], slots[i], to);
-    return changed;
+    return port_config_save() == 0 ? 1 : -1;
 }

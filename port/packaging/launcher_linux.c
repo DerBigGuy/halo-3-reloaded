@@ -82,6 +82,7 @@
 // ---------------------------------------------------------------------------
 typedef struct {
     char bin_dir[PATH_CAP];
+    int  no_upgrade;
     char share_dir[PATH_CAP];
     char data_dir[PATH_CAP];
     char iso_path[PATH_CAP];
@@ -119,6 +120,7 @@ static char **g_main_argv;
 enum {
     BTN_NONE = 0,
     BTN_PLAY,
+    BTN_RELOADED,
     BTN_ISO,
     BTN_FOLDER,
     BTN_REBUILD,
@@ -149,6 +151,7 @@ typedef struct {
     int             ready_to_play;
     int             dlc_loaded;
     int             launch_after_ui;
+    int             upgrade_reloaded;
     int             has_error;
     int             error_only_mode;
     int             progress_pct;
@@ -870,6 +873,11 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
                     if (p > 100) p = 100;
                     const char *msg = (endp && *endp == ' ') ? (endp + 1) : "";
                     int mapped = pct_start + (int)((p * (pct_end - pct_start)) / 100);
+                    if (g_ui.upgrade_reloaded && p >= 96) {
+                        pthread_mutex_lock(&g_ui.lock);
+                        g_ui.publishing = 1;
+                        pthread_mutex_unlock(&g_ui.lock);
+                    }
                     ui_set_status(mapped, 0, stage_label, msg);
                 } else if (line[0] == '[') {
                     int cur = 0, tot = 0;
@@ -2115,7 +2123,8 @@ typedef struct {
     Atom      wm_delete;
     Atom      xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop, xdnd_selection, xdnd_finished, atom_uri_list, atom_action_copy;
     Window    xdnd_src;
-    UiButton  btns[8];
+    UiButton  btns[9];
+    int       can_upgrade, confirm_upgrade;
     int       nbtns;
     int       hover_id;
     int       down_id;
@@ -2352,6 +2361,9 @@ static void xgui_layout_buttons(XGui *g) {
     g->btns[g->nbtns++] = (UiButton){ BTN_ODST,   c1, y2, bw, bh, 0, idle, 1, "Add ODST Disc 2 DLC" };
     g->btns[g->nbtns++] = (UiButton){ BTN_REPAIR, c2, y2, bw, bh, 0, idle, 1, "Repair Game Files" };
     g->btns[g->nbtns++] = (UiButton){ BTN_CANCEL, c3, y2, bw, bh, 0, 1,    1, idle ? "Close" : "Cancel" };
+    if (g->can_upgrade && idle)
+        g->btns[g->nbtns++] = (UiButton){ BTN_RELOADED, 410, 249, 202, 34, 0, 1, 1,
+            g->confirm_upgrade ? "Confirm upgrade" : "Upgrade to Halo Reloaded" };
 }
 
 static void xgui_render(XGui *g) {
@@ -2571,6 +2583,48 @@ static int xgui_hit_button(XGui *g, int mx, int my) {
     return BTN_NONE;
 }
 
+// A standalone AppImage or extracted AppRun can offer the unified launcher.
+// Managed copies and maintenance launched with --no-update stay on their own path.
+static int reloaded_available(void) {
+    const char *managed = getenv("RECOMPLAUNCHER"), *data = getenv("RECOMPLAUNCHER_DATA");
+    char entry[PATH_CAP];
+    return !g_cfg.is_flatpak && !g_cfg.no_upgrade && !(managed && !strcmp(managed, "1")) &&
+           !(data && *data) && g_cfg.local_version[0] == 'v' &&
+           join_path(entry, sizeof(entry), g_cfg.bin_dir, "../../AppRun") && access(entry, X_OK) == 0;
+}
+
+static void *upgrade_reloaded_proc(void *unused) {
+    (void)unused;
+    char entry[PATH_CAP], error[256] = "";
+    int rc = 1;
+    if (join_path(entry, sizeof(entry), g_cfg.bin_dir, "../../AppRun")) {
+        const char *args[] = { entry, "--upgrade-reloaded", g_cfg.data_dir, NULL };
+        rc = run_tool_with_progress(args, NULL, 0, 100, "Upgrading to Halo Reloaded", error, sizeof(error));
+    }
+    if (rc == -2) ui_set_status(0, 0, "Upgrade cancelled", "Your standalone installation is unchanged.");
+    else if (rc != 0) ui_set_status(0, 1, "Upgrade unavailable",
+        "Close Halo Reloaded, check your connection and try again. Your standalone game is still available.");
+    pthread_mutex_lock(&g_ui.lock);
+    g_ui.done_ok = rc == 0;
+    g_ui.done_flag = 1;
+    pthread_mutex_unlock(&g_ui.lock);
+    ui_wake();
+    return NULL;
+}
+
+static void start_reloaded_upgrade(void) {
+    if (g_ui.busy) return;
+    g_ui.upgrade_reloaded = g_ui.busy = 1;
+    g_ui.cancel_requested = g_ui.publishing = g_ui.done_flag = 0;
+    ui_set_status(0, 0, "Upgrading to Halo Reloaded", "Checking for an installed launcher...");
+    if (pthread_create(&g_ui.worker, NULL, upgrade_reloaded_proc, NULL) == 0) {
+        g_ui.worker_started = 1;
+    } else {
+        g_ui.upgrade_reloaded = g_ui.busy = 0;
+        ui_set_status(0, 1, "Could not start the upgrade", "Please try again.");
+    }
+}
+
 static void start_setup_worker(void) {
     pthread_mutex_lock(&g_ui.lock);
     if (g_ui.busy) { pthread_mutex_unlock(&g_ui.lock); return; }
@@ -2664,6 +2718,7 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
     XGui g;
     memset(&g, 0, sizeof(g));
     g.dpy = dpy;
+    g.can_upgrade = !error_only && reloaded_available();
     g.surf.w = 660;
     g.surf.h = 434;
     g.dropdown_hover = -1;
@@ -2782,6 +2837,12 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
                 g_ui.worker_started = 0;
             }
             g_ui.busy = 0;
+            if (g_ui.upgrade_reloaded) {
+                g_ui.upgrade_reloaded = g_ui.publishing = 0;
+                if (ok) { g_ui.launch_after_ui = 0; break; }
+                xgui_render(&g);
+                continue;
+            }
             if (g_ui.switching) {
                 g_ui.switching = 0;
                 if (g_ui.switch_relaunch) running = 0;  // the window closes and the new build starts
@@ -2953,7 +3014,18 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
                     int clicked = (g.down_id != BTN_NONE && g.down_id == xgui_hit_button(&g, ev.xbutton.x, ev.xbutton.y)) ? g.down_id : BTN_NONE;
                     g.down_id = BTN_NONE;
                     need_draw = 1;
-                    if (clicked == BTN_PLAY) {
+                    if (clicked != BTN_RELOADED) g.confirm_upgrade = 0;
+                    if (clicked == BTN_RELOADED && !g_ui.busy) {
+                        if (!g.confirm_upgrade) {
+                            g.confirm_upgrade = 1;
+                            ui_set_status(0, 0, "Install or open Halo Reloaded?",
+                                "Link Halo 3 and ODST in place and keep your profiles, settings and saves. "
+                                "Launcher updates are automatic and can be switched off.");
+                        } else {
+                            g.confirm_upgrade = 0;
+                            start_reloaded_upgrade();
+                        }
+                    } else if (clicked == BTN_PLAY) {
                         if (commit_selected_profile(g.profile_err, sizeof(g.profile_err))) {
                             g.profile_err[0] = 0;
                             g_ui.launch_after_ui = 1;
@@ -3387,6 +3459,7 @@ static int parse_args(int argc, char **argv) {
         } else if (strcmp(a, "--reextract") == 0) { g_cfg.reextract = 1;
         } else if (strcmp(a, "--rebuild-shaders") == 0) { g_cfg.rebuild_shaders = 1;
         } else if (strcmp(a, "--update") == 0 || strcmp(a, "--no-update") == 0) {
+            if (strcmp(a, "--no-update") == 0) g_cfg.no_upgrade = 1;
             // Handled by AppRun when running as an AppImage; ignored in Flatpak
         } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && v) {
             int j = atoi(v);

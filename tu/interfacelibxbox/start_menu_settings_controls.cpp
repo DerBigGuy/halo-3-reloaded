@@ -430,6 +430,24 @@ void c_settings_controls_sidebar_items_datasource::get_column_names(long *const 
     ++*column_count;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/pc_context_settings.h"
+#include "interface/c_gui_list_item_widget.h"
+
+bool c_start_menu_settings_controls::get_string_by_string_id(long id, c_static_wchar_string<1024> *text)
+{
+    return pc_context_settings::resolve(id, text) || c_gui_screen_widget::get_string_by_string_id(id, text);
+}
+
+bool c_start_menu_settings_controls::handle_list_item_chosen(const c_controller_input_message *message, long list,
+    c_gui_list_item_widget *item, c_gui_data *data)
+{
+    if (list == _start_menu_string_start_menu_items && pc_context_settings::change(data, item->get_element_handle(), 1))
+        return true;
+    return c_start_menu_pane_screen_widget::handle_list_item_chosen(message, list, item, data);
+}
+#endif
+
 // @address 0x4d13a8 ?initialize_datasource@c_start_menu_settings_controls@@UAAXXZ
 void c_start_menu_settings_controls::initialize_datasource()
 {
@@ -451,6 +469,9 @@ void c_start_menu_settings_controls::initialize_datasource()
                 {
                     m_datasource[m_datasource_count] = datasource;
                     m_datasource_count++;
+#if !defined(_XBOX) || defined(__clang__)
+                    pc_context_settings::install(this, get_child_list_widget(_start_menu_string_start_menu_items), PORT_CONTEXT_AIMING);
+#endif
                     return;
                 }
                 datasource->~c_settings_controls_sidebar_items_datasource();
@@ -1102,6 +1123,11 @@ bool c_start_menu_settings_controls::handle_controller_input_message(const c_con
     e_controller_index controller = message->get_controller();
     long type = message->get_event_type();
     long button = message->get_component();
+#if !defined(_XBOX) || defined(__clang__)
+    if (list && (type == _event_type_tab_left || type == _event_type_tab_right) &&
+        pc_context_settings::change(data, list->get_focused_element_handle(), type == _event_type_tab_left ? -1 : 1))
+        return true;
+#endif
     if ((unsigned long)controller <= 3 && controller_get(controller)->in_use())
     {
         c_player_profile_interface *profile = controller_get(controller)->get_player_profile_interface();
@@ -1141,6 +1167,29 @@ static __forceinline void start_menu_settings_controls_apply_lock(long value)
         }
     }
 }
+
+#if !defined(_XBOX) || defined(__clang__)
+#include "port_display_settings.h"
+
+// Share the Screen Settings storage and locking with the PC Display pane.
+extern "C" PORT_MS_ABI int port_display_preference_get(int setting)
+{
+    switch (setting)
+    {
+    case PORT_DISPLAY_BRIGHTNESS: return global_preferences_get_brightness_setting();
+    case PORT_DISPLAY_SUBTITLES: return global_preferences_get_subtitle_setting();
+    default: return -1;
+    }
+}
+
+extern "C" PORT_MS_ABI void port_display_preference_set(int setting, int value)
+{
+    if (setting == PORT_DISPLAY_BRIGHTNESS && (unsigned)value < 5)
+        player_profile_set_global_value(value);
+    else if (setting == PORT_DISPLAY_SUBTITLES && (unsigned)value < 3)
+        start_menu_settings_controls_apply_lock(value);
+}
+#endif
 
 // 0x4bee58
 // @address 0x4d6c10 ?handle_controller_input_message@c_start_menu_settings_display@@UAA_NPBVc_controller_input_message@@@Z

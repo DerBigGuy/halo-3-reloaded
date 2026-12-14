@@ -204,6 +204,10 @@ bool sound_xaudio_xenon_run_source_update_loop(void)
     {
         if (g_synch_globals.events[5].handle)
             WaitForSingleObjectEx(g_synch_globals.events[5].handle, INFINITE, FALSE);
+#if !defined(_XBOX) || defined(__clang__)
+        if (sound_xaudio_xenon_current_thread_should_exit())
+            break;
+#endif
         g_sound_manager_globals->bink_playing = bink_is_idle_and_drive_empty();
         long source_count = sound_xaudio_xenon_source_count();
         for (long source_index = 0; source_index < source_count; source_index++)

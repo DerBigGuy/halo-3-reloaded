@@ -28,6 +28,10 @@
 #include "text/font_group.h"
 #include "cache/cache_file_tag_resource_runtime.h"
 #include "cache/cache_files_windows.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_game_exit.h"
+#include "platform/renderer.h"
+#endif
 #include "memory/data.h"
 #include "cseries/cseries.h"
 #include "shell/shell_xenon.h"
@@ -264,12 +268,34 @@ void shell_test_dvd_presence(void)
 
 /* ---- shell dispose: inlined dispose code of the subsystems torn down at shell exit ---- */
 
+#if !defined(_XBOX) || defined(__clang__)
+static void shell_dispose_font_cache()
+{
+    if (!g_font_globals.initialized)
+        return;
+    {
+        c_shell_font_cache_scope_lock lock;
+        // Block new channel reads, then wait for the existing reads while
+        // both the file and the idle callbacks used by the wait are alive.
+        if (g_font_cache_channels.active.peek() != 0) {
+            g_font_cache_channels.active.set(0);
+            font_cache_reset_channels();
+        }
+    }
+    font_cache_close_file();
+    font_cache_delete();
+}
+#endif
+
 // @address 0x1a7ea0 shell_dispose
 extern "C" void shell_dispose(void)
 {
     game_state_shell_dispose();
     if (g_shell_havok_memory)
         g_shell_havok_memory = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    shell_dispose_font_cache();
+#endif
     sound_dispose();
 
     data_dispose(g_geometry_globals.manager->m_shared_file_handles);
@@ -278,6 +304,7 @@ extern "C" void shell_dispose(void)
     cache_file_tag_resource_runtime_dispose(&g_geometry_globals);
     g_game_state_procs.entries[0].handler = 0;
 
+#if defined(_XBOX) && !defined(__clang__)
     if (g_font_globals.initialized) {
         font_cache_close_file();
         font_cache_delete();
@@ -288,8 +315,12 @@ extern "C" void shell_dispose(void)
             _InterlockedExchange(&g_font_cache_channels.active.value, 0);
         }
     }
+#endif
     memset(&g_font_globals, 0, sizeof(g_font_globals));
 
+#if !defined(_XBOX) || defined(__clang__)
+    g_thread_should_exit[4].set(1);
+#endif
     SetEvent(g_synch_globals.events[2].handle);
     wait_for_thread_to_exit(4, 0xffffffff);
     ResetEvent(g_synch_globals.events[2].handle);
@@ -298,6 +329,14 @@ extern "C" void shell_dispose(void)
     c_rasterizer::cleanup_before_device_reset();
     if (c_rasterizer::get_device())
         c_dynamic_render_targets::dispose();
+#if !defined(_XBOX) || defined(__clang__)
+    // Both the recorder and the file worker can still reference game memory.
+    // Wake a worker parked on an empty queue before joining it.
+    port_renderer_shutdown();
+    g_thread_should_exit[3].set(1);
+    internal_semaphore_release(0);
+    wait_for_thread_to_exit(3, 0xffffffff);
+#endif
     g_rasterizer_main_initialized = false;
     if (g_runtime_state_globals.buffer)
         memset(&g_runtime_state_globals, 0, sizeof(g_runtime_state_globals));

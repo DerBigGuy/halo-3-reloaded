@@ -4,6 +4,9 @@
 #include "cache/sound_cache_bulk_reader.h"
 #include "cache/cache_file_bulk_reader.h"
 #include "cseries/async_read_context.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "cache/native_streaming.h"
+#endif
 
 // A reader over a span of an open file, used by gui_custom_bitmap_storage_queue_async_read.
 // Its two OVERLAPPED contexts and completion records occupy the full 0x58 bytes.
@@ -18,6 +21,13 @@ public:
     virtual bool start_read(c_basic_buffer<void> buffer, unsigned long offset, unsigned long *bytes_read, long request_index);
     virtual void update(unsigned long timeout_milliseconds);
     virtual bool read_complete(long request_index, unsigned long *bytes_read, bool *success);
+#if !defined(_XBOX) || defined(__clang__)
+    void cancel_pending_reads()
+    {
+        port_cache_io_cancel_page(&m_contexts[0]);
+        port_cache_io_cancel_page(&m_contexts[1]);
+    }
+#endif
 
 private:
     void *m_handle;

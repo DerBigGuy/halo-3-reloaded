@@ -27,6 +27,14 @@ extern "C" {
 #define XHV_VOICE_USERS 4    // XHV_MAX_LOCAL_TALKERS
 #define XHV_VOICE_TALKERS 30 // XHV_MAX_REMOTE_TALKERS
 #define XHV_VOICE_PACKET_BYTES 10
+
+// Private party audio has its own capture queue and remote decoders.
+enum { XHV_GAME_CHAT, XHV_PARTY_CHAT, XHV_PARTY_MUTED, XHV_GAME_LISTEN_ONLY };
+void xhv_party_channel(unsigned channel);
+unsigned xhv_party_read(unsigned char *data, unsigned capacity);
+void xhv_party_receive(unsigned slot, unsigned long long user, const unsigned char *data, unsigned bytes);
+void xhv_party_mix(float *frames, unsigned count, unsigned channels, float gain);
+int xhv_party_active(void);
 #define XHV_VOICE_RATE 16000
 #define XHV_VOICE_FRAME_SAMPLES 320 // 20 ms
 #define XHV_VOICE_DEVICE_ID_MAX 256
