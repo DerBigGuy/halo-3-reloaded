@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// Publish a beta build: a Windows build that anyone can get by choosing Beta in the launcher's Version box. The
+// Prepare or publish one beta build for Windows, Linux and both Mac architectures. The
 // files go to the public repository as a pre-release tagged vX.Y.Z-<line>.N; the updater (update-windows.ps1,
 // -Channel beta) offers the newest of them. The launcher only follows the line "beta".
 //
 //   node publish-beta.js <line> --next
 //       Say which version the next build of this line must be stamped with (HALO3_VERSION), and stop.
+//   node publish-beta.js beta --check-local v1.0.0-beta.1 --dist <folder>
+//       Check local artifacts for an exact tag without calling GitHub or building anything.
 //
 //   node publish-beta.js <line> --dist <folder> [--notes "<what changed>" | --notes-file <file>]
-//       Publish the build in <folder>: Halo3-Setup.exe, Halo3-Windows-Portable.zip, Halo3-x86_64.AppImage and their
-//       .sha256 files (and the Linux .tar.gz when it is there), as port/build/container/build.sh makes them (targets
-//       windows-exe, windows-zip and appimage).
+//       Publish Halo3-Setup.exe, Halo3-Windows-Portable.zip, Halo3-x86_64.AppImage, the versioned Linux .tar.gz,
+//       both Halo3-macos-*.dmg files and each matching .sha256 file.
 //
 //   node publish-beta.js <line> --build "<command>" [--dist <folder>] [--notes ...]
 //       The same, building first: <command> is run with HALO3_VERSION set to the build's version and must leave
@@ -17,8 +18,7 @@
 //
 //   <line> is the build line, "beta".
 //
-// Options:  --base X.Y.Z       the release this beta is heading for (default: one minor version after the newest
-//                              release, or the line's own while that is still ahead of the releases)
+// Options:  --base X.Y.Z       the release this beta is heading for (the beta line defaults to at least 1.0.0)
 //           --source <commit>  also publish the source the build was made from (a branch, a commit, or HEAD): it
 //                              is pushed to the repository as the branch <line>, and the build is tagged there
 //           --dry-run          check everything and say what would happen; publish nothing
@@ -27,8 +27,7 @@
 //              HALO3_OLD_BETA_REPO (default none: another repository whose builds also count when the next number
 //              is chosen; the old private beta repository is no longer read since 2026-12-11)
 //
-// Versions: a beta build is vX.Y.Z-<line>.N. A launcher that follows the line takes every newer N; it goes back to
-// the releases when release vX.Y.Z (or a later one) is out, because the beta has become that release by then.
+// A beta is vX.Y.Z-<line>.N. The beta number starts at 1 for each new version.
 // Needs the GitHub command line tool (gh), signed in to an account that can write to the repository.
 'use strict';
 
@@ -41,21 +40,18 @@ const { spawnSync } = require('child_process');
 const PUBLIC_REPO = process.env.HALO3_PUBLIC_REPO || 'madebyjordan/halo-3-reloaded';
 const BETA_REPO = process.env.HALO3_BETA_REPO || PUBLIC_REPO;
 const OLD_BETA_REPO = process.env.HALO3_OLD_BETA_REPO ?? '';
-// Windows (installer and portable zip) and Linux (the AppImage, which updates itself; the .tar.gz is for people who
-// unpack it by hand). The Flatpak is left out: its copies are updated by their store, never to a beta.
-const FILES = ['Halo3-Setup.exe', 'Halo3-Setup.exe.sha256', 'Halo3-Windows-Portable.zip', 'Halo3-Windows-Portable.zip.sha256',
-    'Halo3-x86_64.AppImage', 'Halo3-x86_64.AppImage.sha256'];
 
 function fail(text) {
     console.error('publish-beta: ' + text);
     process.exit(1);
 }
 
-const opt = { line: '', next: false, dist: '', notes: '', notesFile: '', build: '', base: '', source: '', dry: false };
+const opt = { line: '', next: false, dist: '', notes: '', notesFile: '', build: '', base: '', source: '', dry: false, local: null };
 for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     const value = () => (i + 1 < process.argv.length ? process.argv[++i] : fail(`${a} needs a value`));
     if (a === '--next') opt.next = true;
+    else if (a === '--check-local') opt.local = value();
     else if (a === '--dry-run') opt.dry = true;
     else if (a === '--source') opt.source = value();
     else if (a === '--dist') opt.dist = value();
@@ -72,8 +68,14 @@ if (!/^[a-z][a-z0-9]{0,15}$/.test(opt.line)) {
 }
 if (opt.base && !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(opt.base))
     fail('--base is a version such as 0.20.0');
+if (opt.local !== null) {
+    const match = /^v\d{1,4}\.\d{1,4}\.\d{1,4}-([a-z][a-z0-9]{0,15})\.[1-9]\d{0,4}$/.exec(opt.local);
+    if (!match || match[1] !== opt.line || !opt.dist || opt.next || opt.source || opt.build || opt.base)
+        fail('--check-local requires a matching beta tag and --dist only.');
+}
 
 function gh(args, { allowFail = false, input } = {}) {
+    if (opt.local !== null) fail('GitHub commands are disabled for local checks.');
     const r = spawnSync('gh', args, { encoding: 'utf8', input, maxBuffer: 64 * 1048576 });
     if (r.error)
         fail(`the GitHub command line tool (gh) could not be run: ${r.error.message}`);
@@ -92,7 +94,7 @@ const ahead = (a, b) => { // is version a after version b
 };
 
 // The newest release everyone has, and the builds this line has had.
-const releases = JSON.parse(gh(['api', `repos/${PUBLIC_REPO}/releases?per_page=100`]));
+const releases = opt.local ? [] : JSON.parse(gh(['api', `repos/${PUBLIC_REPO}/releases?per_page=100`]));
 let latest = '0.0.0';
 for (const r of releases) {
     const m = /^v?(\d+\.\d+\.\d+)$/.exec(r.tag_name || '');
@@ -100,8 +102,8 @@ for (const r of releases) {
         latest = m[1];
 }
 // Builds in the old private repository count too, so a number is never given twice.
-const builds = BETA_REPO === PUBLIC_REPO ? releases.slice() : JSON.parse(gh(['api', `repos/${BETA_REPO}/releases?per_page=100`]));
-if (OLD_BETA_REPO && OLD_BETA_REPO !== BETA_REPO) {
+const builds = opt.local || BETA_REPO === PUBLIC_REPO ? releases.slice() : JSON.parse(gh(['api', `repos/${BETA_REPO}/releases?per_page=100`]));
+if (!opt.local && OLD_BETA_REPO && OLD_BETA_REPO !== BETA_REPO) {
     const old = gh(['api', `repos/${OLD_BETA_REPO}/releases?per_page=100`], { allowFail: true });
     if (old)
         builds.push(...JSON.parse(old));
@@ -121,13 +123,14 @@ let base = opt.base;
 if (!base) {
     const [major, minor] = numbers(latest);
     base = lineBase && ahead(lineBase, latest) ? lineBase : `${major}.${minor + 1}.0`;
+    if (opt.line === 'beta' && ahead('1.0.0', base)) base = '1.0.0';
 }
 if (!ahead(base, latest))
     fail(`a beta for ${base} would never reach anyone: release v${latest} is already out, and a launcher prefers a ` +
         `release that is as new as its beta. Use a later --base (or leave --base out).`);
 if (lineBase && ahead(lineBase, base))
     fail(`the "${opt.line}" line already has builds for ${lineBase}; a build for ${base} would be older than those.`);
-const tag = `v${base}-${opt.line}.${(taken.get(base) || 0) + 1}`;
+const tag = opt.local || `v${base}-${opt.line}.${(taken.get(base) || 0) + 1}`;
 
 if (opt.next) {
     console.log(tag);
@@ -168,13 +171,22 @@ function zipVersion(file) {
 }
 
 const archive = `Halo3-${tag}-Linux-x86_64.tar.gz`;
-if (fs.existsSync(path.join(dist, archive)) && fs.existsSync(path.join(dist, archive + '.sha256')))
-    FILES.push(archive, archive + '.sha256');
-for (const name of FILES)
-    if (!fs.existsSync(path.join(dist, name)))
-        fail(`${path.join(dist, name)} is missing. A beta needs all of: ${FILES.join(', ')}.`);
-for (const name of FILES.filter((n) => !n.endsWith('.sha256'))) {
-    const wanted = fs.readFileSync(path.join(dist, name + '.sha256'), 'utf8').trim().split(/\s+/)[0].toLowerCase();
+// Halo Reloaded installs the Linux archive. The AppImage is also needed by standalone users.
+const packages = ['Halo3-Setup.exe', 'Halo3-Windows-Portable.zip', 'Halo3-x86_64.AppImage', archive,
+    'Halo3-macos-arm64.dmg', 'Halo3-macos-x86_64.dmg'];
+const FILES = packages.flatMap(name => [name, name + '.sha256']);
+const missing = FILES.filter(name => {
+    const file = fs.lstatSync(path.join(dist, name), { throwIfNoEntry: false });
+    return !file?.isFile() || !file.size;
+});
+if (missing.length) fail(`Missing or empty beta files for ${tag}: ${missing.join(', ')}.`);
+const expected = new Map();
+for (const name of packages) {
+    const bytes = fs.readFileSync(path.join(dist, name + '.sha256'));
+    const sidecar = bytes.toString('utf8').trim();
+    const wanted = sidecar.slice(0, 64).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(wanted) || sidecar.slice(64) !== '  ' + name)
+        fail(`Invalid checksum file for ${name}.`);
     const hash = crypto.createHash('sha256');
     const fd = fs.openSync(path.join(dist, name), 'r');
     const piece = Buffer.alloc(1 << 20);
@@ -183,11 +195,21 @@ for (const name of FILES.filter((n) => !n.endsWith('.sha256'))) {
     fs.closeSync(fd);
     if (hash.digest('hex') !== wanted)
         fail(`${name} does not match ${name}.sha256: the build in ${dist} is not whole.`);
+    expected.set(name, { size: fs.statSync(path.join(dist, name)).size, digest: 'sha256:' + wanted });
+    expected.set(name + '.sha256', { size: bytes.length, digest: 'sha256:' + crypto.createHash('sha256').update(bytes).digest('hex') });
 }
 const stamped = zipVersion(path.join(dist, 'Halo3-Windows-Portable.zip'));
 if (stamped !== tag)
     fail(`the build in ${dist} is stamped "${stamped || 'nothing'}", but the next "${opt.line}" build is ${tag}.\n` +
         `Build it with HALO3_VERSION=${tag} (a launcher refuses a package whose version is not the one it was told of).`);
+const linux = spawnSync('tar', ['-xzOf', path.join(dist, archive), './usr/share/halo3/VERSION'],
+    { encoding: 'utf8', maxBuffer: 4096 });
+if (linux.error || linux.status !== 0 || linux.stdout.trim() !== tag)
+    fail(`Cannot confirm ${tag} in ${archive}: ${linux.error?.message || linux.stderr.trim() || linux.stdout.trim()}`);
+if (opt.local) {
+    console.log(`${tag}: all six packages and their checksums passed local checks. No GitHub access.`);
+    process.exit(0);
+}
 
 let notes = opt.notes;
 if (opt.notesFile)
@@ -224,10 +246,14 @@ if (opt.source) {
 // As a draft first, so that no launcher is offered a build whose files are still on their way up.
 gh([...create, ...FILES.map((name) => path.join(dist, name))], { input: notes + '\n' });
 const made = JSON.parse(gh(['api', `repos/${BETA_REPO}/releases?per_page=100`])).find((r) => r.tag_name === tag);
-const up = made ? made.assets.filter((a) => a.state === 'uploaded').map((a) => a.name).sort() : [];
-if (up.join() !== [...FILES].sort().join())
-    fail(`not every file arrived (${up.join(', ') || 'none'}). The build is still a draft that nobody is offered; ` +
-        `delete it (gh release delete ${tag} -R ${BETA_REPO} --yes) and publish again.`);
+if (!made?.draft || !made.prerelease || made.assets.length !== expected.size)
+    fail(`Cannot verify the complete draft for ${tag}. Stopping before promotion.`);
+for (const asset of made.assets) {
+    const local = expected.get(asset.name);
+    if (!local || asset.state !== 'uploaded' || asset.size !== local.size || asset.digest !== local.digest)
+        fail(`Draft file ${asset.name} did not match ${tag}. Stopping before promotion.`);
+    expected.delete(asset.name);
+}
 gh(['release', 'edit', tag, '-R', BETA_REPO, '--draft=false', '--prerelease']);
 
 console.log(`Published ${tag}.`);

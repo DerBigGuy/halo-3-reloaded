@@ -1,0 +1,84 @@
+name: Legacy launcher upgrade
+
+# Existing launchers through 1.3.1 still look on the game's halo-reloaded tag.
+# Keep a one-time bridge here. All regular builds live in the launcher repo.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the one-time compatibility release for installed launchers
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-launcher
+  cancel-in-progress: false
+
+jobs:
+  bridge:
+    if: github.repository == 'madebyjordan/halo-3-reloaded'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Use the reviewed standalone verifier and version
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: madebyjordan/halo-reloaded-launcher
+          ref: 3339ceb4b4823d96f18caa9c03bbeb7c7577f9ac # 1.4.0
+          persist-credentials: false
+      - name: Verify the published Windows, Linux and universal Mac packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from release_set import Channel, FILES, TAG, VERSION, check_remote, verify
+
+          source = Channel()
+          assets = source.current()
+          if not assets or any(name not in assets for name in FILES):
+              raise SystemExit("Publish the complete standalone launcher release first.")
+          folder = Path("packages")
+          folder.mkdir()
+          for name in FILES:
+              source.gh("release", "download", TAG, "--pattern", name, "--dir", str(folder))
+          check_remote(assets, verify(folder))
+          print(f"Verified all nine assets for Halo Reloaded {VERSION}.")
+          PY
+      - name: Create a fresh compatibility release without replacing any existing files
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          from release_set import FILES, TAG, check_remote, verify
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+          folder = Path("packages")
+          hashes = verify(folder)
+          gh("release", "create", TAG, *(folder / name for name in FILES),
+             "--draft", "--prerelease", "--latest=false", "--target", os.environ["GITHUB_SHA"],
+             "--title", "Halo Reloaded launcher upgrade",
+             "--notes", "For older installations. Current releases are at https://github.com/madebyjordan/halo-reloaded-launcher/releases")
+          release_id = gh("release", "view", TAG, "--json", "databaseId", "--jq", ".databaseId").strip()
+          if not release_id.isdecimal():
+              raise SystemExit("Cannot identify the new draft.")
+          def check(draft):
+              release = json.loads(gh("api", f"repos/{os.environ['GH_REPO']}/releases/{release_id}"))
+              if release["draft"] != draft or not release["prerelease"] or release["tag_name"] != TAG:
+                  raise SystemExit("Unexpected compatibility release state.")
+              check_remote({asset["name"]: asset for asset in release["assets"]}, hashes)
+          check(True)
+          gh("release", "edit", TAG, "--draft=false", "--prerelease", "--latest=false")
+          check(False)
+          PY

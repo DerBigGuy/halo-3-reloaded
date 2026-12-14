@@ -1,0 +1,118 @@
+name: macOS release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      game_tag:
+        description: Game tag to test or publish, for example v1.0.0-beta.1
+        type: string
+      publish:
+        description: Sign, notarize and attach the two Mac game images
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.event.release.tag_name || inputs.game_tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    if: >-
+      github.repository == 'madebyjordan/halo-3-reloaded' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (startsWith(github.event.release.tag_name, 'v') &&
+         !contains(github.event.release.assets.*.name, 'Halo3-macos-arm64.dmg') &&
+         !contains(github.event.release.assets.*.name, 'Halo3-macos-x86_64.dmg')))
+    runs-on: macos-26
+    timeout-minutes: 330
+    outputs:
+      distribute: ${{ steps.release.outputs.publish }}
+    environment: ${{ (github.event_name == 'release' || inputs.publish) && 'macos-release' || 'macos-test' }}
+    env:
+      GAME_TAG: ${{ github.event.release.tag_name || inputs.game_tag }}
+      REQUEST_UPLOAD: ${{ github.event_name == 'release' || inputs.publish }}
+    steps:
+      - name: Check out the game revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ (inputs.publish && inputs.game_tag && format('refs/tags/{0}', inputs.game_tag)) || github.sha }}
+      - name: Check release inputs before compiling
+        id: release
+        shell: bash
+        env:
+          HAS_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY != '' }}
+        run: |
+          if [[ ! "$GAME_TAG" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-beta\.[0-9]{1,5})?$ ]]; then
+            echo "Select a numbered game tag." >&2
+            exit 1
+          fi
+          test -f port/build/macos/release.py
+          publish="$REQUEST_UPLOAD"
+          if [[ "$publish" == true && "$HAS_IDENTITY" != true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              echo "Configure macos-release signing before publishing." >&2
+              exit 1
+            fi
+            echo "::notice::No Developer ID configured. Only ad-hoc test artifacts will be created."
+            publish=false
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          python3 -B port/build/macos/test_release.py
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          brew install librsvg odin
+          xcrun clang --version
+      - name: Build and verify on a case-sensitive volume
+        env:
+          DISTRIBUTE: ${{ steps.release.outputs.publish }}
+          SIGN_IDENTITY: ${{ steps.release.outputs.publish == 'true' && vars.MACOS_SIGN_IDENTITY || '' }}
+          MAC_CERTIFICATE_P12_BASE64: ${{ steps.release.outputs.publish == 'true' && secrets.MAC_CERTIFICATE_P12_BASE64 || '' }}
+          MAC_CERTIFICATE_PASSWORD: ${{ steps.release.outputs.publish == 'true' && secrets.MAC_CERTIFICATE_PASSWORD || '' }}
+          MAC_NOTARY_KEY_BASE64: ${{ steps.release.outputs.publish == 'true' && secrets.MAC_NOTARY_KEY_BASE64 || '' }}
+          MAC_NOTARY_KEY_ID: ${{ steps.release.outputs.publish == 'true' && secrets.MAC_NOTARY_KEY_ID || '' }}
+          MAC_NOTARY_ISSUER_ID: ${{ steps.release.outputs.publish == 'true' && secrets.MAC_NOTARY_ISSUER_ID || '' }}
+        run: bash port/build/macos/ci.sh
+      - name: Store verified disk images and checksums
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: mac-release
+          path: ${{ runner.temp }}/mac-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    needs: mac
+    if: needs.mac.outputs.distribute == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: macos-release-attachments
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: mac-release
+      - name: Attach verified Mac game images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GAME_TAG: ${{ github.event.release.tag_name || inputs.game_tag }}
+        run: |
+          set -euo pipefail
+          for image in Halo3-macos-{arm64,x86_64}.dmg; do
+            test -s "$image"
+            hash=$(sha256sum "$image" | cut -d ' ' -f1)
+            test "$(cat "$image.sha256")" = "$hash  $image"
+          done
+          test "$(gh release view "$GAME_TAG" --json tagName,isDraft,isImmutable,isPrerelease --jq '
+            select((.isDraft or .isImmutable) | not) |
+            select(.isPrerelease == (.tagName | contains("-beta."))) | .tagName')" = "$GAME_TAG"
+          gh release upload "$GAME_TAG" Halo3-macos-{arm64,x86_64}.dmg{,.sha256}
