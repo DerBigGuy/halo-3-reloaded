@@ -467,11 +467,19 @@ async function main() {
                 half(c, s + 10 * 2, x.deaths);
                 half(c, s + 13 * 2, x.kills);
                 half(c, s + (51 + 2) * 2, x.doubles); // a double kill
-                c[s + 316 + 11 * 12] = 1; // battle rifle: kills, deaths, headshots
-                half(c, s + 316 + 11 * 12 + 2, x.kills);
-                half(c, s + 316 + 11 * 12 + 4, x.deaths);
-                half(c, s + 316 + 11 * 12 + 10, 2);
+                for (const [id, kills, deaths, heads] of x.damage || [[11, x.kills, x.deaths, 2]]) {
+                    const at = s + 316 + id * 12;
+                    c[at] = 1;
+                    half(c, at + 2, kills);
+                    half(c, at + 4, deaths);
+                    half(c, at + 10, heads);
+                }
             })),
+            ...(people.some((x) => x.versus) ? [chunk('mps2', 0x410, (c) => people.forEach((x, i) => {
+                const at = 16 + (16 * i + (i ^ 1)) * 4;
+                half(c, at, x.versus?.[0] || 0);
+                half(c, at + 2, x.versus?.[1] || 0);
+            }))] : []),
             chunk('_eof', 17, () => {}),
         ]);
         const packed = require('zlib').deflateSync(file);
@@ -511,6 +519,44 @@ async function main() {
     assert.deepStrictEqual([career.games, career.won, career.kills, career.deaths, career.medals, career.recent.length,
         career.recent[0].place], [2, 0, 8, 24, {}, 2, 2], JSON.stringify(career));
     assert.ok(!JSON.stringify(rec).includes(b.xuid), 'still no xuid on the website');
+
+    // A saturated death count with too few kills. The other player has no damage breakdown at all.
+    {
+        const readCareer = async (player) => (await web('/web/v1/players/' + encodeURIComponent(player.name)))[1].career;
+        const check = (r, games, kills, deaths, lastKills, lastDeaths) => {
+            assert.deepStrictEqual([r.games, r.kills, r.deaths, r.recent[0].kills, r.recent[0].deaths],
+                [games, kills, deaths, lastKills, lastDeaths]);
+            for (const key of ['kills', 'deaths', 'headshots'])
+                assert.strictEqual(r.weapons.reduce((s, w) => s + w[key], 0), r[key], key);
+        };
+        const broken = report(0x2234n, [
+            { ...pair[0], kills: 1, deaths: 1023, damage: [[11, 12, 2, 4], [3, 6, 2, 0]] },
+            { ...pair[1], kills: 5, deaths: 6, damage: [] },
+        ]);
+        await upload(broken);
+        await upload(broken); // even the corrected result counts just once
+        check(await readCareer(a), 3, 42, 12, 18, 4);
+        const missing = await readCareer(b);
+        check(missing, 3, 13, 30, 5, 6);
+        assert.deepStrictEqual(missing.weapons.find((w) => w.id === 0), { id: 0, kills: 5, deaths: 6, headshots: 0 });
+
+        // A partial breakdown keeps its existing unknown counts. Player two's opponents confirm four deaths.
+        await upload(report(0x2235n, [
+            { ...pair[0], kills: 10, deaths: 12, damage: [[0, 1, 2, 1], [11, 6, 7, 4]] },
+            { ...pair[1], deaths: 1023, damage: [[11, 4, 4, 1]], versus: [4, 4] },
+        ], false));
+        const partial = await readCareer(a);
+        check(partial, 4, 52, 24, 10, 12);
+        assert.deepStrictEqual(partial.weapons.find((w) => w.id === 0), { id: 0, kills: 4, deaths: 5, headshots: 1 });
+        check(await readCareer(b), 4, 17, 34, 4, 4);
+
+        // The counter limit can be genuine. A matching opponent count backs it up even with missing detail.
+        await upload(report(0x2236n, [{ ...pair[0], deaths: 1023, damage: [[11, 12, 1010, 2]], versus: [12, 1023] }]));
+        check(await readCareer(a), 5, 64, 1047, 12, 1023);
+        // The file uses 15-bit containers, but neither the summary nor a damage counter can exceed 10 bits.
+        await upload(report(0x2237n, [{ ...pair[0], kills: 32767, deaths: 3, damage: [[11, 8, 32767, 2]] }]));
+        check(await readCareer(a), 6, 72, 1050, 8, 3);
+    }
 
     // gamertags with a slur in them are refused, made-up letters and all, as a new account or a rename;
     // ordinary names that only look close are not
@@ -553,6 +599,64 @@ async function main() {
     assert.deepStrictEqual([st, body.error], [409, 'no_request']);
     [st, body] = await call('POST', '/xlive/v1/friends/answer', { xuid: a.xuid, accepted: true }, b.token);
     assert.deepStrictEqual([st, body.status], [200, 'friends']);
+    // Guide social state is opt-in. Old clients still get the original poll response.
+    {
+        const action = (who, name, args = {}) => call('POST', '/xlive/v1/social/' + name, args, who?.token);
+        const inbox = async who => (await call('GET', '/xlive/v1/invites/poll?social=1', undefined, who.token))[1].social;
+        assert.strictEqual((await action(null, 'create'))[0], 401);
+        assert.strictEqual((await action(c, 'send', { to: b.xuid, text: 'no' }))[0], 403);
+        assert.strictEqual((await action(a, 'send', { to: b.xuid, text: ' '.repeat(5) }))[0], 400);
+        assert.strictEqual((await action(a, 'send', { to: b.xuid, text: 'x'.repeat(161) }))[0], 400);
+        const text = 'See you "online"!';
+        assert.strictEqual((await action(a, 'send', { to: b.xuid, text }))[0], 200);
+        const [letter] = (await inbox(b)).messages;
+        assert.deepStrictEqual(letter, { id: letter.id, xuid: a.xuid, gamertag: a.name, text, unread: 1 });
+        assert.deepStrictEqual((await inbox(c)).messages, []);
+        await action(c, 'delete', { id: letter.id });
+        assert.strictEqual((await action(b, 'read', { id: letter.id }))[1].social.messages[0].unread, 0);
+        assert.deepStrictEqual((await action(b, 'delete', { id: letter.id }))[1].social.messages, []);
+
+        const leader = (await action(a, 'create'))[1], id = leader.social.party;
+        assert.strictEqual(leader.social.leader, a.xuid);
+        assert.strictEqual((await action(a, 'invite', { id, to: c.xuid }))[0], 403);
+        assert.strictEqual((await action(a, 'invite', { id, to: b.xuid }))[0], 200);
+        const offer = (await inbox(b)).offers[0].id;
+        assert.strictEqual((await action(c, 'join', { id: offer }))[0], 404);
+        const guest = (await action(b, 'join', { id: offer }))[1];
+        assert.strictEqual(guest.social.members.length, 2);
+        assert.ok(guest.key && leader.key && guest.key !== leader.key);
+        assert.ok(!JSON.stringify(await inbox(a)).includes(guest.key));
+        assert.strictEqual((await action(b, 'kick', { id, to: a.xuid }))[0], 403);
+        const frame = 'ab'.repeat(20);
+        const voice = (who, key, audio = '', listen = true) => action(who, 'voice', { key, audio, listen });
+        assert.strictEqual((await voice(c, guest.key))[0], 403);
+        assert.strictEqual((await voice(a, guest.key))[0], 403);
+        assert.strictEqual((await voice(a, leader.key, 'ab'))[0], 400);
+        await voice(b, guest.key);
+        await voice(a, leader.key, frame);
+        const [packet] = (await voice(b, guest.key))[1].packets;
+        assert.strictEqual(packet.from, a.xuid);
+        assert.strictEqual(packet.data, frame);
+        await voice(b, guest.key, '', false);
+        await voice(a, leader.key, frame);
+        assert.deepStrictEqual((await voice(b, guest.key))[1].packets, []);
+        await action(a, 'leave', { id });
+        assert.strictEqual((await inbox(b)).leader, b.xuid);
+        assert.strictEqual((await voice(a, leader.key, frame))[0], 403);
+        await action(b, 'leave', { id });
+        const second = (await action(a, 'create'))[1].social.party;
+        await action(a, 'invite', { id: second, to: b.xuid });
+        const declined = (await inbox(b)).offers[0].id;
+        await action(b, 'decline', { id: declined });
+        assert.strictEqual((await action(b, 'join', { id: declined }))[0], 404);
+        await action(a, 'invite', { id: second, to: b.xuid });
+        const rejoined = (await action(b, 'join', { id: (await inbox(b)).offers[0].id }))[1];
+        assert.strictEqual((await voice(b, guest.key))[0], 403);
+        assert.strictEqual((await action(a, 'kick', { id: second, to: b.xuid }))[0], 200);
+        assert.strictEqual((await voice(b, rejoined.key))[0], 403);
+        assert.strictEqual((await inbox(b)).party, '');
+        await action(a, 'leave', { id: second });
+    }
     // the two are in one lobby (session sid): withYou
     assert.deepStrictEqual(await friends(a),
         { friends: [{ xuid: b.xuid, gamertag: b.name, online: true, state: 'online', withYou: true,
@@ -656,7 +760,8 @@ async function main() {
     assert.deepStrictEqual(await read(b.xuid), stayed, 'kept across a restart');
     [ws, rec] = await web('/web/v1/players/' + encodeURIComponent(b.name));
     assert.deepStrictEqual(rec.achievements.map((x) => x.id), [9, 6, 12], 'achievements kept across a restart');
-    assert.deepStrictEqual([rec.career.games, rec.career.kills], [2, 8], 'the career kept across a restart');
+    assert.deepStrictEqual([rec.career.games, rec.career.kills, rec.career.deaths, rec.career.recent[0].deaths],
+        [4, 17, 34, 4], 'the corrected career kept across a restart');
     assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: false, state: 'offline' }],
         'friends are kept across a restart (nobody has signed in again yet)');
     assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });

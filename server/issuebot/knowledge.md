@@ -287,7 +287,7 @@ Run `Halo3.exe --help` for the full list. Useful ones:
 - **The Guide** has these things:
   - **Sign in to Halo 3 Online**
   - **Friends**
-  - **Copy Lobby Code** / **Join by Lobby Code**
+  - **Party**, **Messages**, **Recent Players** and **Help** in the updated Guide
   - **Quit Game**
   - profiles (**Create Profile**, **Sign in as Guest**, **Sign Out**)
 - **Main menu:** there is also a **Guide** shortcut next to Settings. On a controller, press B. It has **Quit Game**, so controller players can quit without a keyboard (since v0.16.0).
@@ -332,21 +332,21 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
 **Display**
 
 - **Window Mode:** Fullscreen (default), Borderless, Windowed. [`window_mode`]
-- **Resolution:** the size the game renders at. [`resolution`]
-  - Choices: Native (1152x640, the default), 720p, 1080p, 1440p, 4K (3840x2160), 21:9 (2560x1080), 21:9 (3440x1440).
+- **Resolution** controls the size the game renders at. [`resolution`]
+  - **Original (1152x640)** is the default. **Native Display** uses the monitor's own resolution.
   - 21:9 widens the view; menus and the HUD stay 16:9.
+- **Resolution Scale** offers 1x, 2x and 3x when Resolution is set to **Original (1152x640)**. Restart the game to apply it. Older builds list this under Graphics. [`res_scale`]
+- **Brightness** has five levels, with Default in the middle. **Subtitles** offers Auto, On and Off. Auto shows subtitles when the cinematic audio language differs from the game language.
+  - Older builds keep both under **Screen Settings**. These use the game's own preferences and are unaffected by **Reset PC Defaults**.
 - **FPS Cap:** 60 (default), 30, 120, 144, 240, Uncapped. Above 30, the frames between the game's ticks are blended. [`fps_cap`]
 - **VSync:** Auto (default; on at 30 FPS, off above), On, Off. [`vsync`]
 - **In the beta (not in a release yet):**
   - **Aspect Ratio:** Auto (Display) (default), 16:9, 16:10, 21:9 (Ultrawide). It picks the shape of the Resolution presets; the game draws at whatever resolution is set. [`aspect_ratio`]
   - **Resolution** then lists Original (1152x640), 540p to 4K in that shape, and Native Display (your screen's own size).
-  - **Anti-Aliasing:** Off (Original) (default), FXAA, SMAA. Smooths jagged 3D edges; the HUD and text stay sharp. Vulkan only. [`antialiasing`]
 
 **Graphics**
 
-- **Resolution Scale:** 1x (Native), 2x (1440p), 3x (4K). [`res_scale`]
-  - It only works when Resolution is Native. Otherwise it is greyed out with "Resolution Scale applies when Resolution is set to Native."
-  - It takes effect when Halo 3 starts.
+- **Anti-Aliasing** offers Off (Original), FXAA and SMAA on Vulkan. It smooths jagged 3D edges while keeping the HUD and text sharp. [`antialiasing`]
 - Menus, the HUD and the Guide use native-resolution text automatically. Older `hd_text` settings are ignored.
 - **Draw Distance:** High (2x) (default), Original, Ultra (4x). [`draw_distance`]
 - **Anisotropic Filtering:** 16x (default), Original, 4x, 8x. [`anisotropy`]
@@ -357,12 +357,23 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
 
 - **Field of View:** 70 (Halo 3's own, the default) to 90, one degree at a time. [`field_of_view`]
 - **Crosshair Position:** Lowered (Original) (default) or Centered. [`crosshair_position`]
+- **Split-Screen HUD Margins:** Symmetric (default) or Retail TV.
+
+**Game Controls → Controller**
+
+- Switch between Controller and Keyboard & Mouse with LB / RB or Q / E. Older builds have the following two settings in Gameplay / HUD.
 - **Controller Aiming:** Original (default) or Modern. [`controller_aiming`, in `[input]`]
   - Modern has a smaller dead zone, smooth diagonals and steadier turning.
   - Aim assist is the same in both.
 - **Controller Vibration:** 100% (default), 75%, 50%, 25%, Off. [`vibration`]
-- **Split-Screen HUD Margins:** Symmetric (default) or Retail TV.
-- **4-Player Campaign Co-op:** On (default) or Off.
+
+**Lobby options**
+
+- In the **Campaign lobby**, the host can toggle **4-Player Campaign Co-op** above Start. It defaults to On for local and System Link co-op. Older builds have this in Gameplay / HUD.
+- In the **Matchmaking lobby**, the party leader can select **Bot Backfill** above Start to cycle through Normal (default), Delay 45s and Humans Only. Older builds have this in Settings → Network.
+  - Normal fills empty matchmaking slots with bots after a short search.
+  - Delay 45s waits 45 seconds for humans first.
+  - Humans Only means no bots.
 
 **Audio**
 
@@ -373,16 +384,15 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
 **Network**
 
 - **System Link (LAN):** On (default) or Off. Games with other PCs on the same network.
-- **Bot Backfill:** Normal (default), Delay 45s, Humans Only.
-  - Normal fills empty matchmaking slots with bots after a short search.
-  - Delay 45s waits 45 seconds for humans first.
-  - Humans Only means no bots.
-- **Custom Game Bots:** Off (default), 1, 3, 5, 7, 11 or 15 bots. They are added to your Custom Games lobby when you host.
-- **Bot Training Telemetry:** Off (default), Match Summary (about 15 KB), Full Recording (about 400 KB).
-  - This is opt-in anonymous match data that helps improve the bots.
-  - It never uploads chat, gamertags or raw account ids.
+- **Custom Game Bots** on older builds offers Off, 1, 3, 5, 7, 11 or 15. On builds with **Bot Count**, use **Edit Game Options** in the Custom Games lobby instead.
 - **Automatic Port Forwarding:** On (default) or Off. It asks your router (UPnP / NAT-PMP) to open the game's UDP port so other players connect to you directly.
 - **Friends in Lobbies:** Off (default) or On. It lists your online friends under the players in a lobby, with what they are doing and an **Invite** button.
+
+**Privacy**
+
+- **Bot Training Telemetry** is off by default. Match Summary sends about 15 KB, and Full Recording sends about 400 KB including match playback. Older builds have this under Network.
+  - This is opt-in anonymous match data that helps improve the bots.
+  - It never uploads chat, gamertags or raw account ids.
 
 **Keyboard & Mouse**
 
@@ -447,18 +457,20 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
   - 20 requests sent per hour.
 - **Friend request pop-up:** "<name> wants to be your friend", with the hint "Guide > Friends".
 
-### Game invites and lobby codes
+### Game invites, messages and party chat
 
 - **Invites:**
   - Invites only go to friends.
   - An invite lasts 10 minutes.
   - Invites are lost if the server restarts.
   - A received invite shows a "Game Invite" pop-up: "<name> invited you to play".
-- **Lobby codes:**
-  - In a lobby, use **Guide**, then **Copy Lobby Code**, and send the code to a friend.
-  - They use **Join by Lobby Code** and paste it with Ctrl+V.
-  - Codes start with `H3-`.
-  - They work for System Link and online lobbies, and need no server and no friendship.
+- **Updated Guide** (requires a compatible client and server)
+  - Choose **Friends**, select a friend, then **Invite to Game**. Open **Messages** to accept game invites or send a private text message.
+  - Choose **Party**, then **Start a Party** and **Invite Friends**. Friends accept from **Party**. Joining voice leaves everyone in their current games.
+  - Switch between party and game chat from **Party**. Select a member to mute them. Choose your microphone in **Settings**, **Audio**.
+  - If a party ends unexpectedly, use **Resume Game Mic** in **Party** to speak in game chat again.
+  - **Recent Players** saves up to 32 people per profile across restarts. Bots and local players are excluded. Select someone to send a friend request.
+  - Without a compatible service, **Start a Party** creates a local party. Online invites and party voice remain unavailable.
 - **Friends in Lobbies setting:** shows your online friends under the lobby roster with an Invite button. It is off by default (Settings, Network).
   - Known issue since v0.18.0: that list works with the mouse only. A controller can't move into it yet.
 
@@ -486,10 +498,11 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
   - Bots play the objective, use grav lifts, man cannons and teleporters, fly Banshees and Hornets, and use equipment.
   - Since v0.20.0 each bot has its own play style, and their accuracy is held to what real players manage.
 - **Custom Games with bots:**
-  1. Set **Settings, Network, Custom Game Bots** to a number.
-  2. Host a Custom Games lobby.
-  - The bots are added for you. This works offline too, but see the known issue in section 5.
+  1. Host a Custom Games lobby and open **Edit Game Options**.
+  2. Select **Bot Count** and choose **Off** or any number from 1 to 15. On older builds, use **Settings → Network → Custom Game Bots**.
+  - The host's preference is remembered separately from the game type. Human players have priority within the 16-player limit. **Bot Backfill** controls matchmaking only.
   - There is no bot difficulty setting.
+- **Matchmaking presets in Custom Games** are listed under **Game** by game type. For example, look under **Slayer** for Team SWAT and Team Snipers, **Assault** for Grifball, and **VIP** for Rocket Race. Choose a compatible map variant separately for modes that need one.
 
 ### How connections work
 
@@ -737,7 +750,7 @@ First steps that fix a lot:
 **Matchmaking never finds a game, or a playlist says maps are missing**
 - Fixes:
   1. Try a busier playlist, or invite friends.
-  2. Check **Bot Backfill** (Settings, Network) isn't set to **Humans Only**. Normal fills empty slots with bots after a short search.
+  2. Check **Bot Backfill** in the Matchmaking lobby isn't set to **Humans Only**. Normal fills empty slots with bots after a short search.
   3. Playlists on the extra maps (Grifball, Ranked Grifball, Team Mythic, Maption Sack, 7 on the 7th, and others marked "All DLC Required") need the ODST Disc 2 maps. Use **Add DLC** in the launcher.
   4. A lobby with a player from another port gets no bots and needs enough real players.
   5. Everyone should be on the same, newest version. Beta players and release players never meet.
@@ -770,7 +783,7 @@ First steps that fix a lot:
   3. Host Custom Games.
 
 **Bots in Custom Games: how do I add them?**
-- Settings, Network, **Custom Game Bots**, pick a number (1 to 15), then host a Custom Games lobby. Possible since v0.11.0.
+- As the host, open **Custom Games → Edit Game Options → Bot Count** and choose 1 to 15. If that row is missing on an older build, look under **Settings → Network → Custom Game Bots**.
 
 **Shots at bots feel late, or hit registration feels off**
 - Cause: bots run on the host's PC. When someone else is hosting and their connection is far from you, there is delay.
@@ -778,7 +791,7 @@ First steps that fix a lot:
 
 **Bots behave oddly** (for example stuck in tight spots, or can't reach the bomb on Sandtrap's Elephant top deck)
 - These are known rough edges. Bots are still being improved.
-- Report the map, mode and what happened. Telemetry (Settings, Network, **Bot Training Telemetry**) helps the devs if you choose to turn it on.
+- Report the map, mode and what happened. **Settings → Privacy → Bot Training Telemetry** helps the devs if you choose to turn it on.
 
 **Is that player a bot?**
 - Real players have the Bungie.net mark next to their name in the lobby and on the scoreboard. Bots don't. Bots have no "[BOT]" tag.
@@ -787,7 +800,7 @@ First steps that fix a lot:
 - Cause: this message also appears when the invite was refused, most often because **the other player isn't your friend**. Invites only go to friends.
 - Fix:
   1. Add each other as friends first (Guide, Friends, **Add Friend**). Both sides must accept.
-  2. Or use a lobby code: **Guide, Copy Lobby Code**, then the friend uses **Join by Lobby Code**. It needs no friendship and no server.
+  2. Select the friend in the Guide and choose **Invite to Game**. They accept from **Messages**.
   3. Invites last 10 minutes and are lost if the server restarts. Send a new one.
 
 **Friend request errors**
@@ -797,7 +810,7 @@ First steps that fix a lot:
 - "Too many friend requests. Try again later." You sent more than 20 in an hour.
 - Friends need both players on v0.12.0 or later. Friends on old versions show a grey plate until they update.
 
-**Lobby code errors**
+**Lobby code errors (older clients only)**
 - "A lobby code starts with H3-." / "That code is damaged: check that it was copied whole." / "That code is too short: part of it is missing." Copy the whole code again.
 - "That code was made by a newer version of the game." Update.
 - "That is a Live lobby: sign in to Live to join it." Sign in to Halo 3 Online first.
@@ -844,7 +857,7 @@ First steps that fix a lot:
 - Before v0.13.0, any mouse movement switched aim assist off briefly. A bumped mouse could cancel it. Fixed in v0.13.0.
 - Things to check:
   1. Update.
-  2. Try **Controller Aiming** (Settings, Gameplay / HUD): Original is Halo 3's own feel, Modern has a smaller dead zone. Aim assist is the same in both.
+  2. Try **Settings → Game Controls → Controller → Controller Aiming**. Original is Halo 3's own feel. Modern has a smaller dead zone. Aim assist is the same in both.
   3. Steam Input or DS4Windows remapping can change the feel. Try without them.
   4. Ultrawide or a wider FOV changes how aiming feels compared with other versions.
 
@@ -864,12 +877,12 @@ First steps that fix a lot:
 **Resolution or ultrawide**
 - Settings, **Display**, **Resolution**. It includes 21:9 options.
 - Menus and HUD stay 16:9 on ultrawide.
-- **Resolution Scale** only works when Resolution is Native.
+- To use **Resolution Scale**, select **Original (1152x640)** in **Resolution**.
 - For a resolution not in the list, set `resolution = WxH` in `halo3.ini` with both numbers even. For example `resolution = 2560x1600`. The limit is about 5120x2160 worth of pixels.
 
 **A setting is greyed out**
 - If the hint says "Set for this launch by HALO3_...: a launch option wins over the settings", a launch option or environment variable is setting it. Remove that option from the shortcut or launcher.
-- Resolution Scale is greyed when Resolution isn't Native.
+- **Resolution Scale** is greyed out for custom resolutions and Native Display. Choose **Original (1152x640)** to enable it.
 
 **A setting doesn't change anything**
 - Read the hint. Some settings say "Applies when Halo 3 starts." or "Restart Halo 3 to apply the change." Restart the game.

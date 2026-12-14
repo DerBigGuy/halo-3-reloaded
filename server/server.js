@@ -1703,6 +1703,170 @@ function routeFriendAction(req, action, body) {
 
 const waitingInvites = (xuid) => (invitesTo.get(xuid) || []).filter((i) => i.expires > now());
 
+// Guide social state. No message bodies or microphone packets on disk.
+// Party membership survives changes of game session. Only an explicit
+// create/accept hands the joining device its short-lived voice credential.
+const partyOf = new Map(), partyOffers = new Map(), mailboxes = new Map(), socialLimits = new Map();
+const socialId = () => crypto.randomBytes(12).toString('hex');
+
+function socialLimit(user, channel, ms, max) {
+    const key = user + channel, t = now();
+    let rate = socialLimits.get(key);
+    if (!rate || rate.until <= t) {
+        rate = { until: t + ms, count: 0 };
+        socialLimits.set(key, rate);
+    }
+    if (++rate.count > max)
+        throw new HttpError(429, 'rate_limited', 'Please wait before trying again.');
+}
+
+function leaveParty(user) {
+    const room = partyOf.get(user);
+    if (!room) return;
+    partyOf.delete(user);
+    room.members.delete(user);
+    for (const peer of room.members.values())
+        peer.queue = peer.queue.filter(packet => packet.from !== user);
+    if (room.leader === user)
+        room.leader = room.members.keys().next().value;
+}
+
+function partyJoin(room, user) {
+    if (partyOf.has(user))
+        throw new HttpError(409, 'already_joined', 'Leave your current party first.');
+    if (room.members.size >= 8)
+        throw new HttpError(409, 'full', 'That party is full.');
+    const member = { key: socialId(), last: now(), lastVoice: 0, queue: [] };
+    room.members.set(user, member);
+    partyOf.set(user, room);
+    partyOffers.delete(user);
+    return member.key;
+}
+
+function socialInbox(user) {
+    const valid = item => item.expires > now() && areFriends(user, item.from) && accounts.has(item.from);
+    const messages = (mailboxes.get(user) || []).filter(valid);
+    const offers = (partyOffers.get(user) || []).filter(o => valid(o) && partyOf.get(o.from)?.id === o.party);
+    if (messages.length) mailboxes.set(user, messages);
+    else mailboxes.delete(user);
+    if (offers.length) partyOffers.set(user, offers);
+    else partyOffers.delete(user);
+    return { messages, offers };
+}
+
+function socialView(user) {
+    const { messages, offers } = socialInbox(user);
+    const room = partyOf.get(user);
+    return {
+        party: room?.id || '', leader: room?.leader || '',
+        members: room ? Array.from(room.members.keys(), named) : [],
+        offers: offers.map(item => ({ id: item.id, ...named(item.from) })),
+        messages: messages.map(item => ({ id: item.id, ...named(item.from), text: item.text, unread: +item.unread })),
+    };
+}
+
+setInterval(() => {
+    const t = now();
+    for (const [user, room] of partyOf) {
+        const peer = room.members.get(user);
+        if (t - peer.last > 30000 || !accounts.has(user))
+            leaveParty(user);
+        else peer.queue = peer.queue.filter(packet => t - packet.at <= 450);
+    }
+    for (const user of new Set([...mailboxes.keys(), ...partyOffers.keys()])) socialInbox(user);
+    for (const [key, rate] of socialLimits) if (rate.until <= t) socialLimits.delete(key);
+}, 5000).unref();
+
+function routeSocial(req, action, body) {
+    const user = authAccount(req).xuid;
+    const t = now();
+    const room = partyOf.get(user), peer = room?.members.get(user);
+    if (action === 'voice') {
+        socialLimit(user, 'voice', 1000, 20);
+        if (!peer || peer.key !== body.key || t - peer.last > 30000)
+            throw new HttpError(403, 'left', 'Party membership expired.');
+        const data = body.audio;
+        // Whole 20 ms codec frames only. The server supplies the sender.
+        if (typeof data !== 'string' || data.length > 480 || data.length % 40 || !/^[a-fA-F0-9]*$/.test(data))
+            throw new HttpError(400, 'invalid', 'Invalid party audio.');
+        peer.last = t;
+        if (body.listen !== true) {
+            peer.lastVoice = 0;
+            peer.queue = [];
+            return [200, { packets: [] }];
+        }
+        peer.lastVoice = t;
+        if (data) {
+            const packet = { at: t, from: user, data };
+            for (const [other, listener] of room.members) {
+                if (other === user || t - listener.lastVoice > 1000) continue;
+                listener.queue.push(packet);
+                if (listener.queue.length > 35) listener.queue.shift();
+            }
+        }
+        const packets = peer.queue.filter(packet => t - packet.at <= 450);
+        peer.queue = [];
+        return [200, { packets }];
+    }
+    socialLimit(user, 'actions', 10000, 30);
+    const target = typeof body.to === 'string' ? upper(body.to) : '';
+    if (action === 'send' || action === 'invite') {
+        if (!areFriends(user, target) || !accounts.has(target))
+            throw new HttpError(403, 'not_friends', 'Only friends can receive this.');
+        socialLimit(user, 'outgoing', 60000, 30);
+    }
+    const { messages, offers } = socialInbox(user);
+    let key = '';
+    switch (action) {
+    case 'send': {
+        if (typeof body.text !== 'string' || !/^[ -~]{1,160}$/.test(body.text) || !body.text.trim())
+            throw new HttpError(400, 'invalid', 'Enter a message up to 160 characters.');
+        const inbox = socialInbox(target).messages;
+        inbox.unshift({ id: socialId(), from: user, text: body.text.trim(), unread: true, expires: t + 7 * 86400000 });
+        mailboxes.set(target, inbox.slice(0, 32));
+        break;
+    }
+    case 'read':
+    case 'delete': {
+        const index = messages.findIndex(m => m.id === body.id);
+        if (index >= 0) {
+            if (action === 'delete') messages.splice(index, 1);
+            else messages[index].unread = false;
+        }
+        break;
+    }
+    case 'create':
+        key = partyJoin({ id: socialId(), leader: user, members: new Map() }, user);
+        break;
+    case 'invite': {
+        if (!room || room.id !== body.id || room.members.size >= 8 || room.members.has(target))
+            throw new HttpError(409, 'invalid_party', 'Check party membership and available spaces.');
+        const list = socialInbox(target).offers.filter(o => o.party !== room.id);
+        list.unshift({ id: socialId(), from: user, party: room.id, expires: t + INVITE_TTL_MS });
+        partyOffers.set(target, list.slice(0, 8));
+        break;
+    }
+    case 'join':
+    case 'decline': {
+        const offer = offers.find(o => o.id === body.id);
+        if (!offer) throw new HttpError(404, 'expired', 'That party invitation expired.');
+        if (action === 'join') key = partyJoin(partyOf.get(offer.from), user);
+        else partyOffers.set(user, offers.filter(o => o !== offer));
+        break;
+    }
+    case 'leave':
+    case 'kick':
+        if (!room || room.id !== body.id || (action === 'kick' &&
+            (room.leader !== user || !room.members.has(target) || target === user)))
+            throw new HttpError(403, 'invalid_party', 'Party membership changed.');
+        leaveParty(action === 'leave' ? user : target);
+        break;
+    default:
+        throw new HttpError(404, 'not_found', 'No such action.');
+    }
+    return [200, { social: socialView(user), key }];
+}
+
 function routeInvites(req, action, body) {
     const me = authAccount(req);
     switch (action) {
@@ -1742,6 +1906,7 @@ function routeInvites(req, action, body) {
             invites: waitingInvites(me.xuid).filter((i) => (i.title || TITLE) === (req.title || titleOf(me.xuid)))
                 .map(({ expires, title, ...invite }) => invite), requests: requestsFor(me.xuid),
             friendsStamp: friendsStamp(me.xuid),
+            ...(req.guideSocial ? { social: socialView(me.xuid) } : {}),
         }];
     case 'ack':
         if (invitesTo.has(me.xuid))
@@ -2612,8 +2777,12 @@ async function handleApi(req, res, raw) {
     const fm = /^\/xlive\/v1\/friends\/(request|answer|remove)$/.exec(p);
     if (fm && m === 'POST')
         return routeFriendAction(req, fm[1], body);
-    if (m === 'GET' && p === '/xlive/v1/invites/poll')
+    if (m === 'POST' && p.startsWith('/xlive/v1/social/'))
+        return routeSocial(req, p.slice('/xlive/v1/social/'.length), body);
+    if (m === 'GET' && p === '/xlive/v1/invites/poll') {
+        req.guideSocial = url.searchParams.get('social') === '1';
         return routeInvites(req, 'poll', body);
+    }
     const im = /^\/xlive\/v1\/invites\/(send|ack)$/.exec(p);
     if (im && m === 'POST')
         return routeInvites(req, im[1], body);
@@ -2661,6 +2830,8 @@ const apiHandler = (req, res) => {
         }
         const text = JSON.stringify(body);
         const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) };
+        if (path0.startsWith('/xlive/v1/social/') || path0 === '/xlive/v1/invites/poll')
+            headers['Cache-Control'] = 'private, no-store';
         if (path0 === '/status' || path0.startsWith('/web/')) {
             // public, read-only numbers the website (halo3online.net) reads from the visitor's browser
             headers['Access-Control-Allow-Origin'] = '*';
@@ -2760,7 +2931,7 @@ relay.on('message', (msg, rinfo) => {
 // tu/blamlibxbox/game_lsp_statistics.cpp) to /upload_server/stats.ashx on the title storage server, as it once did to
 // Bungie.net for its service records. The body: { size, version (1), uncompressed size } as three 32-bit words, then the
 // zlib-compressed file. The file is a run of BLF chunks, each a 12-byte header { type, size, major, minor } and its
-// data. Four of them are read (offsets from the chunk's start; sizes the game checks at compile time):
+// data. The chunks read here (offsets from the chunk's start; sizes the game checks at compile time):
 //   mpgd  game description: teams enabled at 12, unique id at 13 (8 bytes), map name at 285 (32 UTF-16 characters)
 //   mpmo  matchmaking options: playlist name at 14 (32 UTF-16 characters), ranked at 78; no name in a custom game
 //   mppl  players, 0x11f0 bytes: 16 of 0x11e bytes from 16: exists at 0, the configuration from the client at 10 (its
@@ -2768,6 +2939,7 @@ relay.on('message', (msg, rinfo) => {
 //   mps1  statistics, 0x4190 bytes: 16 of 0x418 bytes from 16: 51 game statistics, 58 medals, 49 achievements, then
 //         61 damage reporting types (one per weapon or vehicle) of { active, pad, kills, deaths, betrayals, suicides,
 //         headshots }. Every statistic is a halfword holding its value in the high 15 bits.
+//   mps2  optional player-vs-player statistics, 0x410 bytes: 16 by 16 pairs of { kills, deaths } from 16.
 // The PC port writes them in its own little-endian order, so a chunk type ('mppl') reads backwards; a port that keeps
 // the console's memory writes them big-endian. Either is read.
 
@@ -2787,6 +2959,7 @@ const MEDALS = ['extermination', 'perfection', 'multiple-kill-2', 'multiple-kill
 // game statistics (e_game_results_statistic)
 const STAT_WON = 2, STAT_TIED = 3, STAT_SCORE = 7, STAT_KILLS = 8, STAT_ASSISTS = 9, STAT_DEATHS = 10,
     STAT_BETRAYALS = 11, STAT_SUICIDES = 12, STAT_SPREE = 13;
+const COMBAT_MAX = 1023; // individual kill and death counters, g_game_results_statistic_definitions
 const MAX_UPLOAD = 12 + 0x9ff4; // s_webstats_upload_buffer
 
 function blfChunk(file, type, lowest, highest, le) {
@@ -2830,6 +3003,7 @@ function parseGameResult(body) {
         return null;
     const description = blfChunk(file, 'mpgd', 378, 1024, le);
     const options = blfChunk(file, 'mpmo', 82, 1024, le);
+    const pairs = blfChunk(file, 'mps2', 0x410, 0x410, le);
     const u16 = (b, at) => (le ? b.readUInt16LE(at) : b.readUInt16BE(at));
     const id = description && description.readBigUInt64LE(13) !== 0n
         ? description.subarray(13, 21).toString('hex')
@@ -2864,20 +3038,66 @@ function parseGameResult(body) {
         const weapons = {};
         for (let d = 0; d < 61; d++) {
             const at = s + 316 + d * 12;
-            const kills = u16(statistics, at + 2) >> 1, deaths = u16(statistics, at + 4) >> 1;
+            // The container has 15 value bits but individual kill/death counters only use 10. Ignore an
+            // impossible field rather than letting it inflate an otherwise good summary.
+            const rawKills = u16(statistics, at + 2) >> 1, rawDeaths = u16(statistics, at + 4) >> 1;
+            const kills = rawKills <= COMBAT_MAX ? rawKills : 0, deaths = rawDeaths <= COMBAT_MAX ? rawDeaths : 0;
             const headshots = u16(statistics, at + 10) >> 1;
             if (statistics[at] && (kills || deaths || headshots))
                 weapons[d] = [kills, deaths, headshots];
+        }
+        // A second count for a saturated summary. These pairs can omit environmental deaths and include
+        // friendly kills, so use them only to corroborate a count, never as the career totals themselves.
+        let versus = null;
+        if (pairs && (stat(STAT_KILLS) >= COMBAT_MAX || stat(STAT_DEATHS) >= COMBAT_MAX)) {
+            versus = { kills: 0, deaths: 0 };
+            for (let j = 0; j < 16; j++) {
+                const at = 16 + (i * 16 + j) * 4;
+                if (j !== i)
+                    versus.kills += u16(pairs, at) >> 1;
+                versus.deaths += u16(pairs, at + 2) >> 1;
+            }
+            versus.kills = Math.max(0, versus.kills - stat(STAT_BETRAYALS));
         }
         game.players.push({
             xuid, name: blfText(roster, p + 10, 16, le), standing: roster[p + 0x11a],
             score: le ? roster.readInt16LE(p + 0x11c) : roster.readInt16BE(p + 0x11c),
             won: stat(STAT_WON) > 0, tied: stat(STAT_TIED) > 0, kills: stat(STAT_KILLS), deaths: stat(STAT_DEATHS),
             assists: stat(STAT_ASSISTS), betrayals: stat(STAT_BETRAYALS), suicides: stat(STAT_SUICIDES),
-            spree: stat(STAT_SPREE), medals, weapons,
+            spree: stat(STAT_SPREE), medals, weapons, versus,
         });
     }
     return game;
+}
+
+// The game normally counts each kill/death twice (game_statborg.cpp). Some reports lose all or part of the
+// breakdown. Others have a saturated summary counter and an undercount in the other column. Reconcile one
+// match at a time, before adding it to either the career or the recent list. Leave the original for idle checks.
+function careerPlayer(p) {
+    let kills = 0, deaths = 0;
+    for (const [k, d] of Object.values(p.weapons)) {
+        kills += k;
+        deaths += d;
+    }
+    if (p.kills === kills && p.deaths === deaths)
+        return p;
+    const total = (summary, detail, otherShort, versus) => {
+        if (summary > COMBAT_MAX)
+            return detail;
+        if (summary === COMBAT_MAX && detail < summary && (versus === undefined || versus < summary) &&
+            (otherShort || (detail > 0 && versus === detail)))
+            return detail;
+        return Math.max(summary, detail);
+    };
+    const k = total(p.kills, kills, p.deaths < deaths, p.versus?.kills);
+    const d = total(p.deaths, deaths, p.kills < kills, p.versus?.deaths);
+    const weapons = { ...p.weapons };
+    if (k > kills || d > deaths) {
+        // Damage type 0 is "unknown" (Other on the site). Keep its reported counts and headshots too.
+        const [oldKills, oldDeaths, heads] = weapons[0] || [0, 0, 0];
+        weapons[0] = [oldKills + k - kills, oldDeaths + d - deaths, heads];
+    }
+    return { ...p, kills: k, deaths: d, weapons };
 }
 
 // Each matchmaking game's result file as it came (the whole carnage report: its game type, every player's numbers and
@@ -2934,7 +3154,8 @@ function routeGameResult(body, ip) {
         if (t - when > GAME_KEEP_MS)
             countedGames.delete(id);
     const at = new Date(t).toISOString();
-    for (const p of known) {
+    for (const player of known) {
+        const p = careerPlayer(player);
         const c = careers.get(p.xuid) || { games: 0, won: 0, tied: 0, kills: 0, deaths: 0, assists: 0, betrayals: 0,
             suicides: 0, headshots: 0, bestSpree: 0, score: 0, medals: {}, weapons: {}, recent: [] };
         c.games++;

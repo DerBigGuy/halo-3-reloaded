@@ -51,6 +51,26 @@ from it and adds them to their career, kept in `DATA_DIR/careers.json` with the 
 player in it signed in from, and only when the server saw those players in a session together. The website's service
 record shows it (`career` in `/web/v1/players/<gamertag>`).
 
+The game's summary and damage counters normally agree. When the damage breakdown is incomplete, the service keeps
+the match totals and puts the difference under damage type 0, shown as **Other**. A summary stuck at the 1,023
+counter limit needs supporting evidence before it is reduced. The same corrected numbers feed the recent games and
+career totals. Ratings and idle-player decisions still use the original match report.
+
+Run `node deploy/repair-careers.js DATA_DIR` to audit existing records without writing. For a suspect summary,
+use two saved copies of `careers.json`. Choose the last clean copy before the discrepancy and one with the suspect
+game still in its most recent ten. The command checks that the discrepancy persists and that the snapshots identify
+a single saturated result. It refuses to write if any record is ambiguous.
+
+```sh
+node deploy/repair-careers.js DATA_DIR --window BEFORE.json AFTER.json
+# Review the preview and stop the service before applying as its service user.
+node deploy/repair-careers.js DATA_DIR --window BEFORE.json AFTER.json --apply
+```
+
+An applied change saves the original beside `careers.json`, then replaces the file atomically. Restart the service
+after applying. Verify the totals with another audit. Run `node test/repair-careers.js` for offline repair tests
+and `node test/smoke.js` for uploads and service records.
+
 ## Friends and game invites
 
 Players add each other from the Guide's Friends page (by gamertag) or from a player's menu in a lobby; the other
@@ -63,6 +83,24 @@ game asks for what waits (invites, friend requests) every 5 seconds while signed
 
 The routes, with the bodies they take and return, are listed in `port/sdk/online/live.c`. A refusal is never a 404:
 the game takes a 404 on these routes to mean the server has none of them.
+
+### Guide messages and party voice
+
+The primary Live profile opts into the extra inbox and roster fields with
+`GET /xlive/v1/invites/poll?social=1`. Older clients keep the original response.
+The game uses HTTPS for social requests, with HTTP allowed on localhost for development.
+Serve the API through a single process. Party and mailbox state live in memory and reset on restart.
+
+* Friends can send each other printable ASCII messages of up to 160 characters. Each recipient keeps
+  the newest 32 messages for up to seven days, including messages received while offline.
+  Removing a friend discards messages and invitations from them on the next inbox cleanup.
+* A party has up to eight members. Members invite friends through the Guide. The first remaining
+  member becomes leader when the leader leaves. Membership expires after 30 seconds without a voice
+  request, including the listen-disabled keepalive while using game chat.
+* The server relays encoded voice to listening members only. It authenticates the account and a
+  per-membership key. Pending audio expires after 450 ms. Transport encryption ends at the server.
+  Keep request and response bodies out of proxy logs. Allow up to 20 voice requests per second per
+  active account on `POST /xlive/v1/social/voice`.
 
 ## Halo 3: ODST
 
