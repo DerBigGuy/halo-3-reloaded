@@ -57,7 +57,7 @@ supports_minimum_macos() {
 }
 
 tool_is_compatible() {
-    [ -x "$1" ] && lipo -verify_arch "$architecture" "$1" 2>/dev/null &&
+    [ -x "$1" ] && lipo "$1" -verify_arch "$architecture" 2>/dev/null &&
         supports_minimum_macos "$1" 2>/dev/null
 }
 
@@ -68,9 +68,9 @@ if [ -z "${TOOLS_DIR:-}" ] &&
     tools=$output/tools
 fi
 game=$output/$game_name
-moltenvk=$output/lib/libMoltenVK.dylib
+moltenvk=${MOLTENVK_LIBRARY:-$output/lib/libMoltenVK.dylib}
 for binary in "$game" "$moltenvk"; do
-    lipo -verify_arch "$architecture" "$binary"
+    lipo "$binary" -verify_arch "$architecture"
     if ! supports_minimum_macos "$binary"; then
         echo "package.sh: $binary must support macOS $minimum_macos on $architecture" >&2
         exit 1
@@ -88,6 +88,7 @@ cp "$repo/LICENSE" "$contents/Resources/Licenses/Halo 3.txt"
 cp "${MOLTENVK_LICENSE:-$here/licenses/MoltenVK.txt}" "$contents/Resources/Licenses/MoltenVK.txt"
 cp "$here/licenses/Odin.txt" "$contents/Resources/Licenses/Odin.txt"
 cp "$game" "$contents/MacOS/halo3-game"
+cp "$repo/recomplauncher.json" "$contents/Resources/recomplauncher.json"
 cp "$moltenvk" "$contents/Frameworks/libMoltenVK.dylib"
 for tool in xiso xex2pe shaderpack; do
     bundled_tool=$contents/Resources/Tools/$tool
@@ -144,6 +145,7 @@ if [[ -n $profile ]]; then
     "$plist" -c "Add :Halo3PlaytestProfile string $profile" "$contents/Info.plist"
 fi
 "$plist" -c "Add :Halo3Architecture string $architecture" "$contents/Info.plist"
+"$plist" -c "Add :Halo3SetupProtocol integer 1" "$contents/Info.plist"
 "$plist" -c "Add :Halo3ShaderToolsID string $shader_tools_id" "$contents/Info.plist"
 "$plist" -c "Add :Halo3UpdateRepository string $update_repo" "$contents/Info.plist"
 "$plist" -c "Add :LSMinimumSystemVersion string $minimum_macos" "$contents/Info.plist"

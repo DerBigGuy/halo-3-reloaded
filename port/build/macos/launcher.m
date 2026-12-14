@@ -118,7 +118,7 @@ static NSString *choose_odst_disc(void)
     return [panel runModal] == NSModalResponseOK ? panel.URL.path : nil;
 }
 
-static void add_map_stamps(NSMutableArray<NSString *> *stamps, NSString *root, BOOL descend)
+static void add_map_stamps(NSMutableArray<NSString *> *stamps, NSString *root, NSString *destination, BOOL descend)
 {
     NSFileManager *files = NSFileManager.defaultManager;
     for (NSString *name in [files contentsOfDirectoryAtPath:root error:nil]) {
@@ -129,19 +129,20 @@ static void add_map_stamps(NSMutableArray<NSString *> *stamps, NSString *root, B
         if (![files fileExistsAtPath:path isDirectory:&directory])
             continue;
         if (directory && descend) {
-            add_map_stamps(stamps, path, NO);
+            add_map_stamps(stamps, path, [destination stringByAppendingPathComponent:name], NO);
         } else if (!directory && [name.pathExtension isEqualToString:@"map"]) {
             NSDictionary *attributes = [files attributesOfItemAtPath:path error:nil];
-            [stamps addObject:[NSString stringWithFormat:@"%@ %llu %.9f", path, attributes.fileSize,
+            [stamps addObject:[NSString stringWithFormat:@"%@ %llu %.9f",
+                               [destination stringByAppendingPathComponent:name], attributes.fileSize,
                                attributes.fileModificationDate.timeIntervalSince1970]];
         }
     }
 }
 
-static NSString *shader_preparation_stamp(NSString *disc, NSString *dlc)
+static NSString *shader_preparation_stamp(NSString *disc, NSString *dlc, NSString *destination)
 {
     NSMutableArray<NSString *> *stamps = [NSMutableArray array];
-    add_map_stamps(stamps, dlc, YES);
+    add_map_stamps(stamps, dlc, destination, YES);
     [stamps sortUsingSelector:@selector(compare:)];
     NSString *tools = [NSBundle.mainBundle objectForInfoDictionaryKey:@"Halo3ShaderToolsID"];
     // Bump the recipe version when the arguments that affect the generated pack change.
@@ -378,8 +379,8 @@ static BOOL run_tool(NSString *path, NSArray<NSString *> *arguments, NSFileHandl
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:path];
     task.arguments = arguments;
-    task.standardOutput = log;
-    task.standardError = log;
+    task.standardOutput = progress ? log : NSFileHandle.fileHandleWithStandardOutput;
+    task.standardError = progress ? log : NSFileHandle.fileHandleWithStandardError;
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) {
         [log writeData:[[error.localizedDescription stringByAppendingString:@"\n"]
@@ -447,7 +448,7 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
         [setup showProgress:pack ? @"Preparing game data and shaders…" : @"Preparing game data…"];
     NSString *image = [staging stringByAppendingPathComponent:@"default.pe"];
     NSString *shaders = [staging stringByAppendingPathComponent:@"shaders.pack"];
-    NSString *jobs = [@(NSProcessInfo.processInfo.activeProcessorCount) stringValue];
+    NSString *jobs = setup ? [@(NSProcessInfo.processInfo.activeProcessorCount) stringValue] : @"1";
     ok = ok && run_tool([tools stringByAppendingPathComponent:@"xex2pe"],
                         @[[disc stringByAppendingPathComponent:@"default.xex"], image], log, setup);
     if (ok && pack) {
@@ -462,6 +463,11 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
                withIntermediateDirectories:YES attributes:nil error:nil];
     }
 
+    // With no SetupWindow the unified launcher owns the transaction. Read the
+    // live DLC folder but only publish into its private preparation directory.
+    NSString *output_dlc = setup ? dlc : [data stringByAppendingPathComponent:@"dlc"];
+    NSString *prepared_stamp = ok && pack && odst && !setup
+        ? shader_preparation_stamp(disc, staged_dlc, dlc) : nil;
     const BOOL publishing = ok;
     if (ok && importing) {
         NSString *managed = [data stringByAppendingPathComponent:@"Imported Disc"];
@@ -469,16 +475,16 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
         disc = managed;
     }
     if (ok && odst)
-        ok = [files createDirectoryAtPath:dlc withIntermediateDirectories:YES attributes:nil error:nil] &&
+        ok = [files createDirectoryAtPath:output_dlc withIntermediateDirectories:YES attributes:nil error:nil] &&
              publish_directory([staged_dlc stringByAppendingPathComponent:@"odst_mythic"],
-                               [dlc stringByAppendingPathComponent:@"odst_mythic"]);
+                               [output_dlc stringByAppendingPathComponent:@"odst_mythic"]);
     ok = ok && rename(image.fileSystemRepresentation,
                       [data stringByAppendingPathComponent:@"default.pe"].fileSystemRepresentation) == 0 &&
          (!pack || rename(shaders.fileSystemRepresentation, pack.fileSystemRepresentation) == 0) &&
          [disc writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil];
     if (ok) {
         // Disc or DLC changes made with an override invalidate any previous managed pack.
-        NSString *stamp = pack ? shader_preparation_stamp(disc, dlc) : @"";
+        NSString *stamp = pack ? (prepared_stamp ?: shader_preparation_stamp(disc, dlc, dlc)) : @"";
         ok = [stamp writeToFile:stamp_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     if (publishing && !ok)
@@ -490,10 +496,38 @@ static NSString *prepare_assets(NSString *tools, NSString *source, NSString *dat
     return ok ? disc : nil;
 }
 
+// Never start Cocoa, display a second setup window or launch the game from
+// --prepare. The caller has already validated and, if needed, extracted the ISO.
+static int prepare_only(void)
+{
+    NSString *disc = environment(@"HALO3_DISC");
+    NSString *data = environment(@"HALO3_DATA");
+    NSString *dlc = environment(@"HALO3_DLC");
+    NSString *odst = environment(@"HALO3_ODST_DISC");
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSArray *contents = [files contentsOfDirectoryAtPath:data ?: @"" error:nil];
+    if (!disc.isAbsolutePath || !data.isAbsolutePath || !dlc.isAbsolutePath || !disc_valid(disc) ||
+        !contents || contents.count || (odst && (!odst.isAbsolutePath || !disc_image(odst)))) {
+        fprintf(stderr, "Choose a Halo 3 game disc and an empty setup folder.\n");
+        return 78;
+    }
+    NSString *tools = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Tools"];
+    NSString *pack = [data stringByAppendingPathComponent:@"shaders/halo3_shaders_macos.pack"];
+    NSString *result = prepare_assets(tools, disc, data, pack, [data stringByAppendingPathComponent:@"disc-path"],
+                                      [data stringByAppendingPathComponent:@".halo3-setup"], dlc, odst,
+                                      [data stringByAppendingPathComponent:@"shader-preparation"], nil);
+    if (!result || !cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]) || !cached_pack_valid(pack)) {
+        fprintf(stderr, "Unable to prepare Halo 3 game data and shaders. Check the selected disc and free space.\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
     @autoreleasepool {
+        if (argc >= 2 && !strcmp(argv[1], "--prepare"))
+            return argc == 2 ? prepare_only() : 78;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp finishLaunching];
@@ -571,7 +605,7 @@ int main(int argc, char **argv)
                          ![files fileExistsAtPath:staging] &&
                          cached_image_valid([data stringByAppendingPathComponent:@"default.pe"]) &&
                          (external_pack || (cached_pack_valid(managed_pack) &&
-                          [cached_stamp isEqualToString:shader_preparation_stamp(disc, dlc)]));
+                          [cached_stamp isEqualToString:shader_preparation_stamp(disc, dlc, dlc)]));
             interactive = interactive || !usable;
             if (!interactive && ready)
                 break;

@@ -45,21 +45,43 @@ static NSString *valid_version(id value)
 {
     if (![value isKindOfClass:NSString.class])
         return nil;
-    NSRange match = [value rangeOfString:@"\\Av?[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}\\z"
+    NSRange match = [value rangeOfString:@"\\Av?[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}(-beta\\.[0-9]{1,5})?\\z"
                                   options:NSRegularExpressionSearch];
     if (match.location == NSNotFound)
         return nil;
     return [value hasPrefix:@"v"] ? [value substringFromIndex:1] : value;
 }
 
-static NSDictionary *find_update(id json, NSString *repo, NSString *current, NSString *filename)
+// CFBundleShortVersionString is numeric even for a beta. Keep the actual tag
+// when comparing two revisions of the same game version.
+static NSString *bundle_version(NSDictionary *info)
+{
+    NSString *base = valid_version(info[@"CFBundleShortVersionString"]);
+    NSString *release = valid_version(info[@"Halo3ReleaseVersion"] ?: base);
+    if (![base isEqual:[release componentsSeparatedByString:@"-"].firstObject])
+        return nil;
+    return release;
+}
+
+static BOOL newer(NSString *version, NSString *current)
+{
+    NSArray<NSString *> *a = [version componentsSeparatedByString:@"-beta."];
+    NSArray<NSString *> *b = [current componentsSeparatedByString:@"-beta."];
+    NSComparisonResult result = [a[0] compare:b[0] options:NSNumericSearch];
+    if (result != NSOrderedSame)
+        return result == NSOrderedDescending;
+    return b.count == 2 && (a.count == 1 || a[1].integerValue > b[1].integerValue);
+}
+
+static NSDictionary *matching_asset(id json, NSString *repo, NSString *current, NSString *filename)
 {
     if (![json isKindOfClass:NSDictionary.class])
         return nil;
     NSString *tag = json[@"tag_name"];
     NSString *version = valid_version(tag);
-    if (version == nil || [version compare:current options:NSNumericSearch] != NSOrderedDescending ||
-        [json[@"draft"] isEqual:@YES] || [json[@"prerelease"] isEqual:@YES])
+    BOOL beta = [version containsString:@"-beta."];
+    if (version == nil || !newer(version, current) || (beta && ![current containsString:@"-beta."]) ||
+        ![json[@"draft"] isEqual:@NO] || ![json[@"prerelease"] isEqual:@(beta)])
         return nil;
     NSArray *assets = json[@"assets"];
     if (![assets isKindOfClass:NSArray.class])
@@ -76,6 +98,19 @@ static NSDictionary *find_update(id json, NSString *repo, NSString *current, NSS
                      @"sha256": [[digest substringFromIndex:7] lowercaseString]};
     }
     return nil;
+}
+
+static NSDictionary *find_update(id json, NSString *repo, NSString *current, NSString *filename)
+{
+    if (![json isKindOfClass:NSArray.class])
+        return matching_asset(json, repo, current, filename);
+    NSDictionary *best = nil;
+    for (id row in json) {
+        NSDictionary *asset = matching_asset(row, repo, current, filename);
+        if (asset && (!best || newer(asset[@"version"], best[@"version"])))
+            best = asset;
+    }
+    return best;
 }
 
 static NSString *sha256(NSString *path)
@@ -132,7 +167,7 @@ static BOOL valid_replacement(NSBundle *installed, NSString *candidate, NSString
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
                           [candidate stringByAppendingPathComponent:@"Contents/Info.plist"]];
     if (![installed.bundleIdentifier isEqual:info[@"CFBundleIdentifier"]] ||
-        ![version isEqual:valid_version(info[@"CFBundleShortVersionString"])] ||
+        ![version isEqual:bundle_version(info)] || info[@"Halo3PlaytestProfile"] ||
         ![[installed objectForInfoDictionaryKey:@"Halo3Architecture"] isEqual:info[@"Halo3Architecture"]] ||
         ![@"Halo3Launcher" isEqual:info[@"CFBundleExecutable"]])
         return NO;
@@ -238,25 +273,32 @@ static NSString *temporary_file(NSString *kind)
 BOOL halo3_check_for_update(NSBundle *bundle, NSString *profile, int profile_lock, BOOL requested)
 {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
+    if ([env[@"HALO3_MANAGED"] isEqual:@"1"]) {
+        if (requested)
+            update_message(@"Managed by Halo Reloaded", @"Check for game updates in Halo Reloaded.");
+        return NO;
+    }
     if (!requested && ([env[@"HALO3_NO_UPDATE"] isEqual:@"1"] || [env[@"HALO3_HEADLESS"] isEqual:@"1"] ||
                        [env[@"HALO3_WINDOW"] isEqual:@"0"]))
         return NO;
     NSString *repo = [bundle objectForInfoDictionaryKey:@"Halo3UpdateRepository"];
     NSString *architecture = [bundle objectForInfoDictionaryKey:@"Halo3Architecture"];
-    NSString *current = valid_version([bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
+    NSString *current = bundle_version(bundle.infoDictionary);
     if (current == nil || !([architecture isEqual:@"arm64"] || [architecture isEqual:@"x86_64"]) || repo.length == 0 ||
         [repo rangeOfString:@"\\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z" options:NSRegularExpressionSearch].location == NSNotFound)
         return NO;
+    BOOL beta = [current containsString:@"-beta."];
     NSString *last_check = [profile stringByAppendingPathComponent:
-                            [NSString stringWithFormat:@".last-update-check-%@", architecture]];
+                            [NSString stringWithFormat:@".last-update-check-%@%@", architecture, beta ? @"-beta" : @""]];
     NSFileManager *files = NSFileManager.defaultManager;
     NSDate *last = [files attributesOfItemAtPath:last_check error:nil].fileModificationDate;
     if (!requested && last && -last.timeIntervalSinceNow < 86400)
         return NO;
     [@"checked\n" writeToFile:last_check atomically:YES encoding:NSUTF8StringEncoding error:nil];
     NSString *metadata = temporary_file(@"release");
-    NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo]];
-    BOOL reached = fetch(api, metadata, 5, 1024 * 1024);
+    NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases%@",
+                                       repo, beta ? @"?per_page=30" : @"/latest"]];
+    BOOL reached = fetch(api, metadata, 10, (beta ? 4 : 1) * 1024 * 1024);
     NSData *json = reached ? [NSData dataWithContentsOfFile:metadata] : nil;
     [files removeItemAtPath:metadata error:nil];
     NSString *filename = [NSString stringWithFormat:@"Halo3-macos-%@.dmg", architecture];
