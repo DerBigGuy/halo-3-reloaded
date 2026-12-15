@@ -44,6 +44,10 @@
 #include "interface/user_interface_memory.h"
 #include "text/unicode.h"
 #include "interface/interface_constants.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "rasterizer/rasterizer_main.h"
+#include "rasterizer/rasterizer_video_mode_types.h"
+#endif
 #include "interface/user_interface_text.h"
 #include "interface/user_interface_text_parser.h"
 #include "interface/c_gui_bitmap_widget.h"
@@ -1468,6 +1472,16 @@ void scale_and_position_rectangle_for_display_resolution(e_gui_widget_type widge
     float y_offset = 0.0f;
 
     c_gui_widget_scale_real_rectangle2d_for_xenon_scaler(&scaled_rectangle);
+
+#if !defined(_XBOX) || defined(__clang__)
+    // PC HD layouts scale about the viewport centre. The retail offsets below
+    // pin edges to unscaled authored pixels, which only coincide at 1152x640.
+    if (rasterizer_main_get_video_mode()->fIsWideScreen != 0)
+    {
+        *rectangle = scaled_rectangle;
+        return;
+    }
+#endif
 
     switch (anchoring)
     {
