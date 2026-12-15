@@ -258,16 +258,47 @@ extern "C" {
 
 static void *g_render_thread_wake_event;
 static unsigned int g_render_thread_wake_generation;
+#if !defined(_XBOX) || defined(__clang__)
+static void *g_render_complete_event;
+static unsigned int g_render_generation; // odd from before the claim until the mirror is released
+#endif
 
 void rasterizer_main_initialize_render_thread_wake()
 {
     // Keep the event for the process lifetime so halt/resume callers can signal safely through shutdown.
     if (!__atomic_load_n(&g_render_thread_wake_event, __ATOMIC_ACQUIRE)) {
         void *event = CreateEventA(0, 0, 0, 0);
+#if !defined(_XBOX) || defined(__clang__)
+        // main_loop_enter initializes both handles before starting the consumer.
+        if (!g_render_complete_event)
+            g_render_complete_event = CreateEventA(0, 0, 0, 0);
+#endif
         __atomic_store_n(&g_render_thread_wake_event, event, __ATOMIC_RELEASE);
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+bool rasterizer_main_render_busy()
+{
+    const unsigned int generation = __atomic_load_n(&g_render_generation, __ATOMIC_ACQUIRE);
+    return (generation & 1u) || g_restricted_regions[3].has_unclaimed_mirror() ||
+        __atomic_load_n(&g_render_generation, __ATOMIC_ACQUIRE) != generation;
+}
+
+void rasterizer_main_wait_for_render_completion(unsigned long budget_ms)
+{
+    // An auto-reset event can retain an earlier completion. Recheck both the
+    // pending slot and the consumer generation, charging every wake to one budget.
+    const unsigned long start = GetTickCount();
+    while (rasterizer_main_render_busy()) {
+        const unsigned long elapsed = GetTickCount() - start;
+        if (elapsed >= budget_ms)
+            break;
+        if (!g_render_complete_event || WaitForSingleObject(g_render_complete_event, budget_ms - elapsed) == 0xffffffffUL)
+            Sleep(1);
+    }
+}
+#else
 static void *g_mirror_claimed_event = 0;
 
 static void rasterizer_main_signal_mirror_claimed()
@@ -291,6 +322,7 @@ extern "C" void rasterizer_main_wait_for_mirror_claim(unsigned long timeout_ms)
     if (event)
         WaitForSingleObject(event, timeout_ms);
 }
+#endif
 
 void rasterizer_main_wake_render_thread()
 {
@@ -319,10 +351,15 @@ static bool rasterizer_main_try_render_frame(c_restricted_memory &region, const 
     bool rendered = false;
     if (restricted_region_try_and_lock_primary(4)) {
         if (g_render_thread_enabled.peek() == 1 && should_exit.peek() != 1) {
+#if !defined(_XBOX) || defined(__clang__)
+            __atomic_add_fetch(&g_render_generation, 1u, __ATOMIC_ACQ_REL);
+#endif
             char *mirror = static_cast<char *>(region.try_and_lock_mirror());
             g_restricted_address[3] = mirror;
             if (mirror) {
+#if defined(_XBOX) && !defined(__clang__)
                 rasterizer_main_signal_mirror_claimed();
+#endif
                 g_rasterizer_device_reset_flag.set(0);
                 tag_resources_lock_render_access();
                 c_rasterizer::rasterizer_device_acquire_thread();
@@ -341,6 +378,11 @@ static bool rasterizer_main_try_render_frame(c_restricted_memory &region, const 
                 }
                 rendered = true;
             }
+#if !defined(_XBOX) || defined(__clang__)
+            __atomic_add_fetch(&g_render_generation, 1u, __ATOMIC_RELEASE);
+            if (g_render_complete_event)
+                SetEvent(g_render_complete_event);
+#endif
         }
         restricted_region_unlock_primary(4);
     }

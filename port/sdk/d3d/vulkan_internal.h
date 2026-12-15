@@ -11,6 +11,9 @@
 #include "gpu_crt.h"
 #include "../../shaders/xenos_spirv_abi.h"
 
+VkResult vulkan_frame_end_internal(s_vulkan_backend *backend, uint32_t wait,
+                                   uint32_t defer_sync, uint32_t *out_wait_ns, int *out_deferred);
+
 #define VULKAN_MAX_FRAMES 4
 #define VULKAN_MAX_SETS 4  /* descriptor sets per pipeline layout (the pack uses 0 and 1) */
 
@@ -433,6 +436,7 @@ struct s_vulkan_backend {
     struct s_vulkan_retire_list buffer_graveyard; /* macOS: retired buffers awaiting a batched GPU idle before destruction */
     uint32_t buffer_graveyard_frames;
     uint64_t buffer_graveyard_bytes;
+    uint32_t sync_pending;      /* macOS: previous frame submitted with deferred HALO3_VULKAN_SYNC idle wait */
     uint32_t buffer_pool_count;
     uint32_t buffer_pool_bytes;
     uint32_t buffers_reused;    /* vulkan_buffer_create calls served from the pool (HALO3_FRAME_STATS) */
@@ -467,6 +471,7 @@ struct s_vulkan_backend {
     uint32_t swapchain_width;
     uint32_t swapchain_height;
     uint32_t swapchain_image_count;
+    uint32_t limit_present_queue;
     VkImage *swapchain_images;
     uint32_t *swapchain_layouts;
     VkSemaphore *present_semaphores;      /* per image: the frame that drew it signals, present waits */

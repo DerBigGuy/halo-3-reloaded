@@ -101,7 +101,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "fps_cap", "HALO3_FPS", k_kind_rate, 1, 30, 1000, 0, "60",
       "frames a second: 30 (as on the console), 60, 120, 144, 240 (up to 1000), or 0 for no cap" },
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
-      "vertical sync: auto (on at 30 frames a second, off above), 1 (on) or 0 (off)" },
+      "vertical sync: auto (on only at 30 FPS), 1 (on) or 0 (off). On Windows, use 1 with a matching fps_cap for display pacing" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
       "the graphics API: auto (Vulkan), vulkan, or d3d12 (Direct3D 12, Windows; Vulkan when it cannot start)" },
     { k_section_display, "draw_distance", "HALO3_DRAW_DISTANCE", k_kind_choice, 1, 0, 0, k_draw_distances, "2",

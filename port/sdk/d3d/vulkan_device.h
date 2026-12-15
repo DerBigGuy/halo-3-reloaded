@@ -309,6 +309,7 @@ struct s_port_vk_geometry {
 /* HAL ownership transfers and last-resource releases bound the lifetime of queued guest memory. */
 void PORT_MS_ABI port_vk_record_acquire(void);
 void PORT_MS_ABI port_vk_record_drain(void);
+void PORT_MS_ABI port_vk_wait_for_present(int active);
 void PORT_MS_ABI port_vk_record_fence(uint32_t fence);
 int PORT_MS_ABI port_vk_record_fence_pending(uint32_t fence, int wait);
 void PORT_MS_ABI port_vk_invalidate_draw_caches(void);
@@ -403,6 +404,8 @@ uint32_t PORT_MS_ABI port_vk_frame_count(void);
  * Start Menu's Settings page changes it (port/sdk/runtime/port_config.h), and so do the rates below. Works with or without
  * a running renderer. */
 uint32_t PORT_MS_ABI port_vk_frame_rate(void);
+/* Wall-clock elapsed time when uncapped or paced by the actual swapchain. */
+uint32_t PORT_MS_ABI port_vk_uses_wall_clock(void);
 
 /* The rate of the D3D device's vertical blanks (D3DDevice_SetVerticalBlankCallback), which pace the game's frames:
  * 60 Hz (the console's display) at HALO3_FPS=30, else HALO3_FPS (1000 for 0). The video mode keeps reporting 60 Hz: the

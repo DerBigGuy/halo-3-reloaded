@@ -96,6 +96,7 @@ enum e_gpu_result {
     k_gpu_not_ready = 1,        /* not finished (a frame slot being recorded) */
     k_gpu_incomplete = 2,       /* data was cut short to the size given (the pipeline cache) */
     k_gpu_suboptimal = 3,       /* the swapchain still works but should be made again */
+    k_gpu_occluded = 4,         /* present succeeded without queueing a flip (window occluded) */
     k_gpu_error = -1,           /* any other failure (logged) */
     k_gpu_out_of_memory = -2,
     k_gpu_device_lost = -3,
@@ -783,7 +784,7 @@ struct s_gpu_backend_ops {
     /* presentation */
     gpu_result (*surface_create)(s_gpu_backend *gpu, uint32_t window_system, void *display, uintptr_t window);
     void (*surface_destroy)(s_gpu_backend *gpu);
-    gpu_result (*swapchain_create)(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync);
+    gpu_result (*swapchain_create)(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue);
     void (*swapchain_destroy)(s_gpu_backend *gpu);
     gpu_result (*swapchain_acquire)(s_gpu_backend *gpu, uint32_t *out_image_index);
     void (*cmd_blit_to_swapchain)(s_gpu_backend *gpu, s_gpu_render_target *target);
@@ -1041,6 +1042,12 @@ GPU_INLINE void gpu_bind_write_textures(s_gpu_backend *gpu, gpu_bind_group group
  * recorded). */
 GPU_INLINE gpu_result gpu_frame_begin(s_gpu_backend *gpu) { return gpu->ops->frame_begin(gpu); }
 GPU_INLINE gpu_result gpu_frame_end(s_gpu_backend *gpu, uint32_t wait) { return gpu->ops->frame_end(gpu, wait); }
+#ifdef __APPLE__
+/* Defer the macOS HALO3_VULKAN_SYNC=1 idle wait until just before the next
+ * submission so CPU + render + Vulkan recording overlap GPU execution while
+ * still keeping at most one submission executing on Metal at a time. */
+gpu_result gpu_frame_end_deferred(s_gpu_backend *gpu, uint32_t *out_wait_ns, int *out_deferred);
+#endif
 GPU_INLINE gpu_result gpu_frame_wait(s_gpu_backend *gpu, uint32_t slot) { return gpu->ops->frame_wait(gpu, slot); }
 
 /* Offscreen render targets: a color image (also sampled and copyable), optionally the device's depth image
@@ -1191,8 +1198,8 @@ GPU_INLINE int gpu_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_
 GPU_INLINE gpu_result gpu_surface_create(s_gpu_backend *gpu, uint32_t window_system, void *display, uintptr_t window)
 { return gpu->ops->surface_create(gpu, window_system, display, window); }
 GPU_INLINE void gpu_surface_destroy(s_gpu_backend *gpu) { gpu->ops->surface_destroy(gpu); }
-GPU_INLINE gpu_result gpu_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
-{ return gpu->ops->swapchain_create(gpu, width, height, vsync); }
+GPU_INLINE gpu_result gpu_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue)
+{ return gpu->ops->swapchain_create(gpu, width, height, vsync, limit_queue); }
 GPU_INLINE void gpu_swapchain_destroy(s_gpu_backend *gpu) { gpu->ops->swapchain_destroy(gpu); }
 GPU_INLINE gpu_result gpu_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
 { return gpu->ops->swapchain_acquire(gpu, out_image_index); }

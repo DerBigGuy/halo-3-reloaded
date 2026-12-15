@@ -116,6 +116,7 @@ typedef struct {
 #define W_WM_XBUTTONDOWN 0x020B // HIWORD(wParam): 1 XBUTTON1 (mouse4, back), 2 XBUTTON2 (mouse5, forward)
 #define W_WM_XBUTTONUP 0x020C
 #define W_WM_MOVE 0x0003
+#define W_WM_DISPLAYCHANGE 0x007e
 #define W_WM_NCLBUTTONDOWN 0x00A1
 #define W_WM_ENTERSIZEMOVE 0x0231
 #define W_WM_EXITSIZEMOVE 0x0232
@@ -187,6 +188,22 @@ typedef struct {
     w_rect rcMonitor, rcWork;
     unsigned long dwFlags;
 } w_monitor_info;
+// MONITORINFOEXA and the display fields of DEVMODEA, without Windows headers.
+typedef struct {
+    w_monitor_info info;
+    char device[32];
+} w_monitor_info_ex;
+typedef struct {
+    char device[32];
+    unsigned short spec, driver, size, extra;
+    unsigned long fields;
+    unsigned char printer_or_display[58];
+    unsigned short log_pixels;
+    unsigned long bits, width, height, flags, frequency;
+    unsigned long tail[8];
+} w_display_mode;
+typedef char w_display_layout[sizeof(w_display_mode) == 156 &&
+    __builtin_offsetof(w_display_mode, frequency) == 120 && sizeof(w_monitor_info_ex) == 72 ? 1 : -1];
 // BITMAPINFOHEADER (wingdi.h) and ICONINFO (winuser.h), 32-bit and 64-bit.
 typedef struct {
     unsigned long biSize;
@@ -260,6 +277,9 @@ static struct {
     int(__stdcall *GetWindowRect)(void *, w_rect *);
     void *(__stdcall *MonitorFromWindow)(void *, unsigned long);
     int(__stdcall *GetMonitorInfoA)(void *, w_monitor_info *);
+    int(__stdcall *EnumDisplaySettingsA)(const char *, unsigned long, w_display_mode *);
+    unsigned int refresh_rate;
+    void *last_monitor;
     // display/system sleep inhibition while the game window is open (kernel32.dll)
     unsigned long(__stdcall *SetThreadExecutionState)(unsigned long);
     unsigned int width, height;
@@ -795,6 +815,33 @@ static void *create_halo3_cursor(void)
     return cursor;
 }
 
+// Query on the window thread, outside the hot path of the game clock.
+static void update_refresh_rate(void *window, int force)
+{
+    if (!g_w.MonitorFromWindow || !g_w.GetMonitorInfoA || !g_w.EnumDisplaySettingsA) {
+        __atomic_store_n(&g_w.refresh_rate, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    void *monitor = g_w.MonitorFromWindow(window, W_MONITOR_DEFAULTTONEAREST);
+    if (!force && monitor && monitor == g_w.last_monitor)
+        return;
+    g_w.last_monitor = monitor;
+    unsigned int hz = 0;
+    w_monitor_info_ex info = {0};
+    w_display_mode mode = {0};
+    info.info.cbSize = sizeof(info);
+    mode.size = sizeof(mode);
+    if (monitor && g_w.GetMonitorInfoA(monitor, &info.info) &&
+        g_w.EnumDisplaySettingsA(info.device, ~0ul, &mode) && mode.frequency > 1)
+        hz = mode.frequency;
+    __atomic_store_n(&g_w.refresh_rate, hz, __ATOMIC_RELEASE);
+}
+
+unsigned int port_window_refresh_rate(void)
+{
+    return __atomic_load_n(&g_w.refresh_rate, __ATOMIC_ACQUIRE);
+}
+
 // The window's procedure, on the window thread.
 static w_lresult __stdcall procedure(void *window, unsigned int message, w_wparam w, w_lparam l)
 {
@@ -840,6 +887,10 @@ static w_lresult __stdcall procedure(void *window, unsigned int message, w_wpara
         if (cmd == W_SC_SCREENSAVE || cmd == W_SC_MONITORPOWER)
             return 0;
     }
+    if (message == W_WM_DISPLAYCHANGE)
+        update_refresh_rate(window, 1);
+    else if (message == W_WM_MOVE || message == W_WM_SETFOCUS || message == W_WM_SIZE)
+        update_refresh_rate(window, 0);
     if (message == W_WM_SETFOCUS || message == W_WM_KILLFOCUS) // at once, for port_window_is_focused
         __atomic_store_n(&g_w.focused, message == W_WM_SETFOCUS, __ATOMIC_RELEASE);
     if (message == W_WM_SIZE && (l & 0xffff) != 0 && (((w_wparam)l >> 16) & 0xffff) != 0) {
@@ -955,6 +1006,7 @@ static int load(void)
     *(void **)&g_w.GetWindowRect = host_GetProcAddress(user32, "GetWindowRect");
     *(void **)&g_w.MonitorFromWindow = host_GetProcAddress(user32, "MonitorFromWindow");
     *(void **)&g_w.GetMonitorInfoA = host_GetProcAddress(user32, "GetMonitorInfoA");
+    *(void **)&g_w.EnumDisplaySettingsA = host_GetProcAddress(user32, "EnumDisplaySettingsA");
     *(void **)&g_w.PeekMessageA = host_GetProcAddress(user32, "PeekMessageA");
     *(void **)&g_w.GetMessageTime = host_GetProcAddress(user32, "GetMessageTime");
     *(void **)&g_w.RegisterRawInputDevices = host_GetProcAddress(user32, "RegisterRawInputDevices");
@@ -1149,6 +1201,7 @@ static unsigned long __stdcall window_thread(void *parameter)
     window_mode_apply(request->mode);
     g_w.ShowWindow(g_w.window, W_SW_SHOW);
     g_w.UpdateWindow(g_w.window);
+    update_refresh_rate(g_w.window, 1);
     // Keep the display and system awake while the game window is open (gamepad input alone does not reset idle timers).
     if (g_w.SetThreadExecutionState != 0)
         g_w.SetThreadExecutionState(W_ES_CONTINUOUS | W_ES_DISPLAY_REQUIRED | W_ES_SYSTEM_REQUIRED);

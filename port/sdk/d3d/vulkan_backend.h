@@ -743,7 +743,7 @@ VkResult vulkan_surface_create_headless(s_vulkan_backend *backend);
 void vulkan_surface_destroy(s_vulkan_backend *backend);
 /* Creates (or re-creates, after VK_ERROR_OUT_OF_DATE_KHR) the swapchain; width and height are used when the surface
  * does not dictate its size. vsync: FIFO, otherwise MAILBOX or IMMEDIATE when available. */
-VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t width, uint32_t height, uint32_t vsync);
+VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue);
 void vulkan_swapchain_destroy(s_vulkan_backend *backend);
 /* Within a frame: acquires the next image (its index in *out_image_index if not NULL). VK_ERROR_OUT_OF_DATE_KHR: re-create
  * the swapchain and retry. */

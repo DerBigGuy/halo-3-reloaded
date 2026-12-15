@@ -12,7 +12,13 @@ float rasterizer_get_average_frame_delta(void);
 
 #if !defined(_XBOX) || defined(__clang__)
 // The vertical blank rate exposed by the PC D3D device.
-extern "C" unsigned long port_d3d_vertical_blank_rate(void);
+extern "C" unsigned long __cdecl port_d3d_vertical_blank_rate(void);
+extern "C" unsigned long __cdecl port_d3d_frame_blanks(void);
+extern "C" unsigned long __cdecl port_d3d_frames_between_ticks(void);
+extern "C" bool __cdecl port_d3d_uses_wall_clock(void);
+extern "C" bool __cdecl port_d3d_latch_wall_clock(void);
+extern "C" bool __cdecl port_d3d_main_wall_clock(void);
+extern "C" void __cdecl port_d3d_set_frame_paced(bool paced);
 #endif
 
 // Data defined in tu/graphicslibxbox/rasterizer_globals.cpp that other units use.

@@ -528,6 +528,9 @@ struct s_d3d12 {
     uint32_t back_buffer_count;
     uint32_t swapchain_width, swapchain_height;
     uint32_t swapchain_flags;
+    uint32_t limit_queue;
+    HANDLE latency_event;
+    uint32_t latency_waited;
     uint32_t vsync;
     uint32_t present_image;
     gpu_checkpoint_describe_function describe;
@@ -3850,12 +3853,22 @@ void swapchain_release_buffers(s_d3d12 *d)
     d->back_buffer_count = 0;
 }
 
+void close_latency_event(s_d3d12 *d)
+{
+    if (d->latency_event) {
+        host_CloseHandle(d->latency_event);
+        d->latency_event = 0;
+    }
+    d->latency_waited = 0;
+}
+
 void swapchain_destroy(s_d3d12 *d)
 {
     if (d->swapchain == 0)
         return;
     queue_idle(d);
     swapchain_release_buffers(d);
+    close_latency_event(d);
     release(d->swapchain);
     d->swapchain_width = d->swapchain_height = 0;
 }
@@ -3894,7 +3907,7 @@ bool client_size(s_d3d12 *d, uint32_t *out_width, uint32_t *out_height)
 
 const DXGI_FORMAT k_back_buffer_format = DXGI_FORMAT_B8G8R8A8_UNORM;
 
-gpu_result swapchain_create(s_d3d12 *d, uint32_t width, uint32_t height, uint32_t vsync)
+gpu_result swapchain_create(s_d3d12 *d, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue)
 {
     if (d->window == 0) {
         log_text(d, "d3d12: gpu_swapchain_create without a surface");
@@ -3904,6 +3917,13 @@ gpu_result swapchain_create(s_d3d12 *d, uint32_t width, uint32_t height, uint32_
     client_size(d, &width, &height);
     if (width == 0 || height == 0)
         width = height = 8;
+    // Only bound the present queue in FIFO/VSync mode. In VSync-Off/Auto tearing
+    // mode, SetMaximumFrameLatency(1) + waitable waits serialize GPU execution.
+    const uint32_t limit_fifo = limit_queue && vsync ? 1u : 0u;
+    // DXGI does not allow ResizeBuffers to change the waitable-object flag.
+    if (d->swapchain && d->limit_queue != limit_fifo)
+        swapchain_destroy(d);
+    d->limit_queue = limit_fifo;
     queue_idle(d); // the back buffers may still be in use
     swapchain_release_buffers(d);
     d->vsync = vsync;
@@ -3925,17 +3945,31 @@ gpu_result swapchain_create(s_d3d12 *d, uint32_t width, uint32_t height, uint32_
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         desc.Flags = d->tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
-        d->swapchain_flags = desc.Flags;
+        if (limit_fifo)
+            desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         IDXGISwapChain3 *first = 0;
         result = d->factory->lpVtbl->CreateSwapChainForHwnd(d->factory, (IUnknown *)d->queue, d->window, &desc, 0, 0,
                                                              &first);
+        if (FAILED(result) && limit_fifo) {
+            // Some compatibility layers cannot create a waitable swapchain.
+            desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            result = d->factory->lpVtbl->CreateSwapChainForHwnd(d->factory, (IUnknown *)d->queue, d->window, &desc, 0, 0,
+                                                                &first);
+        }
+        d->swapchain_flags = desc.Flags;
         if (SUCCEEDED(result)) {
             // CreateSwapChainForHwnd gives an IDXGISwapChain1: the IDXGISwapChain3 of it
             result = first->lpVtbl->QueryInterface(first, IID_IDXGISwapChain3, (void **)&d->swapchain);
             first->lpVtbl->Release(first);
+            if (SUCCEEDED(result) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) &&
+                SUCCEEDED(d->swapchain->lpVtbl->SetMaximumFrameLatency(d->swapchain, 1))) {
+                d->latency_event = d->swapchain->lpVtbl->GetFrameLatencyWaitableObject(d->swapchain);
+                d->latency_waited = 0;
+            }
         }
     }
     if (FAILED(result)) {
+        close_latency_event(d);
         log_text(d, "d3d12: the swapchain (%ux%u) could not be made: %s %08x", width, height, hresult_text(result),
                  (uint32_t)result);
         release(d->swapchain);
@@ -3972,6 +4006,19 @@ gpu_result swapchain_acquire(s_d3d12 *d, uint32_t *out_image_index)
     uint32_t width, height;
     if (client_size(d, &width, &height) && (width != d->swapchain_width || height != d->swapchain_height))
         return k_gpu_out_of_date;
+    // Wait once per non-occluded Present. Track d->latency_waited so a skipped
+    // present (resize / failed submit / occluded window) never drains the DXGI
+    // semaphore twice, and do not permanently disable pacing on a transient
+    // WAIT_TIMEOUT (loading hitch / shader compile / Alt-Tab).
+    if (d->latency_event && !d->latency_waited) {
+        const uint32_t waited = host_WaitForSingleObject(d->latency_event, 1000);
+        if (waited == 0) {
+            d->latency_waited = 1;
+        } else if (waited != 258u /* WAIT_TIMEOUT */) {
+            log_text(d, "d3d12: frame latency wait failed (%u), using normal Present pacing", (unsigned)waited);
+            close_latency_event(d);
+        }
+    }
     const uint32_t index = d->swapchain->lpVtbl->GetCurrentBackBufferIndex(d->swapchain);
     if (index >= d->back_buffer_count)
         return k_gpu_out_of_date;
@@ -4048,7 +4095,9 @@ gpu_result swapchain_present(s_d3d12 *d)
     const UINT flags = !d->vsync && d->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     const HRESULT result = d->swapchain->lpVtbl->Present(d->swapchain, d->vsync ? 1u : 0u, flags);
     if (result == DXGI_STATUS_OCCLUDED)
-        return k_gpu_ok;
+        return k_gpu_occluded;
+    if (SUCCEEDED(result))
+        d->latency_waited = 0;
     if (FAILED(result)) {
         log_text(d, "d3d12: present failed: %s %08x", hresult_text(result), (uint32_t)result);
         if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
@@ -4961,9 +5010,9 @@ gpu_result op_surface_create(s_gpu_backend *gpu, uint32_t window_system, void *,
 
 void op_surface_destroy(s_gpu_backend *gpu) { surface_destroy(self_of(gpu)); }
 
-gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
+gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue)
 {
-    return swapchain_create(self_of(gpu), width, height, vsync);
+    return swapchain_create(self_of(gpu), width, height, vsync, limit_queue);
 }
 
 void op_swapchain_destroy(s_gpu_backend *gpu) { swapchain_destroy(self_of(gpu)); }

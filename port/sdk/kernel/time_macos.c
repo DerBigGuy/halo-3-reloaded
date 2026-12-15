@@ -1,11 +1,12 @@
 // port/sdk/kernel (macOS host): time. The performance counter runs at the Xbox 360's time-base rate, 50 MHz, so
 // the counter, its frequency and __mftb agree with each other and with the console.
-#include <errno.h>
+#include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <pthread.h>
 #include <time.h>
 
 #define PORT_TIME_BASE_HZ 50000000ull
-#define PORT_SPIN_TICKS (PORT_TIME_BASE_HZ * 150ull / 1000000ull)
+#define PORT_SPIN_TICKS (PORT_TIME_BASE_HZ * 400ull / 1000000ull)
 
 static unsigned long long port_time_base(void)
 {
@@ -82,35 +83,37 @@ void PORT_MS_ABI GetLocalTime(unsigned short *system_time)
     system_time[7] = (unsigned short)(now.tv_nsec / 1000000);
 }
 
-// Wait on the same monotonic clock as the 50 MHz performance counter. Wake 150 us early to absorb scheduler latency,
-// then spin to the deadline. Keep the thread's timer slack at 1 us.
+// The only precise sleeper is the device's software blank thread.
+void PORT_MS_ABI port_time_init_blank_thread(void)
+{
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
 void PORT_MS_ABI port_sleep_until_counter(long long counter)
 {
     if (counter <= 0)
         return;
     const unsigned long long deadline = (unsigned long long)counter;
-    unsigned long long now = port_time_base();
-    static __thread int slack_set;
-    if (now < deadline && deadline - now > PORT_SPIN_TICKS) {
-        (void)slack_set; // no timer-slack control on macOS
-        const unsigned long long wake = deadline - PORT_SPIN_TICKS;
-        const struct timespec when = {
-            (time_t)(wake / PORT_TIME_BASE_HZ), (long)(wake % PORT_TIME_BASE_HZ * 20ull)
-        };
-        // macOS has no absolute-deadline sleep: sleep the remaining relative time.
-        struct timespec nowts;
-        clock_gettime(CLOCK_MONOTONIC, &nowts);
-        struct timespec rel = { when.tv_sec - nowts.tv_sec, when.tv_nsec - nowts.tv_nsec };
-        if (rel.tv_nsec < 0) {
-            rel.tv_sec--;
-            rel.tv_nsec += 1000000000;
-        }
-        while (rel.tv_sec >= 0 && nanosleep(&rel, &rel) != 0 && errno == EINTR) {
-        }
-        now = port_time_base();
+    static mach_timebase_info_data_t scale;
+    if (!__atomic_load_n(&scale.denom, __ATOMIC_ACQUIRE)) {
+        mach_timebase_info_data_t info;
+        mach_timebase_info(&info);
+        __atomic_store_n(&scale.numer, info.numer, __ATOMIC_RELAXED);
+        __atomic_store_n(&scale.denom, info.denom, __ATOMIC_RELEASE);
     }
-    while (now < deadline) {
+    const unsigned long long numer = scale.numer;
+    const unsigned long long denom = scale.denom;
+    for (;;) {
+        // CLOCK_MONOTONIC and mach_absolute_time have different epochs. Convert
+        // only the remaining duration, and re-sample after an interrupted wait.
+        const uint64_t absolute = mach_absolute_time();
+        const unsigned long long now = port_time_base();
+        if (now >= deadline || deadline - now <= PORT_SPIN_TICKS)
+            break;
+        const unsigned long long ns = (deadline - now - PORT_SPIN_TICKS) * 20ull;
+        const uint64_t ticks = (uint64_t)(((__uint128_t)ns * denom) / numer);
+        mach_wait_until(absolute + ticks);
+    }
+    while (port_time_base() < deadline)
         port_spin_wait_hint();
-        now = port_time_base();
-    }
 }

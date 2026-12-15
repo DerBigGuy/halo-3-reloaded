@@ -1038,9 +1038,9 @@ gpu_result op_surface_create(s_gpu_backend *gpu, uint32_t window_system, void *d
     }
 }
 void op_surface_destroy(s_gpu_backend *gpu) { vulkan_surface_destroy(vk(gpu)); }
-gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
+gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue)
 {
-    return gpu_result_of(vulkan_swapchain_create(vk(gpu), width, height, vsync));
+    return gpu_result_of(vulkan_swapchain_create(vk(gpu), width, height, vsync, limit_queue));
 }
 void op_swapchain_destroy(s_gpu_backend *gpu) { vulkan_swapchain_destroy(vk(gpu)); }
 gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
@@ -1168,6 +1168,13 @@ extern "C" s_vulkan_backend *vulkan_gpu_native_backend(s_gpu_backend *gpu)
 {
     return gpu != 0 && gpu->ops == &k_ops ? vk(gpu) : 0;
 }
+
+#if defined(__APPLE__)
+gpu_result gpu_frame_end_deferred(s_gpu_backend *gpu, uint32_t *out_wait_ns, int *out_deferred)
+{
+    return gpu_result_of(vulkan_frame_end_internal(vk(gpu), 0, 1, out_wait_ns, out_deferred));
+}
+#endif
 
 void vulkan_gpu_translate_dynamic_state(const s_gpu_graphics_state *state, s_vulkan_dynamic_state *out)
 {

@@ -5,6 +5,9 @@
 #include "../runtime/port_runtime.h"
 
 #include <stdarg.h>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 
 using vulkan_recording::invalidate_command_state;
 using vulkan_recording::record_descriptor_sets;
@@ -1280,6 +1283,40 @@ static VkResult immediate_begin(s_vulkan_backend *backend, const char *caller, V
     return result;
 }
 
+#ifdef __APPLE__
+static int apple_sync_frames()
+{
+    static int sync_frames = -1;
+    if (sync_frames < 0) {
+        const char *text = getenv("HALO3_VULKAN_SYNC");
+        sync_frames = text == 0 || text[0] != '0';
+    }
+    return sync_frames;
+}
+
+static VkResult sync_wait_pending(s_vulkan_backend *backend, uint32_t *out_wait_ns)
+{
+    if (out_wait_ns)
+        *out_wait_ns = 0;
+    if (!backend->sync_pending)
+        return VK_SUCCESS;
+    const uint64_t start = out_wait_ns ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    const VkResult idle = backend->vk.vkDeviceWaitIdle(backend->device);
+    if (out_wait_ns) {
+        const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        *out_wait_ns = elapsed > 0xffffffffull ? 0xffffffffu : (uint32_t)elapsed;
+    }
+    backend->sync_pending = 0;
+    if (idle == VK_SUCCESS) {
+        if (backend->bindless_submitted > backend->bindless_completed)
+            backend->bindless_completed = backend->bindless_submitted;
+    } else if (idle == VK_ERROR_DEVICE_LOST) {
+        report_device_loss(backend);
+    }
+    return idle;
+}
+#endif
+
 // Ends the immediate command buffer (making its transfer writes visible to all later commands), submits it and waits.
 static VkResult immediate_submit(s_vulkan_backend *backend)
 {
@@ -1288,6 +1325,10 @@ static VkResult immediate_submit(s_vulkan_backend *backend)
                        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     VkResult result = vk.vkEndCommandBuffer(backend->immediate_command_buffer);
+#ifdef __APPLE__
+    if (result == VK_SUCCESS)
+        result = sync_wait_pending(backend, 0);
+#endif
     if (result == VK_SUCCESS)
         result = queue_submit(backend, backend->immediate_command_buffer, VK_NULL_HANDLE, VK_NULL_HANDLE,
                               backend->immediate_fence);
@@ -1671,6 +1712,7 @@ extern "C" void vulkan_backend_get_device_info(const s_vulkan_backend *backend, 
 extern "C" VkResult vulkan_backend_wait_idle(s_vulkan_backend *backend)
 {
     const VkResult result = backend->vk.vkDeviceWaitIdle(backend->device);
+    backend->sync_pending = 0;
     if (result == VK_ERROR_DEVICE_LOST)
         report_device_loss(backend);
     return result;
@@ -2237,6 +2279,7 @@ static void graveyard_flush(s_vulkan_backend *backend, bool force)
     if (!force && backend->buffer_graveyard_frames < (uint32_t)frames && backend->buffer_graveyard_bytes < (96ull << 20))
         return;
     backend->vk.vkDeviceWaitIdle(backend->device);
+    backend->sync_pending = 0;
     for (uint32_t i = 0; i < yard.count; i++)
         vulkan_buffer_destroy(backend, yard.items[i].buffer);
     yard.count = 0;
@@ -4491,6 +4534,7 @@ uint32_t vulkan_bindless_slot(s_vulkan_backend *backend, uint32_t binding, uint6
             // The queue is ordered. Drain only if the oldest usable slot is still pending.
             if (backend->vk.vkDeviceWaitIdle(backend->device) != VK_SUCCESS)
                 return UINT32_MAX;
+            backend->sync_pending = 0;
             backend->bindless_completed = backend->bindless_submitted;
         }
         if (const uint64_t old = table.slots[slot].identity) {
@@ -4656,6 +4700,13 @@ extern "C" VkResult vulkan_frame_begin(s_vulkan_backend *backend)
     }
     if (frame.bindless_serial > backend->bindless_completed)
         backend->bindless_completed = frame.bindless_serial;
+#ifdef __APPLE__
+    if (backend->sync_pending && frame.retired.count != 0) {
+        const VkResult idle = sync_wait_pending(backend, 0);
+        if (idle != VK_SUCCESS)
+            return idle;
+    }
+#endif
     destroy_retired(backend, frame);
 #ifdef __APPLE__
     graveyard_flush(backend, false);
@@ -4821,6 +4872,18 @@ extern "C" VkResult vulkan_frame_begin(s_vulkan_backend *backend)
 
 extern "C" VkResult vulkan_frame_end(s_vulkan_backend *backend, uint32_t wait)
 {
+    return vulkan_frame_end_internal(backend, wait, 0, 0, 0);
+}
+
+VkResult vulkan_frame_end_internal(s_vulkan_backend *backend, uint32_t wait,
+                                   [[maybe_unused]] uint32_t defer_sync,
+                                   [[maybe_unused]] uint32_t *out_wait_ns,
+                                   [[maybe_unused]] int *out_deferred)
+{
+    if (out_wait_ns)
+        *out_wait_ns = 0;
+    if (out_deferred)
+        *out_deferred = 0;
     if (device_lost(backend)) {
         backend->recording = 0;
         backend->command_buffer = 0;
@@ -4850,6 +4913,16 @@ extern "C" VkResult vulkan_frame_end(s_vulkan_backend *backend, uint32_t wait)
     VkCommandBuffer uploads = VK_NULL_HANDLE;
     if (result == VK_SUCCESS)
         result = upload_end(backend, frame, uploads);
+#ifdef __APPLE__
+    // Wait for any deferred previous Metal submission right before submitting
+    // this one (after all CPU recording/encoding of this frame has finished),
+    // keeping at most one submission executing on Metal at any time.
+    if (result == VK_SUCCESS && backend->sync_pending) {
+        const VkResult idle = sync_wait_pending(backend, out_wait_ns);
+        if (idle != VK_SUCCESS)
+            return idle;
+    }
+#endif
     // A failed frame begin must leave a signalled fence for the next use of this slot.
     if (result == VK_SUCCESS)
         result = vk.vkResetFences(backend->device, 1, &frame.fence);
@@ -4857,16 +4930,27 @@ extern "C" VkResult vulkan_frame_end(s_vulkan_backend *backend, uint32_t wait)
         result = queue_submit(backend, frame.command_buffer, wait_semaphore, signal_semaphore, frame.fence, uploads);
 #ifdef __APPLE__
     // Wait for the GPU after every frame unless HALO3_VULKAN_SYNC=0 (then retired buffers are destroyed in batches behind
-    // an idle, HALO3_VK_GRAVEYARD_FRAMES; measured no faster in the jungle level, where the GPU is the limit). The renderer retires a resource once its frame's
-    // fence has signalled, but something still reaches it from a later frame's command buffer, which Metal (unlike
-    // the Linux and Windows drivers) turns into a lost device. Stopgap until that stale reference is found.
-    static int sync_frames = -1;
-    if (sync_frames < 0) {
-        const char *text = getenv("HALO3_VULKAN_SYNC");
-        sync_frames = text == 0 || text[0] != '0';
+    // an idle, HALO3_VK_GRAVEYARD_FRAMES). When defer_sync is requested (non-readback >30 FPS presents with >=2 frame
+    // slots), defer the idle wait until right before the next submission so CPU + render + Vulkan command recording
+    // overlap GPU execution while still never running two Metal command buffers concurrently.
+    if (apple_sync_frames() && result == VK_SUCCESS) {
+        if (defer_sync && !wait && backend->frame_count >= 2u) {
+            backend->sync_pending = 1;
+            if (out_deferred)
+                *out_deferred = 1;
+        } else {
+            const VkResult idle = vk.vkDeviceWaitIdle(backend->device);
+            backend->sync_pending = 0;
+            if (idle != VK_SUCCESS) {
+                // The submission owns its fence. Do not recreate it on a wait error.
+                if (idle == VK_ERROR_DEVICE_LOST)
+                    report_device_loss(backend);
+                return idle;
+            }
+            if (backend->bindless_submitted > backend->bindless_completed)
+                backend->bindless_completed = backend->bindless_submitted;
+        }
     }
-    if (sync_frames && result == VK_SUCCESS)
-        vk.vkDeviceWaitIdle(backend->device);
 #endif
     if (result != VK_SUCCESS) {
         vulkan_log(backend, "vulkan: frame submission failed: %s", vulkan_result_string(result));
@@ -5706,7 +5790,7 @@ static void release_swapchain_images(s_vulkan_backend *backend)
     backend->swapchain_image_count = 0;
 }
 
-extern "C" VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t width, uint32_t height, uint32_t vsync)
+extern "C" VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t width, uint32_t height, uint32_t vsync, uint32_t limit_queue)
 {
     s_vulkan_functions &vk = backend->vk;
     if (backend->surface == VK_NULL_HANDLE || vk.vkCreateSwapchainKHR == 0) {
@@ -5780,6 +5864,11 @@ extern "C" VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t 
     uint32_t image_count = capabilities.minImageCount + 1;
     if (image_count < backend->frame_count + 1u)
         image_count = backend->frame_count + 1u;
+    // In FIFO mode request just the front and back images where supported.
+    // The driver may allocate more, so also bound outstanding GPU submissions.
+    const bool limit_fifo = limit_queue && vsync;
+    if (limit_fifo)
+        image_count = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
     if (capabilities.maxImageCount != 0 && image_count > capabilities.maxImageCount)
         image_count = capabilities.maxImageCount;
     VkCompositeAlphaFlagBitsKHR composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -5804,8 +5893,10 @@ extern "C" VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t 
     create.clipped = VK_TRUE;
     create.oldSwapchain = backend->swapchain;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    if (backend->swapchain != VK_NULL_HANDLE)
+    if (backend->swapchain != VK_NULL_HANDLE) {
         vk.vkDeviceWaitIdle(backend->device);
+        backend->sync_pending = 0;
+    }
     result = vk.vkCreateSwapchainKHR(backend->device, &create, 0, &swapchain);
     vulkan_swapchain_destroy(backend);
     if (result != VK_SUCCESS) {
@@ -5813,6 +5904,7 @@ extern "C" VkResult vulkan_swapchain_create(s_vulkan_backend *backend, uint32_t 
         return result;
     }
     backend->swapchain = swapchain;
+    backend->limit_present_queue = limit_fifo;
     backend->swapchain_format = surface_format.format;
     backend->swapchain_width = extent.width;
     backend->swapchain_height = extent.height;
@@ -5848,6 +5940,7 @@ extern "C" void vulkan_swapchain_destroy(s_vulkan_backend *backend)
     if (backend->swapchain == VK_NULL_HANDLE && backend->swapchain_image_count == 0)
         return;
     backend->vk.vkDeviceWaitIdle(backend->device);
+    backend->sync_pending = 0;
     release_swapchain_images(backend);
     if (backend->swapchain != VK_NULL_HANDLE)
         backend->vk.vkDestroySwapchainKHR(backend->device, backend->swapchain, 0);
@@ -5870,6 +5963,12 @@ extern "C" VkResult vulkan_swapchain_acquire(s_vulkan_backend *backend, uint32_t
         if (out_image_index != 0)
             *out_image_index = frame.acquired_image;
         return VK_SUCCESS;
+    }
+    if (backend->limit_present_queue && backend->frame_count > 1) {
+        const uint32_t previous = (backend->frame_index + backend->frame_count - 1) % backend->frame_count;
+        const VkResult ready = vulkan_frame_wait(backend, previous);
+        if (ready != VK_SUCCESS)
+            return ready;
     }
     uint32_t image = 0;
     VkResult result = backend->vk.vkAcquireNextImageKHR(backend->device, backend->swapchain, ~0ull,
@@ -7107,6 +7206,13 @@ extern "C" VkResult vulkan_frame_wait(s_vulkan_backend *backend, uint32_t slot)
         return VK_ERROR_UNKNOWN;
     if (backend->recording && slot == backend->frame_index)
         return VK_NOT_READY; // not submitted yet
+#ifdef __APPLE__
+    if (backend->sync_pending) {
+        const VkResult idle = sync_wait_pending(backend, 0);
+        if (idle != VK_SUCCESS)
+            return idle;
+    }
+#endif
     VkResult result = backend->vk.vkWaitForFences(backend->device, 1, &backend->frames[slot].fence, VK_TRUE, ~0ull);
     if (result == VK_ERROR_DEVICE_LOST)
         report_device_loss(backend);

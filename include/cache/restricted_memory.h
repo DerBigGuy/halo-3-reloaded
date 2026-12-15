@@ -15,6 +15,10 @@ extern __declspec(thread)
 
 void rasterizer_main_initialize_render_thread_wake();
 void rasterizer_main_wake_render_thread();
+#if !defined(_XBOX) || defined(__clang__)
+bool rasterizer_main_render_busy();
+void rasterizer_main_wait_for_render_completion(unsigned long budget_ms);
+#endif
 
 class c_restricted_memory;
 extern "C" void threads_unlock_restricted_region(s_field_layout *region);

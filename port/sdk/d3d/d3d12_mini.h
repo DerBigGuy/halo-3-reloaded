@@ -1625,7 +1625,7 @@ struct IDXGISwapChain3Vtbl {
     d3d12_unused_method GetSourceSize;
     HRESULT(D3D12_MINI_STDCALL *SetMaximumFrameLatency)(IDXGISwapChain3 *This, UINT latency);
     d3d12_unused_method GetMaximumFrameLatency;
-    d3d12_unused_method GetFrameLatencyWaitableObject;
+    HANDLE(D3D12_MINI_STDCALL *GetFrameLatencyWaitableObject)(IDXGISwapChain3 *This);
     d3d12_unused_method SetMatrixTransform;
     d3d12_unused_method GetMatrixTransform;
     // IDXGISwapChain3
@@ -1687,6 +1687,7 @@ static_assert(offsetof(ID3D12DescriptorHeapVtbl, GetCPUDescriptorHandleForHeapSt
 static_assert(offsetof(IDXGIFactory6Vtbl, CreateSwapChainForHwnd) == 15 * sizeof(void *) &&
                   offsetof(IDXGIFactory6Vtbl, EnumAdapterByGpuPreference) == 29 * sizeof(void *),
               "IDXGIFactory6 slots");
+static_assert(offsetof(IDXGISwapChain3Vtbl, GetFrameLatencyWaitableObject) == 33 * sizeof(void *), "IDXGISwapChain2 slots");
 static_assert(offsetof(IDXGISwapChain3Vtbl, GetCurrentBackBufferIndex) == 36 * sizeof(void *), "IDXGISwapChain3 slots");
 
 } // namespace d3d12

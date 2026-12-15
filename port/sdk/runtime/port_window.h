@@ -45,6 +45,10 @@ int port_window_pump(void);
 int port_window_key_code(__UINTPTR_TYPE__ host_key, __INTPTR_TYPE__ host_flags);
 /* Returns 1 when no OS window is open (headless) or when the open OS window is currently active/focused; 0 when unfocused. */
 int port_window_is_focused(void);
+#ifdef _WIN32
+/* Rounded current refresh of the monitor containing the window, or 0 if unavailable. */
+unsigned int port_window_refresh_rate(void);
+#endif
 void port_window_close(void);
 
 #ifdef __APPLE__

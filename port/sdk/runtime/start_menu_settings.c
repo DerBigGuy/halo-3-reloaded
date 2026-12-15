@@ -26,7 +26,7 @@ static port_setting_descriptor k_display_rows[] = {
       { "1", "2", "3" }, { "1x (Original)", "2x", "3x" } },
     { PORT_SETTING_FPS_CAP, "FPS Cap", "Frames a second. Above 30 the frames between the game's ticks are blended.",
       { "30", "60", "120", "144", "240", "0" }, { "30", "60", "120", "144", "240", "Uncapped" } },
-    { PORT_SETTING_VSYNC, "VSync", "Waits for the display's refresh. Auto: on at 30 FPS, off above.",
+    { PORT_SETTING_VSYNC, "VSync", "Auto syncs only at 30 FPS. On Windows, select On and match FPS Cap to your display's refresh rate.",
       { "auto", "1", "0" }, { "Auto", "On", "Off" } },
     { PORT_DISPLAY_BRIGHTNESS, "Brightness", "Adjust how light or dark the picture looks.",
       { "0", "1", "2", "3", "4" }, { "Darkest", "Darker", "Default", "Brighter", "Brightest" } },

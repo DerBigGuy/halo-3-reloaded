@@ -1390,14 +1390,23 @@ void main_render()
     timing->last_system_milliseconds = g_main_time_globals->last_system_milliseconds;
     timing->render_start_milliseconds = GetTickCount();
     main_render_process_messages();
-    if (g_main_render_lag_counter > 50) {
-        render_frame = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    // PC inter-tick rendering already replaces pending snapshots. A single
+    // normal 60 Hz interval exceeds the legacy 10 ms backlog threshold.
+    if (port_d3d_frames_between_ticks())
         g_main_render_lag_counter = 0;
-    }
-    if ((long)(int)timing->render_start_milliseconds - (long)(int)timing->last_system_milliseconds > 10)
-        ++g_main_render_lag_counter;
     else
-        g_main_render_lag_counter = 0;
+#endif
+    {
+        if (g_main_render_lag_counter > 50) {
+            render_frame = 0;
+            g_main_render_lag_counter = 0;
+        }
+        if ((long)(int)timing->render_start_milliseconds - (long)(int)timing->last_system_milliseconds > 10)
+            ++g_main_render_lag_counter;
+        else
+            g_main_render_lag_counter = 0;
+    }
     if ((unsigned char)render_frame) {
         int render_game = 1;
         if (c_rasterizer::begin_frame()) {
@@ -1424,7 +1433,13 @@ void main_render()
         main_render_get_target_display_vblank_index(&target_vblank);
         restricted_region_mirror_locked_for_current_thread(3);
         main_time_throttle(target_vblank);
+#if !defined(_XBOX) || defined(__clang__)
+        port_d3d_set_frame_paced(main_time_is_throttled() && target_vblank != 0);
+#endif
         c_rasterizer::end_frame();
+#if !defined(_XBOX) || defined(__clang__)
+        port_d3d_set_frame_paced(false);
+#endif
         s_game_tick_time_samples *samples = g_main_render_timing_data;
         float zero = k_real_zero_storage;
         samples->minimum = zero;

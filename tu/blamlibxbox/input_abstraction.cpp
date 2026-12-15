@@ -160,7 +160,8 @@ static unsigned long g_input_abstraction_trace_keys = ~0ul, g_input_abstraction_
 static void input_abstraction_advance_frame_clock()
 {
     const unsigned long rate = port_d3d_vertical_blank_rate();
-    if (rate <= k_input_abstraction_frame_rate)
+    const bool wall_clock = port_d3d_main_wall_clock();
+    if (!wall_clock && rate <= k_input_abstraction_frame_rate)
     {
         g_input_abstraction_frame_advanced = true;
         g_input_abstraction_last_frame = -1;
@@ -168,7 +169,22 @@ static void input_abstraction_advance_frame_clock()
     }
 
     // Count at most one input frame per pass, even if several blanks elapsed.
-    const __int64 frame = rasterizer_globals.vblank_index.peek() * k_input_abstraction_frame_rate / (__int64)rate;
+    __int64 frame;
+    if (wall_clock) {
+        // Uncapped callbacks sleep in coarse 1 ms steps. Button holds still
+        // count real 60 Hz frames even if those callbacks run slowly.
+        static __int64 frequency;
+        __int64 now = 0;
+        if (!frequency)
+            QueryPerformanceFrequency((_LARGE_INTEGER *)&frequency);
+        if (frequency > 0 && QueryPerformanceCounter((_LARGE_INTEGER *)&now))
+            frame = now / frequency * k_input_abstraction_frame_rate
+                  + now % frequency * k_input_abstraction_frame_rate / frequency;
+        else
+            frame = (__int64)GetTickCount() * k_input_abstraction_frame_rate / 1000;
+    } else {
+        frame = rasterizer_globals.vblank_index.peek() * k_input_abstraction_frame_rate / (__int64)rate;
+    }
     g_input_abstraction_frame_advanced = frame != g_input_abstraction_last_frame;
     g_input_abstraction_last_frame = frame;
 }
@@ -194,7 +210,7 @@ bool input_abstraction_input_frame_advanced()
 unsigned char input_abstraction_button_down_input_frames(long controller_index, const c_abstract_button &button)
 {
     const unsigned char frames = button.get_down_frames();
-    if (!frames || port_d3d_vertical_blank_rate() <= k_input_abstraction_frame_rate)
+    if (!frames || g_input_abstraction_last_frame < 0)
         return frames;
     const c_abstract_button *buttons = input_abstraction_globals.input_states[controller_index].buttons;
     return g_input_abstraction_button_frames[controller_index][&button - buttons];
@@ -262,7 +278,7 @@ unsigned char input_abstraction_action_down_input_frames(long controller_index, 
     c_abstract_button &button = g_input_abstraction_keyboard_buttons[action];
     button.set_access(action);
     unsigned char keys = button.get_down_frames();
-    if (keys && port_d3d_vertical_blank_rate() > k_input_abstraction_frame_rate)
+    if (keys && g_input_abstraction_last_frame >= 0)
         keys = g_input_abstraction_keyboard_frames[action];
     return pad > keys ? pad : keys;
 }
