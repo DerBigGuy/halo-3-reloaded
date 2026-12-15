@@ -164,6 +164,7 @@ int port_config_bot_backfill(void);
 int port_config_custom_bots(void);
 PORT_MS_ABI int port_config_bot_telemetry(void);
 PORT_MS_ABI int port_config_bot_voice(void);
+PORT_MS_ABI int port_config_bot_voice_feedback(void);
 char *getenv(const char *name);
 void port_write_error(const char *text);
 // live.h (cross-play & opt-in community bot telemetry)

@@ -145,8 +145,7 @@ static __forceinline void start_menu_settings_appearance_colors_set_focused_item
 #if !defined(_XBOX) || defined(__clang__)
     // A profile can retain an extended color after opting out. Show retail White
     // instead of clamping the cursor to the last (brown) swatch. Do not rewrite the save.
-    if ((item_index == k_player_black || item_index == k_player_white) && !port_config_extended_colors())
-        item_index = 2;
+    item_index = profile_swatch(item_index);
 #endif
     if (list != 0)
         ((c_gui_list_widget *)list)->set_focused_item_index(item_index, false);
@@ -241,8 +240,9 @@ extern "C" bool start_menu_settings_appearance_colors_get_focused_color_text(voi
     {
         long focused_item = list->m_focused_item_index;
 #if !defined(_XBOX) || defined(__clang__)
-        if (count > 0 && extended_player_color(focused_item)) {
-            ustrnzcpy(buffer, focused_item == k_player_black ? L"True Black" : L"Pure White", count);
+        if (count > 0 && extended_player_color(swatch_color(focused_item))) {
+            ustrnzcpy(buffer, focused_item == k_player_black ? L"Jet Black" :
+                swatch_color(focused_item) == k_mode_black ? L"Black" : L"Zombie", count);
             return true;
         }
 #endif
@@ -402,7 +402,11 @@ static __forceinline long start_menu_settings_appearance_colors_item_index(c_gui
 
 static __forceinline long start_menu_settings_appearance_colors_color_index(c_gui_widget *list)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    return swatch_color(minimum(maximum(((c_gui_list_widget *)list)->get_focused_element_handle(), 0L), 32L));
+#else
     return minimum(maximum(((c_gui_list_widget *)list)->get_focused_element_handle(), 0L), 31L);
+#endif
 }
 
 #if !defined(_XBOX) || defined(__clang__)
@@ -523,6 +527,9 @@ bool c_start_menu_settings_appearance_colors::handle_controller_input_message(co
             if (component == 0)
             {
                 e_player_color_index color = (e_player_color_index)((c_gui_list_widget *)parent)->m_focused_item_index;
+#if !defined(_XBOX) || defined(__clang__)
+                color = (e_player_color_index)swatch_color(color);
+#endif
                 c_player_profile_interface *profile = controller_get(message->get_controller())->get_player_profile_interface();
                 s_emblem_info emblem = profile->customization.emblem_info;
                 switch (name)

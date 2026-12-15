@@ -121,8 +121,8 @@ staples and checks the tickets, then writes the final checksums.
 See [Apple's distribution guidance](https://developer.apple.com/macos/distribution/) and
 [.NET's Mac signing guidance](https://learn.microsoft.com/en-us/dotnet/core/deploying/macos).
 
-The [macOS release workflow](../../../.github/workflows/macos-release.yml) runs on a published
-numbered game release, including public betas. Include the workflow on the default branch and the
+Run the [macOS release workflow](../../../.github/workflows/macos-release.yml) manually while the
+numbered release is still a draft, including for public betas. Include the workflow on the default branch and the
 release tooling in each tag. The hosted Mac exports the commit onto case-sensitive APFS. Only the
 attachment job has permission to write release assets.
 
@@ -132,11 +132,10 @@ Configure the GitHub environment `macos-release` with the variable `MACOS_SIGN_I
   and private key exported as a password-protected PKCS#12 file.
 - `MAC_NOTARY_KEY_BASE64`, `MAC_NOTARY_KEY_ID` and `MAC_NOTARY_ISSUER_ID` for the Apple notary service.
 
-With no identity configured, the automatic game job keeps ad hoc test images as workflow artifacts and
-skips public upload. Missing credentials or a failed verification stops a signed release.
-In **Actions → macOS release → Run workflow**, leave **Publish** off for a dry run. For a signed game
-backfill, enter the existing matching tag. Game uploads require an editable release
-with a matching stable or beta designation and preserve the other platforms' assets.
+In **Actions → macOS release → Run workflow**, enter the game tag. Leave **Publish** off for a dry run
+on the selected ref. Enable it to build the existing tag and attach both signed images and checksums
+to its matching stable or beta draft. Verify the four assets before publishing the immutable release.
+Missing credentials or a failed verification stops a signed release.
 
 For launcher releases, use the [three-platform launcher workflow](https://github.com/madebyjordan/halo-reloaded-launcher#publishing-a-launcher-update).
 Publishing a numbered game release leaves the separate launcher channel unchanged.

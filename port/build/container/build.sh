@@ -13,6 +13,7 @@
 #   flatpak      Release 64-bit Linux Flatpak bundle + .sha256        -> build-pc/dist/Halo3-x86_64.flatpak
 #   windows-exe  Release 64-bit Windows per-user NSIS installer       -> build-pc/dist/Halo3-Setup.exe
 #   windows-zip  Release 64-bit Windows portable zip + .sha256        -> build-pc/dist/Halo3-Windows-Portable.zip
+#   desktop-release  Windows packages, AppImage and Linux tarball using the zero-stub links only (no disc)
 #   release      Build all release packages (Linux AppImage, tarball and Flatpak, Windows Setup EXE and Portable ZIP)
 #   shell        Open an interactive shell inside the pinned build image
 #
@@ -36,7 +37,7 @@ target=${1:-linux}
 [[ $# -gt 0 ]] && shift
 
 case $target in
-  linux|windows|appimage|flatpak|windows-exe|windows-zip|release|all|shell) ;;
+  linux|windows|appimage|flatpak|windows-exe|windows-zip|desktop-release|release|all|shell) ;;
   -h|--help)
     sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
@@ -61,12 +62,16 @@ out_dir=${OUT_DIR:-build-pc/dist}
 fp_rt=${FLATPAK_RUNTIME_VERSION:-25.08}
 version=${HALO3_VERSION:-$(git -C "$repo" describe --tags --always --dirty 2>/dev/null || echo dev)}
 source_date_epoch=${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || echo 1700000000)}
+revision=$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null || echo unknown)
+if [[ $revision != unknown && -n $(git -C "$repo" status --porcelain --untracked-files=normal | head -c 1 || true) ]]; then
+  revision+=-dirty
+fi
 
 if [[ -n ${BUILD_TYPE:-} ]]; then
   build_type=$BUILD_TYPE
 else
   case $target in
-    appimage|flatpak|windows-exe|windows-zip|release) build_type=Release ;;
+    appimage|flatpak|windows-exe|windows-zip|desktop-release|release) build_type=Release ;;
     *) build_type=RelWithDebInfo ;;
   esac
 fi
@@ -85,6 +90,8 @@ if [[ $target == shell ]]; then
   exec "$engine" run --rm -it "${user[@]}" -e HOME=/tmp -v "$repo:/src:Z" -w /src "$image" bash
 fi
 
+mounts=(-v "$repo:/src:Z")
+if [[ $target != desktop-release ]]; then
 # Locate retail default.pe, or fall back to default.xex from the retail disc (unpacked inside the container).
 # In a git worktree, also fall back to the main worktree's local/ and build-pc/ directories.
 main_repo=""
@@ -119,7 +126,6 @@ if [[ -z $retail ]]; then
   fi
 fi
 
-mounts=(-v "$repo:/src:Z")
 if [[ -n $retail ]]; then
   retail=$(cd "$(dirname "$retail")" && pwd)/$(basename "$retail")
   retail_sha=$(sha256sum "$retail" | cut -d' ' -f1)
@@ -132,12 +138,14 @@ else
   echo "==> target=$target build_type=$build_type jobs=$jobs version=$version clean=$clean"
   echo "    retail XEX: $xex (sha256 $xex_sha; will unpack default.pe inside container)"
 fi
+fi
 
 "$engine" run --rm "${user[@]}" \
   -e HOME=/tmp \
   -e TZ=UTC \
   -e LC_ALL=C.UTF-8 \
   -e SOURCE_DATE_EPOCH="$source_date_epoch" \
+  -e HALO3_BUILD_COMMIT="$revision" \
   "${mounts[@]}" \
   -w /src \
   "$image" bash -euo pipefail -c '
@@ -145,13 +153,16 @@ fi
 
     # Resolve /retail/default.pe (unpack from /retail/default.xex if needed).
     retail_pe=/retail/default.pe
-    if [[ ! -f $retail_pe ]]; then
+    if [[ $target == desktop-release ]]; then
+      export HALO3_OBJECT_LIST_ONLY=1
+      retail_pe=""
+    elif [[ ! -f $retail_pe ]]; then
       mkdir -p /tmp/halo3-xex
       odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed
       /tmp/halo3-xex/xex2pe /retail/default.xex /tmp/halo3-xex/default.pe
       retail_pe=/tmp/halo3-xex/default.pe
     fi
-    echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"
+    if [[ -n $retail_pe ]]; then echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"; fi
 
     xe_abi=$(awk "/^#define XE_ABI_VERSION/ {print \$3}" /src/port/shaders/xenos_spirv_abi.h)
     xenos_rev=$(LC_ALL=C cat /src/port/tools/xenos_spirv/*.odin /src/port/tools/shaderpack/xenos.odin | sha256sum | cut -c1-8)
@@ -633,7 +644,12 @@ EOF
       install -m644 /src/port/data/fonts/Lato-Regular.ttf /src/port/data/fonts/Lato-OFL.txt "$WIN_STAGE/bin/fonts/"
       printf "%s\n" "$version"                    > "$WIN_STAGE/VERSION"
       printf "%s\n" "$shader_abi"                 > "$WIN_STAGE/SHADER_ABI"
-      cp /etc/halo3-build-manifest                "$WIN_STAGE/BUILD_MANIFEST.txt"
+      {
+        printf "commit=%s\nversion=%s\nbuild_type=%s\nsource_date_epoch=%s\n" \
+          "$HALO3_BUILD_COMMIT" "$version" "$build_type" "$SOURCE_DATE_EPOCH"
+        sha256sum /src/port/build/container/{Containerfile,build.sh,build-sdl3.sh}
+        cat /etc/halo3-build-manifest
+      } > "$WIN_STAGE/BUILD_MANIFEST.txt"
       install -m644 /src/LICENSE "$WIN_STAGE/bin/LICENSE.txt"
       install -m644 /src/recomplauncher.json "$WIN_STAGE/recomplauncher.json"
       # Both Windows distributions install these files. Leave portable.txt and
@@ -653,6 +669,9 @@ EOF
       find "$WIN_STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
       verify_windows_binaries "$WIN_STAGE" "$odir/stage1/stubs.tsv"
+      mkdir -p "/src/$out_dir"
+      sed "/^END$/d" "$WIN_STAGE/bin/files.sha256" > "/src/$out_dir/Halo3-Windows-files.sha256"
+      cp "$WIN_STAGE/BUILD_MANIFEST.txt" "/src/$out_dir/Halo3-Windows-build.txt"
       WIN_STAGE_READY=1
     }
 
@@ -730,11 +749,18 @@ EOF
       windows-zip)
         package_windows_zip "$@"
         ;;
-      release)
+      release|desktop-release)
         package_appimage "$@"
-        package_flatpak "$@"
+        if [[ $target == release ]]; then package_flatpak "$@"; fi
         package_windows_exe "$@"
         package_windows_zip "$@"
         ;;
     esac
   ' build "$target" "$build_type" "$jobs" "$clean" "$out_dir" "$version" "$fp_rt" "$@"
+
+case "$target" in
+  desktop-release)
+    python3 "$here/windows_report.py" "$repo/$out_dir" --target release ;;
+  release|windows-exe|windows-zip)
+    python3 "$here/windows_report.py" "$repo/$out_dir" --target "$target" ;;
+esac

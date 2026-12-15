@@ -1769,12 +1769,21 @@ static int read_shared_account(const char *gamertag, live_account *account)
 
 // After a sign-in, the account under the name the server gave it. When the server answered the name the game asked
 // with by another (an owner's rename), a copy under the asked name is this account's old name and goes.
+static int share_selected_player(const char *managed, const char *player, const char *asked, const char *confirmed)
+{
+    // Halo Reloaded uses the Recomp layout for managed games too. Only its
+    // selected player can publish a matching, successfully signed-in identity.
+    // Other managers, guests and server-assigned suffixes stay game-local.
+    if (!managed || managed[0] != '1' || managed[1])
+        return 1;
+    return player && *player && !same_text_ci(player, "Player 1") &&
+        same_text_ci(player, asked) && same_text_ci(player, confirmed);
+}
+
 static void save_shared_account(const live_account *account, const char *asked)
 {
-    // Recomp Launcher keeps a game to its own folders (RECOMPLAUNCHER=1; its guide, "Where your game writes"):
-    // there the other game's copies are read, and none is written.
-    const char *managed = lan_host_getenv("RECOMPLAUNCHER");
-    if (managed && managed[0] == '1' && !managed[1])
+    if (!share_selected_player(lan_host_getenv("RECOMPLAUNCHER"), lan_host_getenv("HALO_RELOADED_PLAYER"),
+            asked, account->gamertag))
         return;
     char path[LIVE_ACCOUNT_PATH_MAX];
     if (shared_account_path(account->gamertag, path, 1))

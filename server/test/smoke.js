@@ -281,6 +281,8 @@ async function main() {
         return table;
     }
     assert.strictEqual((await populations()).has(109), false);
+    const checkPopulation = require('../deploy/check-population');
+    await checkPopulation('http://127.0.0.1:' + API, 'http://127.0.0.1:' + STORAGE);
     const sid = '8A1F33C07E2B9D04';
     const props = [{ id: '10000015', type: 'int32', value: 109 }];
     const ctxs = [{ id: '0000800A', value: 1 }, { id: '0000800B', value: 3 }];

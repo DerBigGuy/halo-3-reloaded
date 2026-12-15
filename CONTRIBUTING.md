@@ -87,6 +87,9 @@ node server/test/smoke.js
 
 ### Private release checks
 
+Follow the [release verification checklist](port/build/container/VERIFICATION.md) before publishing.
+All platform packages and verification files must be attached to the draft before it becomes immutable.
+
 Before publishing, test the exact installer and portable packages privately on each supported platform. Check a fresh install and an upgrade from the previous release. Record the package hashes and results, then repeat the affected checks if a package changes.
 
 On Windows, choose **Upgrade to Halo Reloaded** and leave the new window open. Verify that the standalone window closes on its own, only one Halo Reloaded window opens, and the expected game and profile are selected. Run `python port/packaging/tests/test_windows_handoff.py` for the offline regression checks.

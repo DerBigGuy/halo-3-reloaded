@@ -55,6 +55,15 @@ int wmain(int argc, wchar_t **argv) {
     }
     assert(init_defaults() && parse_args(argc, argv) == 0);
     load_launcher_prefs();
+    if (getenv("TEST_DLC_ROOT")) {
+        wchar_t expected[PATH_CAP], actual[PATH_CAP];
+        assert(GetEnvironmentVariableW(L"TEST_DLC_ROOT", expected, PATH_CAP));
+        assert(resolve_dlc_root(actual) && !_wcsicmp(actual, expected));
+        assert(is_stfs_file(L"live") && is_stfs_file(L"pirs") && is_stfs_file(L"con-package"));
+        assert(!is_stfs_file(L"source") && !is_stfs_file(L"unknown") && !is_stfs_file(L"missing"));
+        assert(check_odst_dlc_installed() == (getenv("TEST_DISC_TWO") != NULL));
+        return 0;
+    }
     if (getenv("TEST_ABI")) {
         assert(h3_legacy_layout_fits(192, 128, 6, 6, 2));
         assert(!h3_legacy_layout_fits(64, 200, 6, 6, 2));

@@ -392,18 +392,18 @@ static int is_odst_dlc_iso(const wchar_t *iso_path) {
     return is_odst;
 }
 
+// Package drop-in, ODST setup and repair must all use the runtime's active DLC folder.
+static int resolve_dlc_root(wchar_t root[PATH_CAP]) {
+    DWORD n = GetEnvironmentVariableW(L"HALO3_DLC", root, PATH_CAP);
+    return n ? n < PATH_CAP : join_path(root, PATH_CAP, g_cfg.data_dir, L"dlc");
+}
+
 static int check_odst_dlc_installed(void) {
-    wchar_t base[PATH_CAP], env_dlc[PATH_CAP] = {0};
-    if (GetEnvironmentVariableW(L"HALO3_DLC", env_dlc, PATH_CAP) > 0 && env_dlc[0]) {
-        join_path(base, PATH_CAP, env_dlc, L"odst_mythic");
-    } else {
-        join_path(base, PATH_CAP, g_cfg.data_dir, L"dlc\\odst_mythic");
-    }
+    wchar_t root[PATH_CAP], base[PATH_CAP];
+    if (!resolve_dlc_root(root) || !join_path(base, PATH_CAP, root, L"odst_mythic")) return 0;
     wchar_t m1[PATH_CAP], m2[PATH_CAP], m3[PATH_CAP];
-    join_path(m1, PATH_CAP, base, L"midship.map");
-    join_path(m2, PATH_CAP, base, L"armory.map");
-    join_path(m3, PATH_CAP, base, L"sandbox.map");
-    return file_exists(m1) && file_exists(m2) && file_exists(m3);
+    return join_path(m1, PATH_CAP, base, L"midship.map") && join_path(m2, PATH_CAP, base, L"armory.map") &&
+           join_path(m3, PATH_CAP, base, L"sandbox.map") && file_exists(m1) && file_exists(m2) && file_exists(m3);
 }
 
 static uint64_t gamertag_xuid(const char *tag) {
@@ -502,12 +502,12 @@ static void load_launcher_prefs(void) {
     if (!g_cfg.profile_from_cli) {
         wchar_t env_w[64] = {0};
         char env_a[64] = {0};
-        if (GetEnvironmentVariableW(L"HALO3_PROFILE_NAME", env_w, 64) == 0) {
-            GetEnvironmentVariableW(L"HALO3_GAMERTAG", env_w, 64);
-        }
-        if (env_w[0]) WideCharToMultiByte(CP_UTF8, 0, env_w, -1, env_a, sizeof(env_a), NULL, NULL);
-        if (env_a[0] && gamertag_valid(env_a)) {
-            snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%s", env_a);
+        DWORD length = GetEnvironmentVariableW(L"HALO3_PROFILE_NAME", env_w, 64);
+        if (!length) length = GetEnvironmentVariableW(L"HALO3_GAMERTAG", env_w, 64);
+        if (length && length < 64 &&
+            WideCharToMultiByte(CP_UTF8, 0, env_w, -1, env_a, sizeof(env_a), NULL, NULL) &&
+            gamertag_valid(env_a)) {
+            snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%.*s", GAMERTAG_MAX, env_a);
         } else if (saved_profile[0] && gamertag_valid(saved_profile)) {
             snprintf(g_cfg.profile_name, sizeof(g_cfg.profile_name), "%s", saved_profile);
         } else {
@@ -569,7 +569,7 @@ static int commit_selected_profile(wchar_t *err_out, size_t err_cap) {
     while (*p == ' ') p++;
     trim_ascii(typed);
     if (strlen(p) > GAMERTAG_MAX) p = "?";
-    snprintf(cleaned, sizeof(cleaned), "%s", *p ? p : "Player 1");
+    snprintf(cleaned, sizeof(cleaned), "%.*s", GAMERTAG_MAX, *p ? p : "Player 1");
 
     if (!gamertag_valid(cleaned)) {
         if (err_out) format_wide(err_out, err_cap, L"A gamertag starts with a letter and has up to 15 letters, numbers and single spaces.");
@@ -1360,9 +1360,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     }
     int did_odst = 0;
     wchar_t dlc_root[PATH_CAP] = {0};
-    DWORD dlc_len = GetEnvironmentVariableW(L"HALO3_DLC", dlc_root, PATH_CAP);
-    if (dlc_len >= PATH_CAP) goto staging_failed;
-    if (!dlc_len && !join_path(dlc_root, PATH_CAP, g_cfg.data_dir, L"dlc")) goto staging_failed;
+    if (!resolve_dlc_root(dlc_root)) goto staging_failed;
 
     if (repair_mode == REPAIR_SCAN && !repair_check_dlc(dlc_root)) {
         if (setup_cancelled()) goto cancelled;
@@ -1534,6 +1532,8 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || shader_pack_abi(output->tmp) != target_abi) {
+            if (rc != 0 && (!last_err[0] || wcsstr(last_err, L"shaderpack --xenos: read ") == last_err))
+                format_wide(last_err, 512, L"Shader compiler exited with code 0x%08X. See setup.log for details.", (unsigned)rc);
             ui_set_status(0, 1, L"The shaders could not be built",
                           rc != 0 && last_err[0] ? last_err : L"setup.log in the data folder has the details.");
             goto finish;
@@ -1661,9 +1661,39 @@ static void pick_iso_file(HWND hwnd) {
     start_setup_worker();
 }
 
+// Recognise the container only to route a selection. The game checks the title,
+// content type and package hashes before installing Marketplace content.
+static int is_stfs_file(const wchar_t *path) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    char magic[4];
+    int ok = fread(magic, 1, sizeof(magic), f) == sizeof(magic);
+    fclose(f);
+    return ok && (!memcmp(magic, "LIVE", 4) || !memcmp(magic, "PIRS", 4) || !memcmp(magic, "CON ", 4));
+}
+
+static void open_marketplace_dlc(HWND hwnd) {
+    wchar_t root[PATH_CAP];
+    if (!resolve_dlc_root(root)) {
+        MessageBoxW(hwnd, L"The DLC folder path is too long.", L"Halo 3 Marketplace DLC", MB_ICONERROR);
+        return;
+    }
+    if (MessageBoxW(hwnd, L"Copy your original Halo 3 Marketplace map pack files directly into the folder that opens. "
+                    L"Keep the files intact and outside subfolders.\n\n"
+                    L"Start Halo 3 to load them. The Disc 2 indicator only tracks the ODST disc installation.",
+                    L"Halo 3 Marketplace DLC", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+    ensure_dir_recursive(root);
+    if (!dir_exists(root) || (INT_PTR)ShellExecuteW(hwnd, L"open", root, NULL, NULL, SW_SHOWNORMAL) <= 32)
+        MessageBoxW(hwnd, root, L"Cannot open the DLC folder", MB_ICONERROR);
+}
+
 static void pick_odst_dlc_file(HWND hwnd) {
     wchar_t path[PATH_CAP];
     if (!pick_iso(hwnd, L"Choose your Halo 3: ODST Disc 2 disc image (.iso)", path)) return;
+    if (is_stfs_file(path)) {
+        open_marketplace_dlc(hwnd);
+        return;
+    }
     wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
     g_ui.odst_only_job = 1;
     start_setup_worker();
@@ -2383,33 +2413,76 @@ game_path_error:
 
 #include "launcher_reloaded.h"
 
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdShow) {
-    (void)hPrev; (void)lpCmdLine; (void)nCmdShow;
+// Only the current library entry can open the installed desktop launcher.
+// The library cannot supply an executable path, arguments or a working folder.
+static int desktop_launcher(const wchar_t *local, wchar_t *folder, wchar_t *target) {
+    wchar_t path[PATH_CAP], marker[128];
+    if (!reloaded_play || g_cfg.skip_launcher ||
+        !join_path(folder, PATH_CAP, local, L"Programs\\Halo Reloaded\\launcher") ||
+        !join_path(path, PATH_CAP, folder, L".halo-reloaded")) return 0;
+    read_small_text_file(path, marker, 128);
+    return !wcscmp(marker, L"Halo Reloaded launcher 1") &&
+           join_path(path, PATH_CAP, folder, L".launcher-version") && file_exists(path) &&
+           join_path(target, PATH_CAP, folder, L"HaloReloaded.exe") && file_exists(target) &&
+           !rl_here(target);
+}
 
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+static int open_desktop_launcher(LPWCH environment) {
+    wchar_t local[MAX_PATH], folder[PATH_CAP], target[PATH_CAP];
+    if (!environment || !reloaded_play || IsUserAnAdmin() ||
+        FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, local)) ||
+        !desktop_launcher(local, folder, target)) return 0;
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof(si);
+    wchar_t command[PATH_CAP + 2];
+    if (!format_wide(command, PATH_CAP + 2, L"\"%ls\"", target) ||
+        !CreateProcessW(target, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT,
+                        environment, folder, &si, &pi)) {
+        launcher_error(L"Could not open Halo Reloaded. Hold Shift while opening Halo 3 for standalone setup.",
+                       L"Halo Reloaded");
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 100;
+}
+
+static int startup_options(int argc, LPWSTR *argv, int bare_entry, LPWCH environment) {
     // Easy Setup passes the mode first. Initialization errors must be windowless too.
     prepare_only = argc > 1 && _wcsicmp(argv[1], L"--prepare") == 0;
-    int reloaded = argc == 1 && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) ? reloaded_default_play() : 0;
+    int reloaded = bare_entry ? reloaded_default_play() : 0;
     if (reloaded < 0) {
-        LocalFree(argv);
         launcher_error(L"Open Halo Reloaded to select a profile and finish setting up Halo 3.", L"Halo Reloaded");
         return 78;
     }
     reloaded_play = reloaded;
     direct_play = reloaded_play || (argc > 1 && _wcsicmp(argv[1], L"--play") == 0);
     if (!init_defaults()) {
-        LocalFree(argv);
         launcher_error(L"The installation path or a Halo 3 environment path is too long.", L"Halo 3 - Path Error");
         return 1;
     }
 
     int pr = parse_args(argc, argv);
+    if (pr != 0) return pr;
+    load_launcher_prefs();
+    return open_desktop_launcher(environment);
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdShow) {
+    (void)hPrev; (void)lpCmdLine; (void)nCmdShow;
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int bare_entry = argc == 1 && !(GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    // Hand off the original environment, before resolving game-only paths
+    // and the active player. Halo Reloaded starts the game with explicit --play.
+    LPWCH environment = bare_entry ? GetEnvironmentStringsW() : NULL;
+    int pr = startup_options(argc, argv, bare_entry, environment);
+    if (environment) FreeEnvironmentStringsW(environment);
     if (argv) LocalFree(argv);
     if (pr == 100) return 0;
     if (pr != 0) return pr;
-
-    load_launcher_prefs();
     saves_at_start();
     if (prepare_only) {
         InitializeCriticalSection(&g_ui.lock);

@@ -45,7 +45,10 @@ Choose **Menu → Profiles → Repair profile** and select your gamertag. Halo R
 3. **Open `Halo3.exe`.**
    If Windows shows a blue "Windows protected your PC" box, click **More info → Run anyway**. This appears because the game isn't signed by a paid certificate.
 4. **Click "Add Halo 3 iso"** and choose your Halo 3 `.iso`.
-   For the extra maps, click **"Add DLC"** and choose the ODST Disc 2 `.iso`. You can do that now or any time later.
+   For the extra maps, choose **Add DLC → Choose ODST Disc 2** and select the `.iso`.
+   For individual Halo 3 Marketplace packs, choose **Add DLC → Open Marketplace DLC folder**
+   and copy the original STFS files directly into that folder. Restart the game after copying.
+   The Disc 2 indicator only tracks the ODST installation.
 5. **Wait for the one-time setup** (a few minutes), then click **Play**.
    Your gamertag is at the top left: click **Change** to pick another name. Turn on **Skip this screen** if you want the game to start straight away next time.
 
@@ -137,6 +140,14 @@ On Linux, reinstall the AppImage or Flatpak if the application itself is damaged
 **Can I play with people on other PC ports of Halo 3?** Yes. They can join Halo 3 Online by changing one setting in their game: see [halo3online.net/connect](https://halo3online.net/connect).
 
 ---
+
+## Verify a Windows download
+
+For releases with a verification report, open **Halo Reloaded → Menu → Help → About & verification**
+to check installed Halo 3 files against the local manifest. To compare against the public release,
+download `Halo3-Windows-files.sha256` from the same tag and follow the
+[verification instructions](port/build/container/VERIFICATION.md). The report lists the source
+commit, package hashes, build inventory and checks performed.
 
 ## About this project
 

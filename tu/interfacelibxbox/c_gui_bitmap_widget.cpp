@@ -53,6 +53,7 @@
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_cui_canvas.h"
 #include "game/extended_player_colors.h"
+#include "game/players.h"
 #include "game/game_globals.h"
 #include "rasterizer/rasterizer_global_definitions.h"
 #include "interface/gui_screens/start_menu/start_menu_string_ids.h"
@@ -821,14 +822,20 @@ extern "C" void c_gui_bitmap_widget_render(const s_gui_bitmap_widget_render_data
                 if (globals && globals->m_default_textures_refs.count() > 0) {
                     parameters.textures[0] = globals->get_default_texture_rasterizer_texture_ref(0);
 
-                    const unsigned long white = (render_data->flags & k_inactive_palette) ? 0xff333333 : 0xffffffff;
+                    const float brightness = (render_data->flags & k_inactive_palette) ? 0.2f : 1.0f;
                     const float top = k_retail_swatch_rows * k_extended_swatch_pitch;
-                    for (int column = 0; column < 2; ++column) {
+                    for (int column = 0; column < k_swatch_columns; ++column) {
+                        real_rgb_color rgb;
+                        player_profile_get_rgb_color(&rgb, swatch_color(k_player_black + column));
+                        rgb.red *= brightness;
+                        rgb.green *= brightness;
+                        rgb.blue *= brightness;
+                        const unsigned long swatch = real_a_rgb_color_to_pixel32(1.0f, &rgb);
                         for (int i = 0; i < 4; ++i) {
                             vertices[i].x = x + (64 * column + (i == 1 || i == 2 ? 57 : 0)) * canvas.scale * scale.i;
                             vertices[i].y = y + (top + (i >= 2 ? 28 : 0)) * canvas.scale * scale.j;
                             vertices[i].u = vertices[i].v = 0.5f;
-                            vertices[i].color = render_data->tint & (column ? white : 0xff000000);
+                            vertices[i].color = render_data->tint & swatch;
                         }
                         rasterizer_draw_dynamic_screen_quad(&parameters, vertices);
                     }

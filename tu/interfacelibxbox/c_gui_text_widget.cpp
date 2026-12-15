@@ -612,6 +612,14 @@ void c_gui_text_widget::assemble_render_data(s_gui_widget_render_data *render_da
     text_render_data->shadow_style = text->get_drop_shadow_style();
     text_render_data->color = real_a_rgb_color_to_pixel32(color.alpha, &color.rgb);
     text_render_data->shadow_color = real_a_rgb_color_to_pixel32(shadow_alpha, &shadow_color.rgb);
+#if !defined(_XBOX) || defined(__clang__)
+    // An offset black shadow doubles the strokes of black roster text.
+    if ((m_name == 668 || m_name == 0x10000 + 949 || m_name == 0x10000 + 973) &&
+        !(text_render_data->color & 0xffffff)) {
+        text_render_data->shadow_style = 0;
+        text_render_data->shadow_color = 0;
+    }
+#endif
     text = get_text_internal();
     text_render_data->wrap_horizontally = text->get_wrap_horizontally();
     text = get_text_internal();

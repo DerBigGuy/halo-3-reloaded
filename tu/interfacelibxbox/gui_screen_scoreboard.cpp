@@ -825,7 +825,7 @@ bool c_gui_screen_scoreboard::get_emblem_info_for_widget(c_gui_widget *widget, s
     long index = -1, team_color = 0;
     const long element = widget->get_element_handle();
     if (data && element >= 0 && data->get_integer_value(element, _scoreboard_column_base_color, &index) &&
-        index == k_player_white && port_config_extended_colors() &&
+        index == k_zombie && port_config_extended_colors() &&
         data->get_integer_value(element, _scoreboard_column_has_teams, &team_color) &&
         !(team_color && game_engine_has_teams())) {
         emblem_info->primary_color = emblem_info->secondary_color = emblem_info->background_color = k_player_black;

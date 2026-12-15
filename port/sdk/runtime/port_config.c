@@ -117,7 +117,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "splitscreen_symmetric_hud", "HALO3_SPLITSCREEN_SYMMETRIC_HUD", k_kind_flag, 1, 0, 0, 0, "1",
       "split-screen HUD margins: 0 (retail TV overscan) or 1 (symmetric margins in each player's view)" },
     { k_section_display, "extended_colors", "HALO3_EXTENDED_COLORS", k_kind_flag, 1, 0, 0, 0, "0",
-      "enable true black and pure white in Appearance > Colors" },
+      "enable Jet Black, Black and Zombie in Appearance > Colors" },
     { k_section_display, "field_of_view", "HALO3_FOV", k_kind_number, 1, 70, 90, 0, "70",
       "the player's field of view in degrees: 70 (Halo 3's own) to 90; the weapon in hand widens with it" },
     { k_section_display, "crosshair_position", "HALO3_CROSSHAIR_POSITION", k_kind_choice, 1, 0, 0,
@@ -141,6 +141,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "menu sounds in percent: 0 (off) to 100" },
     { k_section_audio, "voice_chat_volume", "HALO3_VOICE_CHAT_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
       "other players' voices in voice chat in percent: 0 (off) to 100" },
+    { k_section_audio, "bot_voice_feedback", "HALO3_BOT_VOICE_FEEDBACK", k_kind_flag, 1, 0, 0, 0, "0",
+      "show recognized bot voice commands on the speaker's HUD" },
     { k_section_audio, "bot_voice_commands", "HALO3_BOT_VOICE_COMMANDS", k_kind_flag, 1, 0, 0, 0, "0",
       "squad commands spoken into the microphone (\"follow me\", \"get on the gun\") steer your team's bots in team\n"
       "games you host: 1 on, 0 off. Needs the microphone, plus libvosk and a voice-model folder beside halo3.ini" },
@@ -231,6 +233,7 @@ static int exported(int setting)
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
            setting != PORT_SETTING_EXTENDED_COLORS &&
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_BOT_VOICE_FEEDBACK &&
            setting != PORT_SETTING_BOT_VOICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
@@ -1583,6 +1586,7 @@ PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
 PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
 PORT_MS_ABI int port_config_guide_shortcut(void) { return flag_now(PORT_SETTING_GUIDE_SHORTCUT, 0); }
+PORT_MS_ABI int port_config_bot_voice_feedback(void) { return flag_now(PORT_SETTING_BOT_VOICE_FEEDBACK, 0); }
 PORT_MS_ABI int port_config_bot_voice(void) { return flag_now(PORT_SETTING_BOT_VOICE, 0); }
 
 PORT_MS_ABI int port_config_vibration(void)

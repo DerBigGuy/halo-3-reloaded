@@ -1,3 +1,4 @@
+#include "game/extended_player_colors.h"
 #include "interface/user_interface_controller_globals.h"
 // interfacelibxbox/c_player_profile.obj: from the records 0x8a590 0x8a6f0 0x47c7a8 0x47c8a0 0x47c928 0x47c9b0 0x47ca38 0x47caa0 0x47cb08 0x47cb70 0x47cbd8 0x47cc40 0x47cca8 0x47cd10 0x47cd78 0x47cde0 0x47ce60 0x47ced0 0x47cf80 0x47d080 0x47d0e8 0x47d1a0 0x47d208 0x47d270 0x47d2f8 0x47d360 0x47d3c0 0x47d4e0 0x47d548 0x47d5b0 0x47d618 0x47d698 0x47d7a0 0x47d8a0 0x47d988 0x47da50 0x47db28 0x47dc18 0x47dd08 0x47dd70 0x47ddd8 0x47de40 0x47dea8 0x47df40 0x47dfe8 0x47e070 0x47e4f8 0x47e5a8 0x47e968
 // @compiler xdk6130
@@ -402,7 +403,7 @@ void c_player_profile_interface::get_player_appearance(s_player_appearance *appe
 // 0x47d4e0
 void c_player_profile_interface::set_primary_change_color(e_player_color_index value, bool dirty)
 {
-    if (value < 32) {
+    if (value < k_profile_color_limit) {
         dirty_or(dirty && value != get_primary_change_color());
         customization.primary_change_color = value;
     }
@@ -411,7 +412,7 @@ void c_player_profile_interface::set_primary_change_color(e_player_color_index v
 // 0x47d548
 void c_player_profile_interface::set_secondary_change_color(e_player_color_index value, bool dirty)
 {
-    if (value < 32) {
+    if (value < k_profile_color_limit) {
         dirty_or(dirty && value != get_secondary_change_color());
         customization.secondary_change_color = value;
     }
@@ -420,7 +421,7 @@ void c_player_profile_interface::set_secondary_change_color(e_player_color_index
 // 0x47d5b0
 void c_player_profile_interface::set_tertiary_change_color(e_player_color_index value, bool dirty)
 {
-    if (value < 32) {
+    if (value < k_profile_color_limit) {
         dirty_or(dirty && value != get_tertiary_change_color());
         customization.tertiary_change_color = value;
     }
@@ -439,9 +440,9 @@ void c_player_profile_interface::set_emblem_info(const s_emblem_info *info, bool
 {
     if (info->foreground >= 0 && info->foreground < 80 &&
         info->background >= 0 && info->background < 48 &&
-        info->primary_color >= 0 && info->primary_color < 32 &&
-        info->secondary_color >= 0 && info->secondary_color < 32 &&
-        info->background_color >= 0 && info->background_color < 32)
+        info->primary_color >= 0 && info->primary_color < k_profile_color_limit &&
+        info->secondary_color >= 0 && info->secondary_color < k_profile_color_limit &&
+        info->background_color >= 0 && info->background_color < k_profile_color_limit)
     {
         dirty_or(dirty && memcmp(info, &customization.emblem_info, sizeof(s_emblem_info)) != 0);
         customization.emblem_info = *info;

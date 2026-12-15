@@ -65,7 +65,30 @@ class DirectLaunch(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), raw)
         return output
 
+    @unittest.skipUnless(WIN and not ODST, "Windows Halo 3 desktop entry")
+    def test_desktop_launcher_route(self):
+        app = self.local / "Programs" / "Halo Reloaded" / "launcher"
+        app.mkdir(parents=True)
+        target = app / "HaloReloaded.exe"
+        target.write_bytes(b"fixture only")
+        marker = app / ".halo-reloaded"
+        marker.write_text("unrelated", encoding="utf-8")
+        (app / ".launcher-version").write_text("1.5.1", encoding="utf-8")
+        def route():
+            return self.start(RELOADED_TEST_DESKTOP="1")
+        self.assertEqual(route(), ["1", "direct"])
+        marker.write_text("Halo Reloaded launcher 1", encoding="utf-8")
+        self.assertEqual(route(), ["1", str(target)])
+        (self.data / "launcher.ini").write_text("skip_launcher=1\n")
+        self.assertEqual(route(), ["1", "direct"])
+        (self.data / "launcher.ini").write_text("skip_launcher=0\n")
+        target.unlink()
+        self.assertEqual(route(), ["1", "direct"])
+        self.install["Entry"] = str(self.local / "different.exe")
+        self.assertEqual(route(), ["0"])
+
     def test_play_and_switch(self):
+        self.assertEqual(self.start(RELOADED_TEST_PLAYER="1"), ["1", "New Pilot"])
         expected = ["1", "New Pilot", str(self.data), self.install["Disc"],
                     str(self.data / ("halo3_odst.ini" if ODST else "halo3.ini"))]
         expected += ["", str(self.local / "halo-profiles")] if ODST else [str(self.data / "launcher-dlc")]

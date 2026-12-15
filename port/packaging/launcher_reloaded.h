@@ -262,7 +262,8 @@ static int rl_apply(const reloaded_install *r, const setup_char *state, const se
     if (!rl_decode(name, gamertag_ieq(selected, "Player 1") ? "Player 1" : selected)) return -1;
     if (r->managed) {
         if (!rl_path(path, r->disc) || !rl_set(RL_ENV("DISC"), path) ||
-            !rl_set(RL_TEXT("RECOMPLAUNCHER"), RL_TEXT("1"))) return -1;
+            !rl_set(RL_TEXT("RECOMPLAUNCHER"), RL_TEXT("1")) ||
+            !rl_set(RL_TEXT("HALO_RELOADED_PLAYER"), name)) return -1;
     }
     if (r->linked) {
         if (!rl_path(data, r->data) ||

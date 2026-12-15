@@ -112,6 +112,21 @@ class DiscLocation(unittest.TestCase):
         self.assertFalse((self.disc.parent / ".halo3-disc.tmp").exists())
         self.check(self.disc, "--play")
 
+    def test_marketplace_folder(self):
+        for name, header in [("live", b"LIVE"), ("pirs", b"PIRS"), ("con-package", b"CON "), ("unknown", b"test")]:
+            (self.root / name).write_bytes(header)
+        self.check(self.disc, TEST_DLC_ROOT=str(self.user / "dlc"))
+        custom = self.base / "Custom DLC"
+        self.check(self.disc, "--dlc", str(custom), TEST_DLC_ROOT=str(custom))
+        self.check(self.disc, RECOMPLAUNCHER_DATA=str(custom), TEST_DLC_ROOT=str(custom / "dlc"))
+        (self.root / "portable.txt").touch()
+        self.check(self.disc, TEST_DLC_ROOT=str(self.disc.parent / "dlc"))
+        self.assertFalse(custom.exists())
+        (custom / "odst_mythic").mkdir(parents=True)
+        for name in ("midship.map", "armory.map", "sandbox.map"):
+            (custom / "odst_mythic" / name).touch()
+        self.check(self.disc, HALO3_DLC=str(custom), TEST_DLC_ROOT=str(custom), TEST_DISC_TWO="1")
+
     def test_overrides_and_portable(self):
         for name in ("HALO3_DATA", "RECOMPLAUNCHER_DATA"):
             custom = self.base / name

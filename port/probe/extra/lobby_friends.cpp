@@ -792,13 +792,14 @@ void lay_out(const s_templates &t, const float last_plate[4], const rectangle2d 
         move(e, 0.0f, dy);
         float name[4];
         bounds_of(*e, name);
-        // A white plate needs dark type even if the template came from a different player.
-        // Conversely, avoid copying that dark type onto a friend's darker plate.
-        unsigned long ink = 0;
-        if (plate_tint == 0xffffffff)
-            ink = 0xff000000;
-        else if (plate_tint == 0xff000000 || !(e->text.color & 0xffffff))
-            ink = 0xffffffff;
+        // A friend's plate can differ from the local row used as the template.
+        const unsigned long brightness = 299 * ((plate_tint >> 16) & 255) +
+            587 * ((plate_tint >> 8) & 255) + 114 * (plate_tint & 255);
+        const unsigned long ink = brightness >= 160000 ? 0xff000000 : 0xffffffff;
+        if (ink == 0xff000000) {
+            e->text.shadow_style = 0;
+            e->text.shadow_color = 0;
+        }
         set_text(e, f->gamertag, name[0], name[1], name[2], name[3], e->text.justification, ink);
         // under it: what they are doing, and Invite or their match's clock
         const bool in_match = f->state == PORT_LIVE_IN_MATCH || f->match_seconds >= 0;

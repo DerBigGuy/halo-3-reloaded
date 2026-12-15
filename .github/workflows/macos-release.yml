@@ -1,14 +1,12 @@
 name: macOS release
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       game_tag:
         description: Game tag to test or publish, for example v1.0.0-beta.1
         type: string
       publish:
-        description: Sign, notarize and attach the two Mac game images
+        description: Sign, notarize and attach both Mac images to an existing draft
         type: boolean
         default: false
 
@@ -16,25 +14,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ github.event.release.tag_name || inputs.game_tag || github.ref }}
+  group: macos-${{ inputs.game_tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
   mac:
-    if: >-
-      github.repository == 'madebyjordan/halo-3-reloaded' &&
-      (github.event_name == 'workflow_dispatch' ||
-        (startsWith(github.event.release.tag_name, 'v') &&
-         !contains(github.event.release.assets.*.name, 'Halo3-macos-arm64.dmg') &&
-         !contains(github.event.release.assets.*.name, 'Halo3-macos-x86_64.dmg')))
+    if: github.repository == 'madebyjordan/halo-3-reloaded'
     runs-on: macos-26
     timeout-minutes: 330
     outputs:
       distribute: ${{ steps.release.outputs.publish }}
-    environment: ${{ (github.event_name == 'release' || inputs.publish) && 'macos-release' || 'macos-test' }}
+    environment: ${{ inputs.publish && 'macos-release' || 'macos-test' }}
     env:
-      GAME_TAG: ${{ github.event.release.tag_name || inputs.game_tag }}
-      REQUEST_UPLOAD: ${{ github.event_name == 'release' || inputs.publish }}
+      GAME_TAG: ${{ inputs.game_tag }}
+      REQUEST_UPLOAD: ${{ inputs.publish }}
     steps:
       - name: Check out the game revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -104,7 +97,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          GAME_TAG: ${{ github.event.release.tag_name || inputs.game_tag }}
+          GAME_TAG: ${{ inputs.game_tag }}
         run: |
           set -euo pipefail
           for image in Halo3-macos-{arm64,x86_64}.dmg; do
@@ -113,6 +106,6 @@ jobs:
             test "$(cat "$image.sha256")" = "$hash  $image"
           done
           test "$(gh release view "$GAME_TAG" --json tagName,isDraft,isImmutable,isPrerelease --jq '
-            select((.isDraft or .isImmutable) | not) |
+            select(.isDraft and (.isImmutable | not)) |
             select(.isPrerelease == (.tagName | contains("-beta."))) | .tagName')" = "$GAME_TAG"
           gh release upload "$GAME_TAG" Halo3-macos-{arm64,x86_64}.dmg{,.sha256}

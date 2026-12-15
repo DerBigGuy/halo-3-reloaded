@@ -61,6 +61,7 @@ enum port_setting {
     PORT_SETTING_VOLUME_EFFECTS, // [audio]  effects_volume HALO3_EFFECTS_VOLUME 0 .. 100                         (live)
     PORT_SETTING_VOLUME_INTERFACE, // [audio] interface_volume HALO3_INTERFACE_VOLUME 0 .. 100                    (live)
     PORT_SETTING_VOLUME_VOICE_CHAT, // [audio] voice_chat_volume HALO3_VOICE_CHAT_VOLUME 0 .. 100                 (live)
+    PORT_SETTING_BOT_VOICE_FEEDBACK,
     PORT_SETTING_BOT_VOICE,     // [audio]   bot_voice_commands HALO3_BOT_VOICE_COMMANDS 0 | 1 (squad commands to bots) (live)
     PORT_SETTING_LAN,           // [network] lan            HALO3_LAN            1 | 0
     PORT_SETTING_LAN_PORT,      // [network] lan_port       HALO3_LAN_PORT       1..65535
@@ -185,6 +186,7 @@ PORT_MS_ABI void port_config_set_custom_bots(int count);
 PORT_MS_ABI int port_config_bot_telemetry(void); // 0 off (default), 1 summary, 2 full recording
 // [audio] bot_voice_commands: 1 when the host's bots take spoken squad commands from the microphone (default 0).
 PORT_MS_ABI int port_config_bot_voice(void);
+PORT_MS_ABI int port_config_bot_voice_feedback(void);
 PORT_MS_ABI int port_config_upnp(void);        // 1: forward the Live UDP port on the router (UPnP / NAT-PMP), 0 off
 PORT_MS_ABI int port_config_lobby_friends(void); // 1: the lobbies show the friends online under the roster, 0 off
 // [audio] microphone: "off", "default", or a host capture device ID (live). Returns its length.

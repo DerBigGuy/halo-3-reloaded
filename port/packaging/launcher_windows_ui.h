@@ -409,8 +409,8 @@ static void ui_layout(void) {
     }
 
     const wchar_t *dlc_hint = g_ui.dlc_loaded
-        ? L"The extra maps are installed. Choose the Halo 3: ODST Disc 2 .iso again to replace them."
-        : L"Optional. The Halo 3: ODST Disc 2 .iso adds 13 more multiplayer maps, which many online playlists use.";
+        ? L"ODST Disc 2 maps installed. Replace them or open the Marketplace map pack folder."
+        : L"Choose the ODST Disc 2 .iso for 13 multiplayer maps or open the Marketplace map pack folder.";
     Widget links[5];
     int count = 0;
     if (screen == SCREEN_NOTES) {
@@ -419,7 +419,7 @@ static void ui_layout(void) {
         add_widget(IDC_BTN_PLAY, WIDGET_CARD, 510, 309, 770, 411, L"Play", NULL)->primary = 1;
 
         // What has been added, in the tab of the frame's bottom line. The DLC is added, or added again, from here.
-        const wchar_t *dlc = g_ui.dlc_loaded ? L"DLC added" : L"Add DLC";
+        const wchar_t *dlc = g_ui.dlc_loaded ? L"Disc 2 added" : L"Add DLC";
         const double tick_w = 21, gap = 28, y = 648;
         double game_w = text_width(g_ui.font_small, L"Game added") + tick_w;
         double dlc_w = text_width(g_ui.font_small, dlc) + (g_ui.dlc_loaded ? tick_w : 0);
@@ -440,7 +440,7 @@ static void ui_layout(void) {
     } else {
         add_widget(IDC_BTN_ISO, WIDGET_CARD, 368, 258, 608, 436, L"Add Halo 3 iso",
                    L"Choose the .iso file of your Halo 3 disc. You can also drop it on this window, or a folder with the disc's files.");
-        add_widget(IDC_BTN_ODST, WIDGET_CARD, 672, 258, 912, 436, g_ui.dlc_loaded ? L"DLC added" : L"Add DLC", dlc_hint)->done =
+        add_widget(IDC_BTN_ODST, WIDGET_CARD, 672, 258, 912, 436, g_ui.dlc_loaded ? L"Disc 2 added" : L"Add DLC", dlc_hint)->done =
             g_ui.dlc_loaded;
         if (g_ui.can_finish)
             links[count++] = (Widget){ IDC_BTN_REBUILD, WIDGET_LINK, 0, 0, 0, 0, L"Finish setting up",
@@ -911,6 +911,20 @@ static void show_version_menu(HWND hwnd) {
     DestroyMenu(menu);
 }
 
+static void show_dlc_menu(HWND hwnd) {
+    const Widget *box = find_widget(IDC_BTN_ODST);
+    HMENU menu = box ? CreatePopupMenu() : NULL;
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Choose ODST Disc 2 (.iso)...");
+    AppendMenuW(menu, MF_STRING, 2, L"Open Marketplace DLC folder...");
+    POINT at = { ui_px(box->x0), ui_px(box->y1) + 2 };
+    ClientToScreen(hwnd, &at);
+    int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, NULL);
+    DestroyMenu(menu);
+    if (choice == 1) pick_odst_dlc_file(hwnd);
+    if (choice == 2) open_marketplace_dlc(hwnd);
+}
+
 // Another version was chosen in the Version box. This copy follows it from now on, and what it has that this
 // copy does not (the newest beta build, or the release) is looked for and installed straight away.
 static void choose_version(int beta) {
@@ -1057,6 +1071,10 @@ static void accept_media(const wchar_t *path) {
             return;
         }
     } else if (file_exists(path)) {
+        if (is_stfs_file(path)) {
+            open_marketplace_dlc(g_ui.hwnd);
+            return;
+        }
         if (is_odst_dlc_iso(path)) {
             wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
             g_ui.odst_only_job = 1;
@@ -1323,7 +1341,7 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         case IDC_BTN_ODST:
-            pick_odst_dlc_file(hwnd);
+            show_dlc_menu(hwnd);
             return 0;
         case IDC_BTN_REPAIR:
             end_name_edit(0);

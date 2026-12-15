@@ -1,3 +1,4 @@
+#include "game/extended_player_colors.h"
 // interfacelibxbox/c_player_profile_storage.obj: from the records 0x4a4988 0x4a4998 0x4a4a20 0x4a4c80 0x4a4da0 0x4a4e68 0x4a4e78 0x4a4ef0 0x4a4f20 0x4a5018 0x4a5158 0x4a52a8 0x4a55f8 0x4a57b8 0x4a5ce0
 // @compiler xdk6130
 // @flags /TP /O2 /Oc
@@ -693,22 +694,39 @@ void initialize_interface_with_xenon_global_gamercard_settings(const s_storage_b
     }
     profile->set_controller_crouch_lock_enabled(block->controller_crouch_lock_enabled, false);
     long primary_change_color = block->primary_change_color;
-    if (primary_change_color >= 0 && primary_change_color < 32) {
+#if !defined(_XBOX) || defined(__clang__)
+    if (primary_change_color == k_old_white) primary_change_color = 2;
+#endif
+    if (primary_change_color >= 0 && primary_change_color < k_profile_color_limit) {
         profile->dirty_or_from_gamercard(false);
         profile->customization.primary_change_color = (e_player_color_index)primary_change_color;
     }
     long secondary_change_color = block->secondary_change_color;
-    if (secondary_change_color >= 0 && secondary_change_color < 32) {
+#if !defined(_XBOX) || defined(__clang__)
+    if (secondary_change_color == k_old_white) secondary_change_color = 2;
+#endif
+    if (secondary_change_color >= 0 && secondary_change_color < k_profile_color_limit) {
         profile->dirty_or_from_gamercard(false);
         profile->customization.secondary_change_color = (e_player_color_index)secondary_change_color;
     }
     long tertiary_change_color = block->tertiary_change_color;
-    if (tertiary_change_color >= 0 && tertiary_change_color < 32) {
+#if !defined(_XBOX) || defined(__clang__)
+    if (tertiary_change_color == k_old_white) tertiary_change_color = 2;
+#endif
+    if (tertiary_change_color >= 0 && tertiary_change_color < k_profile_color_limit) {
         profile->dirty_or_from_gamercard(false);
         profile->customization.tertiary_change_color = (e_player_color_index)tertiary_change_color;
     }
     profile->set_player_model_choice_inline((e_player_model_choice)block->player_model_choice, false);
+#if !defined(_XBOX) || defined(__clang__)
+    s_emblem_info emblem = block->emblem_info;
+    if (emblem.primary_color == k_old_white) emblem.primary_color = 2;
+    if (emblem.secondary_color == k_old_white) emblem.secondary_color = 2;
+    if (emblem.background_color == k_old_white) emblem.background_color = 2;
+    profile->set_emblem_info(&emblem, false);
+#else
     profile->set_emblem_info(&block->emblem_info, false);
+#endif
     profile->set_desired_service_tag(block->desired_service_tag, false);
     profile->set_service_tag_validated(block->service_tag_validated, false);
     bool service_tag_was_randomly_generated = block->service_tag_was_randomly_generated;

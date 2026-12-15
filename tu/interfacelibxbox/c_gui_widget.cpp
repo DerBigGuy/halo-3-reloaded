@@ -705,7 +705,7 @@ void c_gui_widget::create_and_add_child_list_item_widgets(const s_tag_block *lis
 #if !defined(_XBOX) || defined(__clang__)
         long count = list_items_block->count;
         const s_list_item_widget_block *items = (const s_list_item_widget_block *)list_items_block->address;
-        // Grid navigation requires complete rows. The datasource leaves the last cell empty.
+        // Grid navigation requires complete rows.
         if (count == k_retail_swatch_rows * k_swatch_columns && items[0].core.name == _start_menu_string_color_swatch_focus &&
             get_type() == _gui_list_widget && ((c_gui_list_widget *)this)->m_definition.rows == k_retail_swatch_rows &&
             port_config_extended_colors()) {

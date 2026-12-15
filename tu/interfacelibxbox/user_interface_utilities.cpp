@@ -1,5 +1,6 @@
 // interfacelibxbox/user_interface_utilities.obj: from the records 0x1e92b0 0x4835a0 0x483608 0x483698 0x4838c0 0x483a10 0x483c40 0x483d68 0x483e80 0x483fa8 0x484068 0x484158 0x484240 0x4842c0 0x484370 0x484520 0x4845f0 0x484760 0x484b50 0x484c40 0x484c80 0x484cc0 0x484d20 0x4dfa10 0x4e3bc8 0x4e3cb8
 #include "game/extended_player_colors.h"
+#include "game/players.h"
 #include <stdio.h>
 #include <wchar.h>
 #include "cseries/crt_xdk.h"
@@ -174,11 +175,15 @@ real_argb_color *get_tint_color(int tint_type, int color_index, real_argb_color 
     const real_argb_color &default_color = global_real_argb_colors[_real_argb_white];
     *color = default_color;
 #if !defined(_XBOX) || defined(__clang__)
+    if ((tint_type == 0 || tint_type == 2) && color_index == k_old_white) color_index = 2;
     // Player text and plate backgrounds have separate tints. Keep team tints untouched.
     if ((tint_type == 0 || tint_type == 2) && extended_player_color(color_index)) {
         const bool text = tint_type == 0;
-        const bool white = text ? color_index == k_player_black : color_index == k_player_white;
-        color->rgb.red = color->rgb.green = color->rgb.blue = white ? 1.0f : 0.0f;
+        if (text) {
+            color->rgb.red = color->rgb.green = color->rgb.blue = color_index == k_zombie ? 0.0f : 1.0f;
+        } else {
+            player_profile_get_rgb_color(&color->rgb, color_index);
+        }
         return color;
     }
 #endif

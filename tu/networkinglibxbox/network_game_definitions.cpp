@@ -1,3 +1,4 @@
+#include "game/extended_player_colors.h"
 #include "networking/logic/network_search_types.h"
 // networkinglibxbox/network_game_definitions.obj: from the records 0x221648 0x247448 0x3c71b0 0x3c7550 0x3c7db0 0x3c82d0 0x3c83c0 0x3c8438 0x3c84d8 0x3c8568 0x3c8638 0x3c8850 0x3c8c80 0x3c8da8 0x3c9048 0x3c9170 0x3c9288 0x3c93f8 0x3c94d8
 // @flags /TP /O2 /Oc
@@ -341,6 +342,17 @@ void matchmaking_calculate_best_possible_host(
 
 void player_appearance_encode(c_bitstream *packet, const s_player_appearance *appearance, e_player_configuration_encoding_type encoding_type)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // No palette capability bit exists in the retail packet. Keep transmitted
+    // IDs readable by legacy peers without rewriting the local profile.
+    s_player_appearance wire = *appearance;
+    for (int i = 0; i < 3; ++i)
+        wire.change_colors[i] = (signed char)compatible_color(wire.change_colors[i]);
+    wire.emblem_primary_color = (signed char)compatible_color(wire.emblem_primary_color);
+    wire.emblem_secondary_color = (signed char)compatible_color(wire.emblem_secondary_color);
+    wire.emblem_background_color = (signed char)compatible_color(wire.emblem_background_color);
+    appearance = &wire;
+#endif
     packet->write_bool("appearance-flags", (appearance->flags & 1) != 0);
     packet->write_integer("primary-color", appearance->change_colors[0] + 1, 6);
     packet->write_integer("secondary-color", appearance->change_colors[1] + 1, 6);

@@ -11,7 +11,7 @@ target=$1 build=$(cd "$2" && pwd) retail=$3 arch=${4:-i686}
 port=$(cd "$(dirname "$0")/.." && pwd)
 out=$build/stage1
 mkdir -p "$out"
-if [ ! -f "$retail" ]; then
+if [[ ${HALO3_OBJECT_LIST_ONLY:-0} != 1 && ! -f "$retail" ]]; then
   echo "link-stage1: no retail image at $retail (configure with -DHALO3_RETAIL_PE=...): data stubs cannot be poisoned" >&2
   exit 1
 fi
@@ -60,6 +60,12 @@ if [ -s "$out/objects.txt" ] && grep -q 'LLVM.*bitcode' < <(file -f "$out/object
   has_bitcode=1
 fi
 
+# The x64 release probes do their own final link from the original object list.
+# No intermediate executable, generated stubs or retail data are used by that link.
+if [[ ${HALO3_OBJECT_LIST_ONLY:-0} == 1 ]]; then
+  [[ $arch == x86_64 && -s "$out/objects.txt" ]] || exit 1
+  if [[ $target == windows || $has_bitcode == 1 ]]; then exit 0; fi
+fi
 case $target in
 windows)
   lto_flags=()
@@ -168,6 +174,9 @@ linux)
 *)
   echo "link-stage1: unknown target $target" >&2; exit 2 ;;
 esac
+
+# Non-LTO Linux probes also need the renamed ELF object list above.
+if [[ ${HALO3_OBJECT_LIST_ONLY:-0} == 1 ]]; then exit 0; fi
 
 # 1. Trial link.
 link "$out/trial" "${trial_flags[@]}" > "$out/trial.log" 2>&1 || true

@@ -334,6 +334,9 @@ void c_gui_roster_list_widget::update_render_state(unsigned long current_millise
             tint_widget_to_change_color(name_text, color, team_game);
 #if !defined(_XBOX) || defined(__clang__)
             if (!team_game && extended_player_color(color)) {
+                // Both name layers are visible during a focus transition.
+                c_gui_widget *focused = list_item->get_child_widget(_gui_text_widget, 0x10000 + 949);
+                tint_widget_to_change_color(focused, color, false);
                 c_gui_widget *status = list_item->get_child_widget(_gui_bitmap_widget, 0x10000 + 11);
                 if (status) {
                     real_argb_color ink;

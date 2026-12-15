@@ -40,10 +40,23 @@ int main(int argc, char **argv) {
     int result = reloaded_default_play();
     printf("%d\n", result);
     if (result != 1) return 0;
+    if (getenv("RELOADED_TEST_PLAYER")) {
+        variable(RL_TEXT("HALO_RELOADED_PLAYER"));
+        return 0;
+    }
     direct_play = 1;
     assert(init_defaults());
     assert(!parse_args(argc, argv));
     load_launcher_prefs();
+#if defined(_WIN32) && !defined(RELOADED_ODST)
+    if (getenv("RELOADED_TEST_DESKTOP")) {
+        wchar_t local[PATH_CAP], state[PATH_CAP], folder[PATH_CAP], target[PATH_CAP];
+        assert(rl_home(local, state));
+        reloaded_play = result;
+        field(desktop_launcher(local, folder, target) ? target : L"direct");
+        return 0;
+    }
+#endif
     puts(g_cfg.profile_name);
     field(g_cfg.data_dir);
     field(g_cfg.disc_path);

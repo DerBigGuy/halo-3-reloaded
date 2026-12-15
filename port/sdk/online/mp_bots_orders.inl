@@ -612,11 +612,21 @@ static void bot_orders_command(long now_tick, int issuer, const port_bot_command
     }
 }
 
-static void bot_orders_hear(long now_tick, int issuer, const char *text, const char *source)
+static void bot_orders_hear(long now_tick, int issuer, const char *text, const char *source, bool spoken = false)
 {
     port_bot_command c;
     if (!port_bot_command_parse(text, &c))
         return;
+    if (spoken && port_config_bot_voice_feedback()) {
+        const int user = order_local_user(issuer);
+        if (user >= 0 && chud_persistent_user_data()) {
+            wchar_t heard[96] = {};
+            int length = 0;
+            order_wide_append(heard, 96, &length, "Heard: ");
+            order_wide_append(heard, 96, &length, text);
+            chud_persistent_user_data()[user].m_messaging_manager.post(heard, _chud_message_context_self);
+        }
+    }
     if (bot_log_enabled()) {
         char line[256];
         csnzprintf(line, sizeof(line), "mp-bots: order \"%s\" (%s%s) from player %d, by %s\n", text,
@@ -709,7 +719,7 @@ static void bot_orders_tick(long now_tick)
         bot_voice_listen();
         char text[160];
         while (bot_voice_take(text, sizeof(text)))
-            bot_orders_hear(now_tick, speaker, text, "voice");
+            bot_orders_hear(now_tick, speaker, text, "voice", true);
     }
 }
 

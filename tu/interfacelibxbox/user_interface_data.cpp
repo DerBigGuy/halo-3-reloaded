@@ -295,7 +295,7 @@ long c_gui_tag_datasource::get_current_item_count_internal()
         result = definition->elements.count();
 #if !defined(_XBOX) || defined(__clang__)
     if (get_name() == 0x10009 && result == k_player_black && port_config_extended_colors())
-        return k_player_white + 1;
+        return k_swatch_count;
 #endif
     return result;
 }
@@ -363,8 +363,8 @@ bool c_gui_tag_datasource::get_element(long element_handle, void *element, long 
 bool c_gui_tag_datasource::get_integer_value(long element_handle, long value_name, long *value)
 {
 #if !defined(_XBOX) || defined(__clang__)
-    if (get_name() == 0x10009 && value_name == 0x1000a && extended_player_color(element_handle)) {
-        *value = element_handle;
+    if (get_name() == 0x10009 && value_name == 0x1000a && extended_player_color(swatch_color(element_handle))) {
+        *value = swatch_color(element_handle);
         return true;
     }
 #endif

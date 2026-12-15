@@ -917,6 +917,12 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
     pthread_mutex_unlock(&g_ui.lock);
 
     if (g_ui.cancel_requested) return -2;
+    if (waited == pid && WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        snprintf(last_err, last_err_cap, "Setup helper stopped by signal %d. See setup.log for details.", sig);
+        if (log_file) fprintf(log_file, "\n%s\n", last_err);
+        return 128 + sig;
+    }
     if (waited == pid && WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
 }
@@ -1293,6 +1299,8 @@ static void *setup_worker_proc(void *arg) {
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || shader_pack_abi(output->tmp) != target_abi) {
+            if (rc != 0 && (!last_err[0] || strstr(last_err, "shaderpack --xenos: read ") == last_err))
+                snprintf(last_err, sizeof(last_err), "Shader compiler exited with code %d. See setup.log for details.", rc);
             ui_set_status(0, 1, "Shader Compilation Failed",
                           rc != 0 && last_err[0] ? last_err : "The helper did not produce a valid ABI 5 shader pack. See setup.log for details.");
             goto finish;

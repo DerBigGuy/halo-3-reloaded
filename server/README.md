@@ -109,6 +109,11 @@ Each playlist counts connected players in its sessions, including the host once.
 The storage manifest omits this file so a cached sample cannot override the current numbers. Clients can cache a
 response for 30 seconds. Deploy the updated server for the new numbers to appear in the game.
 
+Run `node server/deploy/check-population.js` on the server from a source checkout to compare
+the local API and title storage. To test a remote deployment, pass the API origin and storage
+origin as arguments, for example `https://example.org http://example.org:8000`. This read-only
+check rejects the legacy 32-player sample even when the live total happens to be 32.
+
 ## Halo 3: ODST
 
 Halo 3: ODST (Campaign disc, title `4D530877`) uses the same server: any ODST port, Summer's (summers-aaron/halo-3-odst)
