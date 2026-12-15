@@ -29,13 +29,6 @@ int PORT_MS_ABI RtlFreeHeap(void *heap, unsigned int flags, void *memory)
     free(memory);
     return 1;
 }
-void XeCryptSha(const void *a, unsigned int b, const void *c, unsigned int d,
-    const void *e, unsigned int f, unsigned char *g, unsigned int h)
-{
-    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
-    abort(); // no package extraction
-}
-
 static unsigned char raw[PORT_FORGE_MAX_SIZE], scratch[PORT_FORGE_MAX_SIZE];
 static unsigned char native[PORT_FORGE_NATIVE_SIZE], copy[PORT_FORGE_NATIVE_SIZE];
 static unsigned char metadata[PORT_FORGE_METADATA_SIZE];

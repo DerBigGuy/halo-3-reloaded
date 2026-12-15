@@ -3,7 +3,7 @@
 ## Xbox 360 Forge maps
 
 1. Install the original multiplayer level and any DLC it requires. A Forge variant stores changes to that level.
-2. With the game closed, put a copy of the plain `.blf` file directly in the `forge` folder below. Create the folder if needed.
+2. With the game closed, put a copy of the original Xbox 360 `usermap…` file or a plain `.blf` directly in the `forge` folder below. Create the folder if needed.
 3. Start Halo 3, sign in to a local profile and choose the map variant in **Forge** or **Custom Games**. Look for the title saved inside the file. The filename can be different.
 
 | Installation | Shared Forge folder |
@@ -18,11 +18,15 @@
 
 On Linux, substitute your `XDG_DATA_HOME` for `~/.local/share` if configured. A linked installation may use its original data directory.
 
+**Automatic extraction.** Leave the Xbox save filename as it is. The game checks the shared `forge` folder for Halo 3 saved-game packages (CON, LIVE or PIRS) and extracts a valid `sandbox.map` as `<original filename>.blf` beside the package. This also works if you already renamed the package to end in `.blf`. Unzip ZIP archives first.
+
+The game keeps the original package and never replaces an existing extracted file. After import you can move the package out of `forge` for safekeeping. Do this before deleting the extracted map, or the game will import it again. To import a different package with the same name, give the new package a unique filename.
+
 **Sharing a map.** Use **Save As** in Forge. New saves go into `content/<profile XUID>/4D5307E6/00000001/forge/` under the same Halo 3 data directory. Sort by modification time to find the new `usermap….blf`. Send that single file. You can give a copy a descriptive filename. For a private import, put the copy directly in that profile's `forge` folder.
 
 **Keeping originals.** The top-level `forge` folder is shared by local profiles. Overwriting, renaming or deleting a shared map in the game affects that file. Keep a separate original and use **Save As** for edits. Existing PC saves in `usermap…/sandbox.map` remain readable. Use **Save As** to export one.
 
-**File format.** Use a raw Xbox 360 Halo 3 BLF beginning with `_blf` and containing `chdr`, uncompressed [`mapv` version 12.1](https://github.com/Blam-Network/blf/blob/main/blf_lib/src/blf/chunks/halo3/v12070_08_09_05_2031_halo3_ship/s_blf_chunk_map_variant.rs) and `_eof`. New files are big-endian and end at `_eof` (57,833 bytes). The reader also accepts zero-padded Xbox saves up to 61,440 bytes. For an Xbox storage package, extract the raw `sandbox.map` payload first and give that payload a `.blf` extension. Changing the extension of a CON, LIVE, PIRS or ZIP file alone won't work. Packed `mvar` network files and MCC variants are outside this format.
+**File format.** Use a raw Xbox 360 Halo 3 BLF beginning with `_blf` and containing `chdr`, uncompressed [`mapv` version 12.1](https://github.com/Blam-Network/blf/blob/main/blf_lib/src/blf/chunks/halo3/v12070_08_09_05_2031_halo3_ship/s_blf_chunk_map_variant.rs) and `_eof`. New files are big-endian and end at `_eof` (57,833 bytes). The reader also accepts zero-padded Xbox saves up to 61,440 bytes. Packed `mvar` network files and MCC variants are outside this format.
 
 The **Modded Maps** setting applies to the level cache files described below. Leave it off for ordinary Forge variants.
 
@@ -86,7 +90,7 @@ For a bug report, include the build, OS, editor version, original level, replace
 
 ## Contributor checks
 
-Run `python port/tools/tests/forge_maps.py` with Clang available. You can pass additional paths to loose Xbox Forge BLFs. The test uses temporary data directories and checks byte-for-byte conversion, discovery, saving, metadata edits, invalid inputs and legacy PC imports. The [Xbox Chaos custom games archive](https://xboxchaos.haloman30.com/topic/4365-old-custom-games-wdownload-links/index.html) lists **Jenga Tower X** on Standoff, an example used for compatibility testing. Keep downloaded files outside source control.
+Run `python port/tools/tests/forge_maps.py` with Clang available. You can pass additional paths to loose Xbox Forge BLFs. The test uses temporary data directories and checks automatic Xbox package extraction, byte-for-byte conversion, discovery, saving, metadata edits, invalid inputs and legacy PC imports. The [Xbox Chaos custom games archive](https://xboxchaos.haloman30.com/topic/4365-old-custom-games-wdownload-links/index.html) lists **Jenga Tower X** on Standoff, an example used for compatibility testing. Keep downloaded files outside source control.
 
 On a machine suitable for gameplay testing, open a Forge variant on its base map, move an object, use **Save As**, restart and load the saved copy in both Forge and Custom Games. Verify that the change persisted and that the original remains available.
 

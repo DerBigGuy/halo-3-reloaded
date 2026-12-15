@@ -1005,6 +1005,57 @@ static port_list_item *port_list_add(port_listing *listing, const char *name, in
     return item;
 }
 
+// Under the content lock. Keep the reader separate from the potentially long
+// DLC install, and only ever extract the root sandbox.map to a sibling BLF.
+static void port_import_usermap(void *file, unsigned long long size, const char *target)
+{
+    static port_stfs package;
+    static unsigned char map[PORT_FORGE_MAX_SIZE];
+    if (port_stfs_open(&package, port_install_read, file, size, 1) != PORT_ERROR_SUCCESS ||
+        package.summary.title_id != 0x4d5307e6 || package.summary.content_type != 1)
+        return;
+    const long index = port_stfs_find(&package, "sandbox.map");
+    if (index < 0)
+        return;
+    const unsigned long bytes = package.entries[index].size;
+    unsigned int done;
+    if (bytes < PORT_FORGE_FILE_SIZE || bytes > sizeof(map) ||
+        port_stfs_read(&package, index, 0, map, bytes, &done) != PORT_ERROR_SUCCESS || done != bytes ||
+        !port_forge_blf_decode(map, done) || !port_forge_blf_encode(map, done))
+        return;
+    // A concurrent import or a player's edited copy always wins.
+    (void)port_host_create_file_atomic(target, map, done);
+}
+
+static int port_scan_usermap(void *context, const char *entry, int is_directory)
+{
+    const char *directory = (const char *)context;
+    char path[PORT_STORAGE_PATH], target[PORT_STORAGE_PATH];
+    if (is_directory || entry[0] == '.' || port_length(entry) + sizeof(".blf") > PORT_CONTENT_HOST_ENTRY ||
+        !port_join(path, directory, entry))
+        return 1;
+    void *file;
+    unsigned long long size;
+    if (port_host_open_read(path, &file, &size) != PORT_ERROR_SUCCESS)
+        return 1;
+    // A packaged map needs at least 15 data blocks plus its directory and hashes.
+    // Check size before the extension: users may already have renamed a container.
+    port_size length = port_length(path);
+    if (size > PORT_FORGE_MAX_SIZE && length + sizeof(".blf") <= sizeof(target)) {
+        __builtin_memcpy(target, path, length);
+        __builtin_memcpy(target + length, ".blf", sizeof(".blf"));
+        void *existing;
+        unsigned long long ignored;
+        const port_dword result = port_host_open_read(target, &existing, &ignored);
+        if (result == PORT_ERROR_SUCCESS)
+            port_host_close(existing, 0);
+        else if (result == PORT_ERROR_FILE_NOT_FOUND)
+            port_import_usermap(file, size, target);
+    }
+    port_host_close(file, 0);
+    return 1;
+}
+
 // The catalogue is paged. Read only the prefix during enumeration, then
 // validate the complete file when the player selects it.
 static int port_list_forge(void *context, const char *entry, int is_directory)
@@ -1089,6 +1140,8 @@ static port_dword port_list_sources(unsigned long long owner, port_dword title_i
         if (port_storage_data_file("forge", listing->drop_directory)) {
             (void)port_host_make_directories(listing->drop_directory);
             listing->dropped = 1;
+            // Enumerate again after import so new files appear on the very first page.
+            (void)port_host_list_directory(listing->drop_directory, port_scan_usermap, listing->drop_directory);
             (void)port_host_list_directory(listing->drop_directory, port_list_forge, listing);
         }
     }
