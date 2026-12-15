@@ -1519,11 +1519,12 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             goto staging_failed;
         }
         if (!remove_setup_file(pack_manifest)) goto staging_failed;
-        const wchar_t *argv[17] = { shaderpack, L"--xenos", L"--xenos-abi", abi, L"--all", L"--progress",
-                                 L"--maps-dir", maps, L"--executable", pe, L"--out", output->tmp, L"-j", jobs };
+        // Setup must work independently of any spirv-opt installed on PATH.
+        const wchar_t *argv[18] = { shaderpack, L"--xenos", L"--xenos-abi", abi, L"--all", L"--progress",
+                                 L"--maps-dir", maps, L"--executable", pe, L"--out", output->tmp, L"-j", jobs, L"--no-opt" };
         if (dir_exists(dlc_root)) {
-            argv[14] = L"--dlc-dir";
-            argv[15] = dlc_root;
+            argv[15] = L"--dlc-dir";
+            argv[16] = dlc_root;
         }
         const wchar_t *label = L"Building shaders";
         int shader_start = repair_mode ? 64 : need_extract ? 58 : (did_odst ? 40 : 5);

@@ -39,7 +39,9 @@ int wmain(int argc, wchar_t **argv) {
             .module_count = 1, .xenos_count = 1, .blob_size = 1, .blob_offset = sizeof(h) + 1,
             .table_crc32 = 0xd202ef8d // CRC of one zero byte
         };
-        assert(argc >= 12 && !wcscmp(argv[2], L"--xenos-abi"));
+        assert((argc == 15 || argc == 17) && !wcscmp(argv[2], L"--xenos-abi"));
+        assert(!wcscmp(argv[14], L"--no-opt"));
+        if (argc == 17) assert(!wcscmp(argv[15], L"--dlc-dir") && dir_exists(argv[16]));
         if (getenv("TEST_BAD_SHADER")) return 1;
         if (!wcscmp(argv[3], L"6")) {
             h.abi_version = XE_ABI_VERSION_BINDLESS;

@@ -858,7 +858,12 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
     char line[1024];
     size_t line_len = 0;
     ssize_t nr;
-    while ((nr = read(pfd[0], chunk, sizeof(chunk))) > 0) {
+    for (;;) {
+        nr = read(pfd[0], chunk, sizeof(chunk));
+        // Keep the pipe open on an interrupted read. Closing it can kill a
+        // still-running compiler with SIGPIPE on its next progress update.
+        if (nr < 0 && errno == EINTR) continue;
+        if (nr <= 0) break;
         if (log_file) {
             fwrite(chunk, 1, (size_t)nr, log_file);
             fflush(log_file);
@@ -1286,11 +1291,12 @@ static void *setup_worker_proc(void *arg) {
             goto staging_failed;
         }
         if (!remove_setup_file(pack_manifest)) goto staging_failed;
-        const char *argv[17] = { shaderpack, "--xenos", "--xenos-abi", abi, "--all", "--progress",
-                                 "--maps-dir", maps, "--executable", pe, "--out", output->tmp, "-j", jobs };
+        // Setup must work independently of any spirv-opt installed on PATH.
+        const char *argv[18] = { shaderpack, "--xenos", "--xenos-abi", abi, "--all", "--progress",
+                                 "--maps-dir", maps, "--executable", pe, "--out", output->tmp, "-j", jobs, "--no-opt" };
         if (dir_exists(dlc_root)) {
-            argv[14] = "--dlc-dir";
-            argv[15] = dlc_root;
+            argv[15] = "--dlc-dir";
+            argv[16] = dlc_root;
         }
         const char *label = "Compiling Vulkan Shaders";
         int shader_start = repair_mode ? 64 : need_extract ? 58 : (did_odst ? 40 : 5);
@@ -1302,7 +1308,7 @@ static void *setup_worker_proc(void *arg) {
             if (rc != 0 && (!last_err[0] || strstr(last_err, "shaderpack --xenos: read ") == last_err))
                 snprintf(last_err, sizeof(last_err), "Shader compiler exited with code %d. See setup.log for details.", rc);
             ui_set_status(0, 1, "Shader Compilation Failed",
-                          rc != 0 && last_err[0] ? last_err : "The helper did not produce a valid ABI 5 shader pack. See setup.log for details.");
+                          rc != 0 && last_err[0] ? last_err : "The helper did not produce a compatible shader pack. See setup.log for details.");
             goto finish;
         }
         if (!repair_fingerprints(pe, output->tmp, &files[count++])) goto staging_failed;

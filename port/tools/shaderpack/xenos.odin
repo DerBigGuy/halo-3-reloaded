@@ -57,11 +57,25 @@ Xenos_Pool :: struct {
 
 xenos_worker :: proc(pool: ^Xenos_Pool) {
 	total := len(pool.results)
+	// Keep one copy of identical bytecode per worker during translation. The
+	// launcher uses one worker, so duplicates never accumulate across maps.
+	// Metadata stays per shader; add_module still compares descriptor keys.
+	shared_words: map[u64][]u32
+	defer delete(shared_words)
 	for {
 		i := sync.atomic_add(&pool.next, 1)
 		if i >= total {return}
 		s := &pool.set.shaders[i]
 		r := xenos.translate_shader(s.object, s.ucode, s.stage == .PS ? .Pixel : .Vertex, abi = opts.xenos_abi, guest_grid = guest_grid(s))
+		if r.error == "" && len(r.words) != 0 {
+			key := hash.fnv64a(slice.to_bytes(r.words))
+			if prior, found := shared_words[key]; !found {
+				shared_words[key] = r.words
+			} else if slice.equal(prior, r.words) {
+				delete(r.words)
+				r.words = prior
+			}
+		}
 		pool.results[i] = Xenos_Result{words = r.words, meta = r.meta, error = r.error}
 		if opts.progress && total > 0 {
 			done := sync.atomic_add(&pool.done, 1) + 1
@@ -129,6 +143,10 @@ read_game_shaders :: proc(mc: ^Microcode_Set) {
 }
 
 xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
+	if opts.progress {
+		fmt.println("PROGRESS 15 Reading shared shaders...")
+		os.flush(os.stdout)
+	}
 	read_game_shaders(mc)
 	n := len(mc.shaders)
 	if n == 0 {fail("no retail shaders in the given maps")}
