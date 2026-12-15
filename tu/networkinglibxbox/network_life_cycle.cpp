@@ -542,6 +542,14 @@ bool network_life_cycle_set_pre_game_state()
 extern "C" void network_life_cycle_handle_lost_connection(void)
 {
     c_life_cycle_state_manager *state_manager = &g_network_life_cycle_globals.manager;
+#if !defined(_XBOX) || defined(__clang__)
+    // Transport shutdown can notify us after network_life_cycle_dispose has
+    // detached the handlers. There is then no session left to transition.
+    if (!g_network_life_cycle_globals.initialized ||
+        (unsigned long)state_manager->get_current_state() >= k_life_cycle_state_count ||
+        !state_manager->get_current_state_handler())
+        return;
+#endif
     if (state_manager->get_current_state_handler()->test_flag(_life_cycle_state_handler_flag_5)) {
         bool entry_data = false;
         state_manager->set_current_state(_life_cycle_state_leaving, 1, &entry_data);
