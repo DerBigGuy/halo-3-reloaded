@@ -45,6 +45,7 @@
 #include "game/game_engine_scoring.h"
 #include "game/game_engine_team.h"
 #include "interface/user_interface_utilities.h"
+#include "game/extended_player_colors.h"
 #include "networking/online/voice_xenon.h"
 #include "networking/online/online_globals_types.h"
 #include "interface/user_interface_sound_effect_types.h"
@@ -818,6 +819,18 @@ bool c_gui_screen_scoreboard::get_emblem_info_for_widget(c_gui_widget *widget, s
     emblem_info->primary_color = -1; // not a player colour: white (player_profile_get_rgb_color)
     emblem_info->secondary_color = -1;
     emblem_info->background_color = -1;
+#if !defined(_XBOX) || defined(__clang__)
+    // The Bungie.net mark uses the emblem shader, independent of the row's text tint.
+    c_gui_data *data = gui_screen_scoreboard_find_data(this, _string_id_scoreboard);
+    long index = -1, team_color = 0;
+    const long element = widget->get_element_handle();
+    if (data && element >= 0 && data->get_integer_value(element, _scoreboard_column_base_color, &index) &&
+        index == k_player_white && port_config_extended_colors() &&
+        data->get_integer_value(element, _scoreboard_column_has_teams, &team_color) &&
+        !(team_color && game_engine_has_teams())) {
+        emblem_info->primary_color = emblem_info->secondary_color = emblem_info->background_color = k_player_black;
+    }
+#endif
     return true;
 }
 
@@ -1047,6 +1060,15 @@ void c_gui_screen_scoreboard::update_render_state(unsigned long current_millisec
                 if (!teams) tint = color;
                 tint_widget_to_change_color(base_color, tint, teams);
                 tint_widget_to_change_color(name, tint, teams);
+#if !defined(_XBOX) || defined(__clang__)
+                if (!teams && extended_player_color(tint)) {
+                    c_gui_widget *status = item->get_child_widget(_gui_bitmap_widget, _scoreboard_string_ring_of_light);
+                    if (status) {
+                        real_argb_color ink;
+                        status->get_animated_state()->color.rgb = get_tint_color(0, tint, &ink)->rgb;
+                    }
+                }
+#endif
                 tint_widget_to_change_color(team_name, tint, teams);
                 tint_widget_to_change_color(service_tag, tint, teams);
                 tint_widget_to_change_color(score, tint, teams);

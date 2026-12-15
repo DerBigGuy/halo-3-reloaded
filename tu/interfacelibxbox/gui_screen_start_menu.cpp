@@ -7,6 +7,7 @@
 // @address 0x1d10f0 ?get_gui_location@c_gui_screen_widget@@UBA?AW4e_gui_location@@XZ
 // @address 0x233de8 ?update_render@c_gui_screen_widget@@UAAXXZ
 // @address 0x1c3400 ?get_emblem_info_for_widget@c_gui_screen_widget@@UAA_NPAVc_gui_widget@@PAUs_emblem_info@@@Z
+#include "game/extended_player_colors.h"
 #include "game/game_simulation_predicates.h"
 #include "saved_games/saved_film_timing.h"
 #include "interface/controller_inline.h"
@@ -695,7 +696,12 @@ void c_start_menu_screen_widget::update_render_state(unsigned long current_milli
     long color = controller_get(controller)->get_player_profile_interface()->get_primary_change_color();
     c_gui_widget::update_render_state(current_milliseconds);
     if (header)
+#if !defined(_XBOX) || defined(__clang__)
+        // The header sits on the dark menu, independent of the emblem's plate.
+        tint_widget_to_change_color(header, extended_player_color(color) ? -1 : color, false);
+#else
         tint_widget_to_change_color(header, color, false);
+#endif
     for (c_gui_widget *child = get_children(); child; child = child->get_next())
     {
         c_gui_widget *widget = child->get_child_widget(_gui_bitmap_widget, _start_menu_string_base_color);

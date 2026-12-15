@@ -49,6 +49,7 @@ enum port_setting {
     PORT_SETTING_SHADOW_RES,    // [display] shadow_resolution HALO3_SHADOW_RES  512 | 1024 | 2048
     PORT_SETTING_SPLITSCREEN_QUALITY, // [display] splitscreen_quality HALO3_SPLITSCREEN_QUALITY 0 | 1            (live)
     PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, // [display] splitscreen_symmetric_hud HALO3_SPLITSCREEN_SYMMETRIC_HUD (live)
+    PORT_SETTING_EXTENDED_COLORS, // [display] extended_colors HALO3_EXTENDED_COLORS (live)
     PORT_SETTING_FIELD_OF_VIEW, // [display] field_of_view  HALO3_FOV            70 (Halo 3's own) .. 90 degrees  (live)
     PORT_SETTING_CROSSHAIR_POSITION, // [display] crosshair_position HALO3_CROSSHAIR_POSITION lowered | centered  (live)
     PORT_SETTING_AUDIO_BACKEND, // [audio]   backend        HALO3_AUDIO_BACKEND  auto | null | pulse | alsa | pipe | wasapi | winmm
@@ -155,6 +156,7 @@ PORT_MS_ABI unsigned int port_config_antialiasing(void); // 0 off (Halo 3's own)
 PORT_MS_ABI unsigned int port_config_shadow_resolution(void); // 512 original, 1024 high, 2048 ultra (restart)
 PORT_MS_ABI int port_config_splitscreen_full_quality(void); // 0 original console reductions, 1 full quality
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void); // 0 retail TV overscan, 1 symmetric per viewport
+PORT_MS_ABI int port_config_extended_colors(void);
 PORT_MS_ABI float port_config_field_of_view(void); // the player's view in degrees: 70 (Halo 3's own) .. 90
 PORT_MS_ABI int port_config_centered_crosshair(void); // 0 lowered (Halo 3's own), 1 centered
 PORT_MS_ABI int port_config_coop_4p(void);     // 1 on, 0 off

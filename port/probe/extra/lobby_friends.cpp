@@ -747,7 +747,8 @@ void lay_out(const s_templates &t, const float last_plate[4], const rectangle2d 
         s_render *e = &entries[entry_count++];
         *e = t.plate_data;
         move(e, 0.0f, dy);
-        e->bitmap.tint = looks ? (look.tint | 0xff000000) : k_unknown_tint;
+        const unsigned long plate_tint = looks ? (look.tint | 0xff000000) : k_unknown_tint;
+        e->bitmap.tint = plate_tint;
         if (t.rank_box) {
             e = &entries[entry_count++];
             *e = t.rank_box_data;
@@ -791,7 +792,14 @@ void lay_out(const s_templates &t, const float last_plate[4], const rectangle2d 
         move(e, 0.0f, dy);
         float name[4];
         bounds_of(*e, name);
-        set_text(e, f->gamertag, name[0], name[1], name[2], name[3], e->text.justification, 0);
+        // A white plate needs dark type even if the template came from a different player.
+        // Conversely, avoid copying that dark type onto a friend's darker plate.
+        unsigned long ink = 0;
+        if (plate_tint == 0xffffffff)
+            ink = 0xff000000;
+        else if (plate_tint == 0xff000000 || !(e->text.color & 0xffffff))
+            ink = 0xffffffff;
+        set_text(e, f->gamertag, name[0], name[1], name[2], name[3], e->text.justification, ink);
         // under it: what they are doing, and Invite or their match's clock
         const bool in_match = f->state == PORT_LIVE_IN_MATCH || f->match_seconds >= 0;
         char status[80] = "";

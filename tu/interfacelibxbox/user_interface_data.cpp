@@ -3,6 +3,7 @@
 #include "memory/static_arrays.h"
 #include "interface/gui_data.h"
 #include "interface/user_interface_data.h"
+#include "game/extended_player_colors.h"
 // @address 0xbc5a0 ?datum_try_and_get@@YAPAXPBUs_data_array@@J@Z
 // @address 0x1fc750 ?data_dispose@@YAXPAUs_data_array@@@Z
 // @address 0x1fca48 ?data_delete_all@@YAXPAUs_data_array@@@Z
@@ -292,6 +293,10 @@ long c_gui_tag_datasource::get_current_item_count_internal()
     const s_datasource_definition *definition = get_definition();
     if (definition)
         result = definition->elements.count();
+#if !defined(_XBOX) || defined(__clang__)
+    if (get_name() == 0x10009 && result == k_player_black && port_config_extended_colors())
+        return k_player_white + 1;
+#endif
     return result;
 }
 // @address 0x4b8728 ?get_column_names@c_gui_tag_datasource@@UAAXQAJPAJ@Z
@@ -357,6 +362,12 @@ bool c_gui_tag_datasource::get_element(long element_handle, void *element, long 
 // @address 0x4b8a08 ?get_integer_value@c_gui_tag_datasource@@UAA_NJJPAJ@Z
 bool c_gui_tag_datasource::get_integer_value(long element_handle, long value_name, long *value)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (get_name() == 0x10009 && value_name == 0x1000a && extended_player_color(element_handle)) {
+        *value = element_handle;
+        return true;
+    }
+#endif
     bool result = false;
     s_datasource_block element;
     if (get_element(element_handle, &element, sizeof(element)))

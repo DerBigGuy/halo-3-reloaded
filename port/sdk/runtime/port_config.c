@@ -116,6 +116,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "split-screen graphics quality: 0 (original console reductions) or 1 (full single-player quality)" },
     { k_section_display, "splitscreen_symmetric_hud", "HALO3_SPLITSCREEN_SYMMETRIC_HUD", k_kind_flag, 1, 0, 0, 0, "1",
       "split-screen HUD margins: 0 (retail TV overscan) or 1 (symmetric margins in each player's view)" },
+    { k_section_display, "extended_colors", "HALO3_EXTENDED_COLORS", k_kind_flag, 1, 0, 0, 0, "0",
+      "enable true black and pure white in Appearance > Colors" },
     { k_section_display, "field_of_view", "HALO3_FOV", k_kind_number, 1, 70, 90, 0, "70",
       "the player's field of view in degrees: 70 (Halo 3's own) to 90; the weapon in hand widens with it" },
     { k_section_display, "crosshair_position", "HALO3_CROSSHAIR_POSITION", k_kind_choice, 1, 0, 0,
@@ -227,6 +229,7 @@ static int exported(int setting)
            setting != PORT_SETTING_ANTIALIASING && setting != PORT_SETTING_ASPECT_RATIO &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
+           setting != PORT_SETTING_EXTENDED_COLORS &&
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
            setting != PORT_SETTING_BOT_VOICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
@@ -1548,6 +1551,8 @@ PORT_MS_ABI unsigned int port_config_shadow_resolution(void)
 
 PORT_MS_ABI int port_config_splitscreen_full_quality(void) { return flag_now(PORT_SETTING_SPLITSCREEN_QUALITY, 1); }
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, 1); }
+
+PORT_MS_ABI int port_config_extended_colors(void) { return flag_now(PORT_SETTING_EXTENDED_COLORS, 0); }
 
 PORT_MS_ABI float port_config_field_of_view(void)
 {

@@ -1,5 +1,6 @@
 // interfacelibxbox/start_menu_settings_appearance_colors.obj: from the records 0x4bc628 0x4bc680 0x4bc898 0x4bc8d0 0x4bc920 0x4bcbe0 0x4bcf28 0x4bd1d8 0x4bd348 0x4bd3f0 0x4bd400 0x4bd410 0x4bd420 0x4bd430 0x4bd440 0x4bd450 0x4bd5f8 0x4be1f8 0x4be398 0x4be5a8 0x4be670
 // @flags /TP /O2 /Oc
+#include "game/extended_player_colors.h"
 #include "interface/gui_screen_widget_legacy.h"
 #include "memory/static_arrays.h"
 #include "cseries/maximum.h"
@@ -141,6 +142,12 @@ static __forceinline void start_menu_settings_appearance_colors_set_focused_item
     c_gui_screen_widget *screen, long widget_name, long item_index)
 {
     c_gui_widget *list = screen->get_child_widget(_gui_list_widget, widget_name);
+#if !defined(_XBOX) || defined(__clang__)
+    // A profile can retain an extended color after opting out. Show retail White
+    // instead of clamping the cursor to the last (brown) swatch. Do not rewrite the save.
+    if ((item_index == k_player_black || item_index == k_player_white) && !port_config_extended_colors())
+        item_index = 2;
+#endif
     if (list != 0)
         ((c_gui_list_widget *)list)->set_focused_item_index(item_index, false);
 }
@@ -233,6 +240,12 @@ extern "C" bool start_menu_settings_appearance_colors_get_focused_color_text(voi
     if (list != 0)
     {
         long focused_item = list->m_focused_item_index;
+#if !defined(_XBOX) || defined(__clang__)
+        if (count > 0 && extended_player_color(focused_item)) {
+            ustrnzcpy(buffer, focused_item == k_player_black ? L"True Black" : L"Pure White", count);
+            return true;
+        }
+#endif
         c_gui_data *datasource = 0;
         for (long i = 0; i < screen->m_datasource_count; i++)
         {

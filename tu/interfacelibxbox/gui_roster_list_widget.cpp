@@ -8,6 +8,7 @@
 #include "memory/static_arrays.h"
 #include "interface/user_interface_networking.h"
 #include "interface/user_interface_utilities.h"
+#include "game/extended_player_colors.h"
 #include "interface/c_gui_bitmap_widget.h"
 #include "interface/c_gui_text_widget.h"
 #include "interface/gui_widget.h"
@@ -331,6 +332,15 @@ void c_gui_roster_list_widget::update_render_state(unsigned long current_millise
             tint_widget_to_change_color(rank_bitmap, color, team_game);
             tint_widget_to_change_color(party_bitmap, color, team_game);
             tint_widget_to_change_color(name_text, color, team_game);
+#if !defined(_XBOX) || defined(__clang__)
+            if (!team_game && extended_player_color(color)) {
+                c_gui_widget *status = list_item->get_child_widget(_gui_bitmap_widget, 0x10000 + 11);
+                if (status) {
+                    real_argb_color ink;
+                    status->get_animated_state()->color.rgb = get_tint_color(0, color, &ink)->rgb;
+                }
+            }
+#endif
             tint_widget_to_change_color(service_tag_text, color, team_game);
             party_bitmap->m_sequence_override = party_index - 1;
         }

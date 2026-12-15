@@ -9,6 +9,10 @@
 #include "interface/gui_data.h"
 #include "interface/c_gui_screen_widget.h"
 #include "interface/c_gui_list_widget.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/extended_player_colors.h"
+#include "interface/gui_screens/start_menu/start_menu_string_ids.h"
+#endif
 #include "interface/gui_screens/start_menu/start_menu_pane_screen_widget.h"
 #include "interface/gui_screens/start_menu/panes/hq_service_record/gui_start_menu_hq_service_record.h"
 #include "interface/core_widget_definition.h"
@@ -694,9 +698,32 @@ void c_gui_widget::create_and_add_child_list_item_widgets(const s_tag_block *lis
     if (gui_skin_tag_index != -1)
     {
         const s_gui_skin_definition *gui_skin = (const s_gui_skin_definition *)tag_get('skn3', gui_skin_tag_index);
+#if !defined(_XBOX) || defined(__clang__)
+        long count = list_items_block->count;
+        const s_list_item_widget_block *items = (const s_list_item_widget_block *)list_items_block->address;
+        // Grid navigation requires complete rows. The datasource leaves the last cell empty.
+        if (count == k_retail_swatch_rows * k_swatch_columns && items[0].core.name == _start_menu_string_color_swatch_focus &&
+            get_type() == _gui_list_widget && ((c_gui_list_widget *)this)->m_definition.rows == k_retail_swatch_rows &&
+            port_config_extended_colors()) {
+            ((c_gui_list_widget *)this)->m_definition.rows++;
+            count += k_swatch_columns;
+        }
+        for (long list_item_index = 0; list_item_index < count; list_item_index++)
+        {
+            const s_list_item_widget_block *list_item_block;
+            s_list_item_widget_block extra;
+            if (count != list_items_block->count) {
+                extra = items[list_item_index % k_swatch_columns];
+                extra.core.bounds[0].top += (list_item_index / k_swatch_columns) * k_extended_swatch_pitch;
+                list_item_block = &extra;
+            } else {
+                list_item_block = &items[list_item_index];
+            }
+#else
         for (long list_item_index = 0; list_item_index < list_items_block->count; list_item_index++)
         {
             const s_list_item_widget_block *list_item_block = &((const s_list_item_widget_block *)list_items_block->address)[list_item_index];
+#endif
             c_gui_screen_widget *parent_screen = get_parent_screen();
             c_gui_list_item_widget *list_item_widget = parent_screen ?
                 parent_screen->create_list_item_widget(list_item_block) :

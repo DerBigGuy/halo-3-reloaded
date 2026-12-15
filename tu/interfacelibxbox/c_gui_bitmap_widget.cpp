@@ -52,6 +52,13 @@
 #include "math/color_math.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_cui_canvas.h"
+#include "game/extended_player_colors.h"
+#include "game/game_globals.h"
+#include "rasterizer/rasterizer_global_definitions.h"
+#include "interface/gui_screens/start_menu/start_menu_string_ids.h"
+
+static const unsigned long k_extended_palette = 0x4000;
+static const unsigned long k_inactive_palette = 0x2000;
 #endif
 #include "interface/c_gui_list_item_widget.h"
 // @address 0x83f590 g_rasterizer_last_rectangles
@@ -431,6 +438,23 @@ void c_gui_bitmap_widget::assemble_render_data(s_gui_widget_render_data *render_
         }
     }
 #if !defined(_XBOX) || defined(__clang__)
+    // The retail palette is one image. Compress it and its focus ring to the new row pitch.
+    // The inactive palette is an unnamed bitmap at depth 10 on the Colors screen.
+    bool inactive = m_name == 0 && m_definition.font == 10 && get_parent_screen() &&
+        get_parent_screen()->get_name() == _start_menu_string_start_menu_settings_appearance_colors;
+    bool palette = m_name == 0x2606 || inactive;
+    bool ring = get_parent() && get_parent()->get_type() == _gui_list_item_widget &&
+        get_parent()->get_name() == _start_menu_string_color_swatch_focus;
+    if ((palette || ring) && port_config_extended_colors()) {
+        if (palette)
+            bitmap_render_data->flags |= k_extended_palette;
+        if (inactive)
+            bitmap_render_data->flags |= k_inactive_palette;
+        const float ratio = (float)k_extended_swatch_pitch / k_retail_swatch_pitch;
+        real_point2d *points = bitmap_render_data->corners;
+        for (int i = 0; i < 4; i += 2)
+            points[i + 1].y = points[i].y + (points[i + 1].y - points[i].y) * ratio;
+    }
     bool is_network_mode_live_logo = false;
     if (m_animated_state.bitmap_sequence_index == 0 && m_animated_state.bitmap_frame_index == 0 &&
         bitmap_definition_index != -1 && !scaled && !player_emblem)
@@ -785,8 +809,32 @@ extern "C" void c_gui_bitmap_widget_render(const s_gui_bitmap_widget_render_data
             // Blur generation above uses the full render target. Only its
             // compositing quad (also used for model previews) is a CUI draw.
             port_cui_widget_scissor scissor(*window_bounds, canvas, full_bleed);
+            // The draw converts its vertices to clip space in place.
+            const float x = vertices[0].x, y = vertices[0].y;
 #endif
             rasterizer_draw_dynamic_screen_quad(&parameters, vertices);
+#if !defined(_XBOX) || defined(__clang__)
+            if ((render_data->flags & k_extended_palette) && global_game_globals &&
+                global_game_globals->rasterizer_globals_ref.index != NONE) {
+                const c_rasterizer_globals *globals = (const c_rasterizer_globals *)tag_get(
+                    'rasg', global_game_globals->rasterizer_globals_ref.index);
+                if (globals && globals->m_default_textures_refs.count() > 0) {
+                    parameters.textures[0] = globals->get_default_texture_rasterizer_texture_ref(0);
+
+                    const unsigned long white = (render_data->flags & k_inactive_palette) ? 0xff333333 : 0xffffffff;
+                    const float top = k_retail_swatch_rows * k_extended_swatch_pitch;
+                    for (int column = 0; column < 2; ++column) {
+                        for (int i = 0; i < 4; ++i) {
+                            vertices[i].x = x + (64 * column + (i == 1 || i == 2 ? 57 : 0)) * canvas.scale * scale.i;
+                            vertices[i].y = y + (top + (i >= 2 ? 28 : 0)) * canvas.scale * scale.j;
+                            vertices[i].u = vertices[i].v = 0.5f;
+                            vertices[i].color = render_data->tint & (column ? white : 0xff000000);
+                        }
+                        rasterizer_draw_dynamic_screen_quad(&parameters, vertices);
+                    }
+                }
+            }
+#endif
             c_rasterizer::clear_sampler_textures(sampler_mask);
         }
     }
