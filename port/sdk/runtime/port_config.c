@@ -199,6 +199,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "original",
       "how a controller's look stick turns the view: original (Halo 3's own) or modern (a small round\n"
       "dead zone, even diagonals, turn acceleration only with the stick pushed right over)" },
+    { k_section_input, "guide_shortcut", "HALO3_GUIDE_SHORTCUT", k_kind_flag, 1, 0, 0, 0, "0",
+      "hold Back and press Start on a controller to open the Guide" },
     { k_section_engine, "native_streaming", "HALO3_NATIVE_STREAMING", k_kind_flag, 0, 0, 0, 0, "1",
       "Use native map and sound reads (1) or the compatibility reader (0). Restart to apply." },
 #define CONFIG_BINDING_ROW(id, key, label, modern, classic) \
@@ -215,6 +217,7 @@ static int binding_setting(int setting)
 // These settings still have subsystem readers that take their start-up values from the environment.
 static int exported(int setting)
 {
+    // Live [input] options including guide_shortcut are read directly, never exported.
     // [engine] reads the launch snapshot directly, even when Settings has a pending change.
     return k_settings[setting].section < k_section_input &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
@@ -1570,6 +1573,7 @@ PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P
 
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
 PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
+PORT_MS_ABI int port_config_guide_shortcut(void) { return flag_now(PORT_SETTING_GUIDE_SHORTCUT, 0); }
 
 PORT_MS_ABI int port_config_vibration(void)
 {

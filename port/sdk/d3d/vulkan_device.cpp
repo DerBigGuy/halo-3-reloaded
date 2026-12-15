@@ -12,6 +12,7 @@
 #include "gpu_host.h"
 #include "xenos_vertex.h"
 #include "../../shaders/shader_pack.h"
+#include "../../shaders/managed_shader_abi.h"
 #include "../../shaders/xenos_spirv_abi.h"
 #include "../../data/geometry_swap.h"
 #include "../../data/texture_convert.h"
@@ -6799,6 +6800,29 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 continue;
             }
             s_gpu_fastpath *vk = gpu_fp_from_device(g_gpu);
+            // Ask the launcher for a different pack only after Vulkan selected the actual
+            // adapter. A vendor ID alone cannot distinguish working drivers or hybrid GPUs.
+            const char *managed = getenv("HALO3_MANAGED_SHADER_ABI");
+            if (managed && *managed && !managed[1] && kind == k_gpu_backend_vulkan && g_xenos &&
+                g_gpu->caps.clip_distance && g_gpu->caps.shader_module_format == shader_pack_module_format(g_pack)) {
+                const auto &caps = g_gpu->caps;
+                const bool legacy = h3_legacy_layout_fits(caps.max_stage_samplers, caps.max_stage_sampled_images,
+                    caps.max_stage_uniform_buffers, caps.max_dynamic_uniform_buffers, caps.max_bind_groups);
+                const bool bindless = gpu_fp_supports_xenos_abi6(vk);
+                int request = 0;
+                if (*managed == '5' && discover_abi6 && !abi6 && !legacy && bindless)
+                    request = H3_REQUEST_ABI6;
+                if (*managed == '6' && abi6 && legacy && !bindless)
+                    request = H3_REQUEST_ABI5;
+                if (request) {
+                    log_text("Vulkan descriptor limits require a different shader pack. Returning to setup.\n");
+                    gpu_backend_destroy(g_gpu);
+                    g_gpu = 0;
+                    shader_pack_close(g_pack);
+                    g_pack = 0;
+                    port_exit(request);
+                }
+            }
             bool rect_tess = false;
             if (g_gpu->caps.shader_module_format != shader_pack_module_format(g_pack)) {
                 log_text("the shader pack holds ");

@@ -3343,6 +3343,7 @@ function routeOdstResult(body, ip) {
 const TITLE_PREFIX = /^\/storage\/title\/tracked\/(\d+)\/[^/]+\/(.+)$/;
 const storageCache = new Map(); // storage root + relative path -> Buffer | null
 const hopperFilePatched = new Map(); // storage root -> whether its matchmaking_hopper_011.bin was patched
+const playlistIds = new Map(); // storage root -> ordered hopper identifiers, including empty playlists
 const storageExpiry = new Map(); // cache key -> ms after which the cached copy is built again
 
 // The title storage a game of this build is served: Title Update 2 games (12070) their own tree once there is one.
@@ -3435,14 +3436,16 @@ function patchHopperFile(buf, targetDelta, nowMs = Date.now()) {
     }
     const hopperCount = readBits(6);
     valid = valid && hopperCount >= 0 && hopperCount <= 32;
-    const patches = [], windows = [];
+    const patches = [], windows = [], ids = [];
     const readTime = () => {
         const hi = readBits(32), lo = readBits(32);
         return (BigInt(hi) << 32n) | BigInt(lo);
     };
     for (let h = 0; valid && h < hopperCount; h++) {
         skipString(32);
-        skipBits(160 + 16 + 16);
+        skipBits(160);
+        ids.push(readBits(16));
+        skipBits(16);
         const hopperType = readBits(2);
         valid = valid && hopperType >= 0 && hopperType < 4;
         const isFfa = hopperType === 0 || hopperType === 1;
@@ -3517,7 +3520,7 @@ function patchHopperFile(buf, targetDelta, nowMs = Date.now()) {
         }
     }
     if (!patches.length)
-        return unchanged;
+        return { ...unchanged, ids };
     const out = Buffer.from(buf);
     const outPayload = out.subarray(loc.payloadStart, loc.payloadEnd);
     for (const { atBit, value, bits } of patches) {
@@ -3528,7 +3531,7 @@ function patchHopperFile(buf, targetDelta, nowMs = Date.now()) {
         }
     }
     const nextChangeMs = nextChange ? Number((nextChange - FILETIME_UNIX_EPOCH) / 10000n) : 0;
-    return { data: out, changed: true, widened, rolled, nextChangeMs };
+    return { data: out, changed: true, widened, rolled, nextChangeMs, ids };
 }
 
 // When matchmaking_hopper_011.bin is patched in memory, remove its entry from manifest_001.bin ('onfm' v1) so clients
@@ -3567,7 +3570,55 @@ function stripManifestEntry(buf, suffix) {
     return out;
 }
 
+// Generate the unauthenticated mmhs v3.1 file on demand. A cached snapshot (including the
+// sample shipped in some storage trees) would freeze both the UI and low-population search.
+function liveHopperStatistics(root) {
+    storageFile('matchmaking_hopper_011.bin', root);
+    const humans = new Set();
+    for (const xuid of players.keys())
+        if (online(xuid) && titleOf(xuid) === TITLE && !isBotXuid(xuid))
+            humans.add(xuid);
+    const current = new Map();
+    for (const session of sessions.values()) {
+        const id = Number(session.properties.get('10000015')?.value);
+        if (session.title !== TITLE || !humans.has(session.hostXuid) || !(session.flags & 8) ||
+            !Number.isInteger(id) || id <= 0 || id >= 0xffff)
+            continue;
+        // A host may also be listed as a member. Migration can briefly leave two sessions.
+        for (const xuid of [session.hostXuid, ...session.members.keys()])
+            if (humans.has(xuid) && (!current.has(xuid) || current.get(xuid).created <= session.created))
+                current.set(xuid, { id, created: session.created });
+    }
+    const counts = new Map((playlistIds.get(root) || []).map((id) => [id, 0]));
+    for (const { id } of current.values())
+        counts.set(id, (counts.get(id) || 0) + 1);
+
+    const out = Buffer.alloc(48 + 12 + 260 + 17);
+    function header(at, type, size, major, minor) {
+        out.write(type, at, 'ascii');
+        out.writeUInt32BE(size, at + 4);
+        out.writeUInt16BE(major, at + 8);
+        out.writeUInt16BE(minor, at + 10);
+    }
+    header(0, '_blf', 48, 1, 2);
+    out.writeUInt16BE(0xfffe, 12);
+    header(48, 'mmhs', 272, 3, 1);
+    out.writeUInt32BE(humans.size, 60);
+    let at = 64;
+    for (const [id, count] of counts) {
+        if (at >= 320) break;
+        out.writeUInt32BE(id, at);
+        out.writeUInt32BE(count, at + 4);
+        at += 8;
+    }
+    header(320, '_eof', 17, 1, 1);
+    out.writeUInt32BE(320, 332);
+    return out;
+}
+
 function storageFile(rel, root = STORAGE_DIR) {
+    if (rel.toLowerCase() === 'dynamic_hopper_statistics.bin')
+        return liveHopperStatistics(root);
     const key = root + '|' + rel;
     if (storageCache.has(key) && !(storageExpiry.get(key) <= Date.now()))
         return storageCache.get(key);
@@ -3581,6 +3632,7 @@ function storageFile(rel, root = STORAGE_DIR) {
         const lowerRel = rel.toLowerCase();
         if (lowerRel === 'matchmaking_hopper_011.bin') {
             const patched = patchHopperFile(data, RANKED_SKILL_MATCH_DELTA);
+            playlistIds.set(root, patched.ids || []);
             data = patched.data;
             hopperFilePatched.set(root, patched.changed);
             if (patched.widened)
@@ -3593,6 +3645,7 @@ function storageFile(rel, root = STORAGE_DIR) {
             else
                 storageExpiry.delete(key);
         } else if (lowerRel === 'manifest_001.bin') {
+            data = stripManifestEntry(data, 'dynamic_hopper_statistics.bin');
             storageFile('matchmaking_hopper_011.bin', root);
             if (hopperFilePatched.get(root))
                 data = stripManifestEntry(data, 'matchmaking_hopper_011.bin');

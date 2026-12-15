@@ -3,6 +3,7 @@
 #include "map_stream.h"
 #include "map_swap.h"
 #include "xapi_io.h"
+#include "../runtime/port_runtime.h"
 
 unsigned long PORT_MS_ABI GetTickCount(void);
 void PORT_MS_ABI SetLastError(unsigned error);
@@ -15,7 +16,7 @@ typedef struct {
     void *arena, *marker;
     unsigned char *destination;
     unsigned long long offset;
-    unsigned slot, length, delivered, started;
+    unsigned slot, logical, length, delivered, started;
     int cancelled;
 } stream_request;
 
@@ -64,6 +65,7 @@ int PORT_MS_ABI port_stream_check_marker(void *marker)
 {
     if (!marker) return reject(stream_invalid);
     lock();
+    reap();
     int owned = find_marker(marker) != 0;
     unlock();
     return owned ? reject(stream_busy) : 1;
@@ -99,7 +101,7 @@ static unsigned enqueue(void *arena, unsigned slot, void *file, unsigned long lo
         port_stream_block *block = port_stream_host_open(file, chunk(length), &error);
         if (block) {
             *free_slot = (stream_request){ .block = block, .arena = arena, .slot = slot, .offset = offset,
-                .length = length, .destination = destination, .marker = marker };
+                .logical = logical, .length = length, .destination = destination, .marker = marker };
             error = start(free_slot);
             if (error) {
                 port_stream_host_close(block);
@@ -114,12 +116,27 @@ static unsigned enqueue(void *arena, unsigned slot, void *file, unsigned long lo
 static void retire(stream_request *r, int still_running)
 {
     port_stream_block *block = r->block;
+    if (still_running && !r->cancelled) {
+        port_stream_host_cancel(block);
+        still_running = !port_stream_host_done(block);
+    }
     *r = (stream_request){0};
     if (still_running) {
-        port_stream_host_cancel(block);
         r->block = block;
         ++detached;
     } else port_stream_host_close(block);
+}
+
+// Only log failed payloads, not a short final alignment block or a normal map change.
+// Write after releasing the stream lock. No file names or player paths are needed.
+static void report_read(unsigned error, unsigned bytes, unsigned logical)
+{
+    if (error == stream_timeout)
+        port_write_error("port: native map read timed out. Check the game drive or try disabling Native Streaming.\n");
+    else if (error == PORT_ERROR_HANDLE_EOF || (!error && bytes < logical))
+        port_write_error("port: native map read ended early. Check the disc folder and installed maps.\n");
+    else if (error && error != stream_cancelled)
+        port_write_error("port: native map read failed. Check the game drive and installed maps.\n");
 }
 
 // Never wait under the lock. A transfer is committed to the caller only by
@@ -178,7 +195,7 @@ int PORT_MS_ABI port_stream_next(void *arena, int wait, unsigned *slot, unsigned
             stream_request *r = &requests[index];
             if (r->arena != arena) continue;
             pending = 1;
-            unsigned key = r->slot, error;
+            unsigned key = r->slot, logical = r->logical, error;
             void *token = r->marker;
             unsigned before = r->delivered;
             if (!advance(r, &error, bytes)) {
@@ -189,6 +206,7 @@ int PORT_MS_ABI port_stream_next(void *arena, int wait, unsigned *slot, unsigned
             *marker = token;
             cursor = (index + 1) % PORT_STREAM_SLOTS;
             unlock();
+            report_read(error, *bytes, logical);
             SetLastError(error);
             return error ? -1 : 1;
         }
@@ -213,9 +231,11 @@ static int page_ready(void *context, unsigned *error, unsigned *bytes)
         ready = 1;
     }
     stream_request *r = find_marker(context);
+    unsigned logical = r && !r->arena ? r->logical : 0;
     if (r && !r->arena) ready = advance(r, error, bytes);
     unlock();
     if (ready) {
+        report_read(*error, *bytes, logical);
         port_callback_context *overlapped = context;
         overlapped->internal = *error == PORT_ERROR_HANDLE_EOF ? 0xc0000011u : *error;
         overlapped->internal_high = *bytes;
@@ -251,7 +271,13 @@ void PORT_MS_ABI port_stream_cancel_page(void *context)
     if (!context) return;
     lock();
     stream_request *r = find_marker(context);
-    if (r && !r->arena) r->cancelled = 1;
+    if (r && !r->arena && !r->cancelled) {
+        // Cancel physical work now even if the issuing thread is not yet
+        // alertable. Its callback remains queued and owns the marker until then.
+        r->cancelled = 1;
+        r->destination = 0;
+        if (!port_stream_host_done(r->block)) port_stream_host_cancel(r->block);
+    }
     unlock();
 }
 

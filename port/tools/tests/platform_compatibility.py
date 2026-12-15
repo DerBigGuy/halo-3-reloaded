@@ -28,6 +28,13 @@ def run(build, tmp):
     start = stream.index("void c_bitstream::write_value_internal(unsigned long ")
     write = stream[start:stream.index("\n}", start) + 2]
     (tmp / "variant.inl").write_text("\n".join([includes, *types, *methods, codec, *metadata, *bits, write]), encoding="utf-8")
+    film = (ENGINE / "saved_film.cpp").read_text(encoding="utf-8")
+    markers = [
+        film[film.index("static __forceinline int saved_film_work_entry_find_free("):
+             film.index('extern "C" s_saved_film_work_entry *saved_film_new_work_entry(')],
+        *definitions("saved_film.cpp", "saved_film_find_evictable_work_entry saved_film_new_work_entry"),
+    ]
+    (tmp / "markers.inl").write_text("\n".join(markers), encoding="utf-8")
     rsp = tmp / "game.rsp"
     rsp.write_text(game_flags(build), encoding="utf-8")
     test = Path(__file__).resolve().with_suffix(".cpp")

@@ -70,6 +70,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 enum { UPDATE_IDLE, UPDATE_STARTING, UPDATE_DOWNLOADING, UPDATE_INSTALLING };
 
 #include "../shaders/shader_pack.h"
+#include "../shaders/managed_shader_abi.h"
 #include "../shaders/xenos_spirv_abi.h"
 
 #define PATH_CAP 2048
@@ -100,6 +101,7 @@ typedef struct {
     int     channel;      // the version this copy follows, as chosen: one of CHANNEL_*
     int     skip_launcher;
     int     custom_shader_pack;
+    int requested_abi;
     int     portable_mode;
     int     data_chosen;   // the data folder was named by HALO3_DATA or --data (tests, developers)
     int     reextract;
@@ -890,7 +892,8 @@ static const wchar_t *disc_preference(const wchar_t *disc) {
 }
 
 static int managed_pack_current(void) {
-    if (shader_pack_abi(g_cfg.shader_pack) != XE_ABI_VERSION) return 0;
+    int abi = shader_pack_abi(g_cfg.shader_pack);
+    if (abi != XE_ABI_VERSION && abi != XE_ABI_VERSION_BINDLESS) return 0;
     wchar_t pack_dir[PATH_CAP], sidecar[PATH_CAP], text[64];
     parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
     if (g_cfg.shader_abi[0]) {
@@ -954,7 +957,11 @@ static void ui_set_status(int pct, int err, const wchar_t *stage, const wchar_t 
         g_ui.detail_text[511] = 0;
     }
     LeaveCriticalSection(&g_ui.lock);
-    if (prepare_only && stage && !err && pct >= 0) {
+    if (g_cfg.requested_abi && !err && pct >= 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "PROGRESS %d HALO3_SHADER_REPAIR\r\n", pct);
+        write_console_or_stdout(line);
+    } else if (prepare_only && stage && !err && pct >= 0) {
         char label[1024], line[1100];
         if (WideCharToMultiByte(CP_UTF8, 0, stage, -1, label, sizeof(label), NULL, NULL)) {
             snprintf(line, sizeof(line), "progress %.2g %s\r\n", pct / 100.0, label);
@@ -1495,6 +1502,10 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     }
 
     if (!g_cfg.custom_shader_pack && (need_pe || did_odst || g_cfg.rebuild_shaders || !managed_pack_current())) {
+        int target_abi = g_cfg.requested_abi;
+        if (!target_abi)
+            target_abi = shader_pack_abi(g_cfg.shader_pack) == XE_ABI_VERSION_BINDLESS ?
+                         XE_ABI_VERSION_BINDLESS : XE_ABI_VERSION;
         wchar_t pack_dir[PATH_CAP], maps[PATH_CAP], shaderpack[PATH_CAP], jobs[32], abi[8];
         parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
         ensure_dir_recursive(pack_dir);
@@ -1503,7 +1514,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             !join_path(shaderpack, PATH_CAP, g_cfg.bin_dir, L"shaderpack.exe") ||
             !prepare_setup_file(output, pack_dir, L"halo3_shaders.pack") ||
             !format_wide(jobs, 32, L"%d", g_cfg.jobs) ||
-            !format_wide(abi, 8, L"%d", XE_ABI_VERSION))
+            !format_wide(abi, 8, L"%d", target_abi))
             goto staging_failed;
         if (!format_wide(pack_manifest, PATH_CAP, L"%ls.tsv", output->tmp)) {
             pack_manifest[0] = 0;
@@ -1522,7 +1533,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
-        if (rc != 0 || shader_pack_abi(output->tmp) != XE_ABI_VERSION) {
+        if (rc != 0 || shader_pack_abi(output->tmp) != target_abi) {
             ui_set_status(0, 1, L"The shaders could not be built",
                           rc != 0 && last_err[0] ? last_err : L"setup.log in the data folder has the details.");
             goto finish;
@@ -1571,7 +1582,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     if (disc_changed) wcscpy(g_cfg.saved_disc_path, preference);
     g_cfg.rebuild_shaders = 0;
     if (repair_mode) repair_complete(1);
-    else ui_set_status(prepare_only ? 100 : 0, 0, L"Ready to Play",
+    else ui_set_status(prepare_only || g_cfg.requested_abi ? 100 : 0, 0, L"Ready to Play",
                   fallback ? L"The install folder was unavailable. Disc files were saved in AppData." :
                   did_odst ? L"The extra maps are added." : L"");
     ok = 1;
@@ -2025,7 +2036,7 @@ static void maybe_auto_update(int window_will_open) {
 #include "launcher_health_windows.h"
 #include "launcher_windows_ui.h"
 
-static int launch_game(void) {
+static int launch_game_once(int managed_abi) {
     ensure_dir_recursive(g_cfg.data_dir);
 
     SetEnvironmentVariableW(L"HALO3_DATA", g_cfg.data_dir);
@@ -2033,7 +2044,10 @@ static int launch_game(void) {
     // the release version, shown on the main menu
     SetEnvironmentVariableW(L"HALO3_RELEASE_VERSION",
         (g_cfg.local_version[0] && wcscmp(g_cfg.local_version, L"unknown") != 0) ? g_cfg.local_version : NULL);
-    SetEnvironmentVariableW(L"HALO3_SHADER_PACK", g_cfg.custom_shader_pack ? g_cfg.shader_pack : NULL);
+    SetEnvironmentVariableW(L"HALO3_SHADER_PACK",
+        g_cfg.custom_shader_pack || managed_abi == XE_ABI_VERSION_BINDLESS ? g_cfg.shader_pack : NULL);
+    SetEnvironmentVariableW(L"HALO3_MANAGED_SHADER_ABI", !managed_abi || g_cfg.requested_abi ? NULL :
+        managed_abi == XE_ABI_VERSION_BINDLESS ? L"6" : L"5");
     if (g_cfg.profile_name[0] && !gamertag_ieq(g_cfg.profile_name, "Player 1")) {
         wchar_t wprof[64] = {0};
         MultiByteToWideChar(CP_UTF8, 0, g_cfg.profile_name, -1, wprof, 63);
@@ -2113,6 +2127,7 @@ static int launch_game(void) {
     CloseHandle(pi.hThread);
     if (log_file != INVALID_HANDLE_VALUE) CloseHandle(log_file);
 
+    if (h3_shader_retry((int)exit_code, managed_abi, g_cfg.requested_abi)) return (int)exit_code;
     ULONGLONG elapsed = GetTickCount64() - t0;
     if (!g_cfg.headless && exit_code != 0 && elapsed < 5000) {
         wchar_t msg[PATH_CAP + 256];
@@ -2124,6 +2139,31 @@ static int launch_game(void) {
         launcher_error(msg, L"Halo 3 - Launch Error");
     }
     return (int)exit_code;
+}
+
+static int launch_game(void) {
+    int abi = g_cfg.custom_shader_pack ? 0 : shader_pack_abi(g_cfg.shader_pack);
+    int code = launch_game_once(abi);
+    int target = h3_shader_retry(code, abi, g_cfg.requested_abi);
+    if (!target) return code;
+
+    // Keep the last known pack until all staged output and repair hashes validate.
+    // Only the shaders need rebuilding. Never re-extract media or change the player.
+    g_cfg.requested_abi = target;
+    g_cfg.rebuild_shaders = 1;
+    g_cfg.jobs = 1;
+    g_cfg.iso_path[0] = g_cfg.odst_dlc_src[0] = 0;
+    g_ui.cancel_requested = 0;
+    fprintf(stderr, "Halo 3: preparing compatible shaders (ABI %d)...\n", target);
+    g_ui.hwnd = NULL;
+    InitializeCriticalSection(&g_ui.lock);
+    DWORD rc = setup_worker_proc(NULL);
+    DeleteCriticalSection(&g_ui.lock);
+    if (rc) {
+        if (!g_cfg.headless) launcher_error(g_ui.detail_text, g_ui.stage_text);
+        return 1;
+    }
+    return launch_game_once(target);
 }
 
 static int init_defaults(void) {

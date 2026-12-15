@@ -9,6 +9,8 @@ static_assert(offsetof(c_game_engine_slayer_variant, m_score_to_win) == 432);
 #else
 #include "variant.inl"
 #include "saved_games/saved_film_recording_types.h"
+#include "saved_games/saved_film_work_types.h"
+#include "markers.inl"
 
 extern "C" int printf(const char *, ...);
 #define CHECK(x) do { if (!(x)) { printf("Failed at line %d: %s\n", __LINE__, #x); return false; } } while (0)
@@ -212,6 +214,26 @@ static bool check_film()
     return true;
 }
 
+static bool check_checkpoints()
+{
+    s_saved_film_work_entry entries[16] = {};
+    for (int i = 0; i < 16; ++i) {
+        auto *entry = saved_film_new_work_entry(entries, true);
+        CHECK(entry == entries + i && entry->buffer_offset == i * 0x7f0000);
+        entry->value = i * 300;
+        entry->active = 1;
+        entry->flags[2] = 0;
+    }
+    CHECK(saved_film_new_work_entry(entries, false) == 0);
+    CHECK(saved_film_new_work_entry(entries, true) == 0);
+    for (int i = 0; i < 16; ++i)
+        CHECK(entries[i].active && entries[i].flags[0] && entries[i].value == i * 300);
+    entries[3].flags[0] = entries[10].flags[0] = 0;
+    CHECK(saved_film_new_work_entry(entries, false) == &entries[3]);
+    CHECK(!entries[3].active && entries[3].flags[2] && entries[10].active);
+    return true;
+}
+
 int main()
 {
     constexpr int spans[] = { 432, 472, 480, 480, 472, 464, 536, 480, 496, 512, 560 };
@@ -221,7 +243,7 @@ int main()
     for (int engine = 0; engine < 16; ++engine)
         for (int prefix = 0; prefix < 64; ++prefix)
             if (!check_packet(engine, prefix)) return 1;
-    if (!check_film()) return 1;
+    if (!check_film() || !check_checkpoints()) return 1;
     printf("11 variant layouts, 10 saved modes, legacy PC, byte order, metadata edits, ID inputs, 2048 session envelopes and film spans passed\n");
     return 0;
 }

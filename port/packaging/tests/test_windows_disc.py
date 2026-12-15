@@ -41,6 +41,17 @@ class DiscLocation(unittest.TestCase):
     def extract(self, expected, *flags, **options):
         self.check(expected, "--iso", "source", *flags, TEST_SETUP="1", **options)
 
+    def test_compatible_shader_retry(self):
+        os.link(self.driver, self.root / "bin/halo3.exe")
+        self.extract(self.disc)
+        self.check(self.disc, "--play", TEST_ABI="6", TEST_BAD_SHADER="1")
+        self.check(self.disc, "--play", TEST_ABI="6")
+        pack = self.user / "shaders/halo3_shaders.pack"
+        stamp = pack.stat().st_mtime_ns
+        self.check(self.disc, "--play", TEST_ABI="6")
+        self.assertEqual(pack.stat().st_mtime_ns, stamp)
+        self.check(self.disc, "--play", TEST_ABI="5")
+
     def test_installed(self):
         profile = self.user / "profiles" / "player"
         profile.parent.mkdir()

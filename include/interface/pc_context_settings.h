@@ -48,7 +48,7 @@ namespace pc_context_settings
     public:
         c_rows(c_gui_data *source, long position, int option) :
             m_source(source), m_position(position), m_option(option),
-            m_added(option == PORT_CONTEXT_AIMING ? 2 : 1) {}
+            m_added(option == PORT_CONTEXT_AIMING ? PORT_CONTEXT_GUIDE_SHORTCUT - PORT_CONTEXT_AIMING + 1 : 1) {}
 
         long get_current_item_count_internal() { return m_source->get_current_item_count() + m_added; }
         void get_column_names(long *columns, long *count) { m_source->get_column_names(columns, count); }
@@ -81,7 +81,7 @@ namespace pc_context_settings
             // The controller page draws two columns. Lobbies use a single label.
             if (key == _string_id_name || key == _start_menu_string_display_name)
             {
-                if (m_added == 2) { *value = id; return true; }
+                if (m_added > 1) { *value = id; return true; }
             }
             else if (key != _string_id_value)
                 return false;

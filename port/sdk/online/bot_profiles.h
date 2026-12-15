@@ -7,6 +7,25 @@
 
 #include "../runtime/port_abi.h"
 
+// The local controller that owns the lobby need not be controller zero.
+// A slot may still be registering when the screen changes.
+static inline long port_bot_host_player(const long users[4], unsigned long valid)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        long index = users[i];
+        if ((unsigned long)index < 16 && (valid & (1ul << index))) return index;
+    }
+    return -1;
+}
+
+static inline int port_custom_bot_target(int requested, long slots, int humans)
+{
+    if (humans < 1 || humans >= 16 || requested <= 0) return 0;
+    if (slots <= 0 || slots > 16) slots = 16;
+    if (slots <= humans) return 0;
+    return requested < slots - humans ? requested : (int)slots - humans;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -46,6 +46,7 @@
 #include <X11/keysym.h>
 
 #include "../shaders/shader_pack.h"
+#include "../shaders/managed_shader_abi.h"
 #include "../shaders/xenos_spirv_abi.h"
 
 #define PATH_CAP 2048
@@ -98,6 +99,7 @@ typedef struct {
     int  profile_from_cli;
     int  skip_launcher;
     int  custom_shader_pack;
+    int requested_abi;
     int  reextract;
     int  rebuild_shaders;
     int  force_setup;
@@ -746,7 +748,8 @@ static const char *external_disc_path(const char *disc) {
 }
 
 static int managed_pack_current(void) {
-    if (shader_pack_abi(g_cfg.shader_pack) != XE_ABI_VERSION) return 0;
+    int abi = shader_pack_abi(g_cfg.shader_pack);
+    if (abi != XE_ABI_VERSION && abi != XE_ABI_VERSION_BINDLESS) return 0;
     char pack_dir[PATH_CAP], sidecar[PATH_CAP], text[64];
     parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
     if (g_cfg.shader_abi[0]) {
@@ -808,7 +811,10 @@ static void ui_set_status(int pct, int err, const char *stage, const char *detai
     if (stage) snprintf(g_ui.stage_text, sizeof(g_ui.stage_text), "%s", stage);
     if (detail) snprintf(g_ui.detail_text, sizeof(g_ui.detail_text), "%s", detail);
     pthread_mutex_unlock(&g_ui.lock);
-    if (prepare_only && stage && !err && pct >= 0) {
+    if (g_cfg.requested_abi && !err && pct >= 0) {
+        printf("PROGRESS %d HALO3_SHADER_REPAIR\n", pct);
+        fflush(stdout);
+    } else if (prepare_only && stage && !err && pct >= 0) {
         printf("progress %.2g %s\n", pct / 100.0, stage);
         fflush(stdout);
     }
@@ -1255,6 +1261,10 @@ static void *setup_worker_proc(void *arg) {
     }
 
     if (!g_cfg.custom_shader_pack && (need_pe || did_odst || g_cfg.rebuild_shaders || !managed_pack_current())) {
+        int target_abi = g_cfg.requested_abi;
+        if (!target_abi)
+            target_abi = shader_pack_abi(g_cfg.shader_pack) == XE_ABI_VERSION_BINDLESS ?
+                         XE_ABI_VERSION_BINDLESS : XE_ABI_VERSION;
         char pack_dir[PATH_CAP], maps[PATH_CAP], shaderpack[PATH_CAP], jobs[32], abi[8];
         parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
         ensure_dir_recursive(pack_dir);
@@ -1263,7 +1273,7 @@ static void *setup_worker_proc(void *arg) {
             !join_path(shaderpack, PATH_CAP, g_cfg.bin_dir, "shaderpack") ||
             !prepare_setup_file(output, pack_dir, "halo3_shaders.pack") ||
             snprintf(jobs, sizeof(jobs), "%d", g_cfg.jobs) >= (int)sizeof(jobs) ||
-            snprintf(abi, sizeof(abi), "%d", XE_ABI_VERSION) >= (int)sizeof(abi))
+            snprintf(abi, sizeof(abi), "%d", target_abi) >= (int)sizeof(abi))
             goto staging_failed;
         if (snprintf(pack_manifest, PATH_CAP, "%s.tsv", output->tmp) >= PATH_CAP) {
             pack_manifest[0] = 0;
@@ -1282,7 +1292,7 @@ static void *setup_worker_proc(void *arg) {
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
-        if (rc != 0 || shader_pack_abi(output->tmp) != XE_ABI_VERSION) {
+        if (rc != 0 || shader_pack_abi(output->tmp) != target_abi) {
             ui_set_status(0, 1, "Shader Compilation Failed",
                           rc != 0 && last_err[0] ? last_err : "The helper did not produce a valid ABI 5 shader pack. See setup.log for details.");
             goto finish;
@@ -1331,7 +1341,7 @@ static void *setup_worker_proc(void *arg) {
     if (disc_changed) strcpy(g_cfg.saved_disc_path, external);
     g_cfg.rebuild_shaders = 0;
     if (repair_mode) repair_complete(1);
-    else ui_set_status(prepare_only ? 100 : 0, 0, "Ready to Play",
+    else ui_set_status(prepare_only || g_cfg.requested_abi ? 100 : 0, 0, "Ready to Play",
                   did_odst ? "ODST Disc 2 DLC and Vulkan shaders ready." : "Retail disc and Vulkan shaders ready.");
     ok = 1;
     goto finish;
@@ -3510,7 +3520,7 @@ path_error:
     return 1;
 }
 
-static int launch_game(void) {
+static int launch_game_once(int managed_abi) {
     ensure_dir_recursive(g_cfg.data_dir);
 
     setenv("HALO3_DATA", g_cfg.data_dir, 1);
@@ -3520,7 +3530,11 @@ static int launch_game(void) {
         setenv("HALO3_RELEASE_VERSION", g_cfg.local_version, 1);
     else
         unsetenv("HALO3_RELEASE_VERSION");
-    if (g_cfg.custom_shader_pack) setenv("HALO3_SHADER_PACK", g_cfg.shader_pack, 1);
+    if (managed_abi && !g_cfg.requested_abi)
+        setenv("HALO3_MANAGED_SHADER_ABI", managed_abi == XE_ABI_VERSION_BINDLESS ? "6" : "5", 1);
+    else unsetenv("HALO3_MANAGED_SHADER_ABI");
+    if (g_cfg.custom_shader_pack || managed_abi == XE_ABI_VERSION_BINDLESS)
+        setenv("HALO3_SHADER_PACK", g_cfg.shader_pack, 1);
     else unsetenv("HALO3_SHADER_PACK");
     setenv("HALO3_VULKAN", "1", 0);
     setenv("PORT_STUB_CONTINUE", "1", 0);
@@ -3550,8 +3564,9 @@ static int launch_game(void) {
         return 1;
     }
 
-    // If invoked from a terminal or headless mode, exec directly so stdout/stderr stream live.
-    if (g_cfg.headless || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO)) {
+    // Keep terminal output live even when supervising a possible shader repair.
+    int terminal = g_cfg.headless || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO);
+    if (terminal && (!managed_abi || g_cfg.requested_abi)) {
         char *const argv[] = { game_bin, NULL };
         execv(game_bin, argv);
         fprintf(stderr, "halo3: failed to exec %s: %s\n", game_bin, strerror(errno));
@@ -3568,7 +3583,7 @@ static int launch_game(void) {
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (pid == 0) {
-        int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = terminal ? -1 : open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
             dup2(fd, STDERR_FILENO);
@@ -3580,11 +3595,13 @@ static int launch_game(void) {
     }
 
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return 1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
 
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (terminal || h3_shader_retry(code, managed_abi, g_cfg.requested_abi)) return code;
     if (code != 0 && elapsed < 5.0) {
         char msg[PATH_CAP + 256];
         snprintf(msg, sizeof(msg),
@@ -3597,6 +3614,28 @@ static int launch_game(void) {
 }
 
 #include "launcher_reloaded.h"
+
+static int launch_game(void) {
+    int abi = g_cfg.custom_shader_pack ? 0 : shader_pack_abi(g_cfg.shader_pack);
+    int code = launch_game_once(abi);
+    int target = h3_shader_retry(code, abi, g_cfg.requested_abi);
+    if (!target) return code;
+
+    // Keep the last known pack until all staged output and repair hashes validate.
+    // Only the shaders need rebuilding. Never re-extract media or change the player.
+    g_cfg.requested_abi = target;
+    g_cfg.rebuild_shaders = 1;
+    g_cfg.jobs = 1;
+    g_cfg.iso_path[0] = g_cfg.odst_dlc_src[0] = 0;
+    g_ui.cancel_requested = 0;
+    fprintf(stderr, "Halo 3: preparing compatible shaders (ABI %d)...\n", target);
+    g_ui.wake_pipe[0] = g_ui.wake_pipe[1] = -1;
+    if ((intptr_t)setup_worker_proc(NULL)) {
+        if (!g_cfg.headless) show_fatal_error(g_ui.stage_text, g_ui.detail_text);
+        return 1;
+    }
+    return launch_game_once(target);
+}
 
 int main(int argc, char **argv) {
     g_main_argc = argc;

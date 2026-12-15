@@ -13,6 +13,9 @@ public:
     virtual void initialize();
     virtual void post_initialize();
     virtual void update(unsigned long current_milliseconds);
+#if !defined(_XBOX) || defined(__clang__)
+    virtual void update_render_state(unsigned long current_milliseconds);
+#endif
     virtual bool handle_controller_input_message(const c_controller_input_message *message);
 protected:
     virtual c_gui_list_item_widget *create_list_item_widget(const s_list_item_widget_block *list_item_widget_block);

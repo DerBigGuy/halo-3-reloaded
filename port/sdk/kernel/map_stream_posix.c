@@ -90,7 +90,23 @@ void port_stream_host_cancel(port_stream_block *block)
 {
     // A pread already in progress may still return. Its private storage
     // remains reserved until the worker publishes ready.
-    __atomic_store_n(&((posix_read *)block)->cancelled, 1, __ATOMIC_RELEASE);
+    posix_read *r = (posix_read *)block;
+    __atomic_store_n(&r->cancelled, 1, __ATOMIC_RELEASE);
+    // A queued read must not wait behind a stalled pread on an unrelated map.
+    // Only the worker owns an already dequeued request.
+    pthread_mutex_lock(&queue_lock);
+    posix_read *previous = 0;
+    for (posix_read *p = head; p; previous = p, p = p->next) {
+        if (p != r) continue;
+        if (previous) previous->next = r->next;
+        else head = r->next;
+        if (tail == r) tail = previous;
+        r->next = 0;
+        r->block.error = 995;
+        __atomic_store_n(&r->ready, 1, __ATOMIC_RELEASE);
+        break;
+    }
+    pthread_mutex_unlock(&queue_lock);
 }
 
 void port_stream_host_close(port_stream_block *block)

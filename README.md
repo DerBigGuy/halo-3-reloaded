@@ -91,8 +91,13 @@ You can invite friends into your party too. You don't need to set up your router
 ### Controls and settings
 
 - **Controllers** work out of the box. Up to 4 players can play split-screen on one PC.
+- **Steam Deck and other controllers** can use **Settings → Controls → Guide Shortcut** if the system takes the Guide button. Turn on **Back + Start**, then hold Back and press Start to open the in-game Guide. The shortcut is off by default.
 - **Keyboard and mouse** are fully supported, and every key can be changed.
 - **Settings:** press **F1** (or Start) and open **Settings** for graphics, controls and audio.
+
+### Compatible shaders
+
+On Windows and Linux, some Vulkan devices have fewer sampler slots than the standard shader pack needs. If the selected device supports the alternate format, the bundled launcher prepares compatible shaders from your installed maps and retries once. Keep the disc folder connected during preparation. If it fails, check the game data folder’s `setup.log`. The previous pack stays in place. Custom shader packs are managed separately.
 
 ### Xbox 360 Forge maps
 

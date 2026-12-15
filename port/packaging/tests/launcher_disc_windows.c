@@ -25,6 +25,13 @@ int wmain(int argc, wchar_t **argv) {
         fixture(argv[2], pe, sizeof(pe));
         return 0;
     }
+    if (exe && !wcscmp(exe, L"\\halo3.exe")) {
+        assert(getenv("TEST_ABI"));
+        const char *abi = getenv("HALO3_MANAGED_SHADER_ABI");
+        if (abi && strcmp(abi, getenv("TEST_ABI"))) return *abi == '5' ? H3_REQUEST_ABI6 : H3_REQUEST_ABI5;
+        assert((getenv("HALO3_SHADER_PACK") != NULL) == (*getenv("TEST_ABI") == '6'));
+        return 0;
+    }
     if (exe && !wcscmp(exe, L"\\shaderpack.exe")) {
         struct s_shader_pack_file_header_v3 h = {
             .magic = SHADER_PACK_MAGIC, .version = SHADER_PACK_VERSION_XENOS,
@@ -32,14 +39,37 @@ int wmain(int argc, wchar_t **argv) {
             .module_count = 1, .xenos_count = 1, .blob_size = 1, .blob_offset = sizeof(h) + 1,
             .table_crc32 = 0xd202ef8d // CRC of one zero byte
         };
-        unsigned char bytes[sizeof(h) + 2] = {0};
+        assert(argc >= 12 && !wcscmp(argv[2], L"--xenos-abi"));
+        if (getenv("TEST_BAD_SHADER")) return 1;
+        if (!wcscmp(argv[3], L"6")) {
+            h.abi_version = XE_ABI_VERSION_BINDLESS;
+            h.header_size = sizeof(struct s_shader_pack_file_header_v3_abi6);
+            h.blob_offset = h.header_size + 1;
+            h.file_size = h.header_size + 2;
+        } else assert(!wcscmp(argv[3], L"5"));
+        unsigned char bytes[sizeof(struct s_shader_pack_file_header_v3_abi6) + 2] = {0};
         memcpy(bytes, &h, sizeof(h));
         assert(argc >= 12 && dir_exists(argv[7]) && valid_pe(argv[9]));
-        fixture(argv[11], bytes, sizeof(bytes));
+        fixture(argv[11], bytes, h.file_size);
         return 0;
     }
     assert(init_defaults() && parse_args(argc, argv) == 0);
     load_launcher_prefs();
+    if (getenv("TEST_ABI")) {
+        assert(h3_legacy_layout_fits(192, 128, 6, 6, 2));
+        assert(!h3_legacy_layout_fits(64, 200, 6, 6, 2));
+        assert(!h3_shader_retry(1, 5, 0) && !h3_shader_retry(86, 0, 0) && !h3_shader_retry(86, 5, 1));
+        g_cfg.headless = 1;
+        assert(check_setup_ready(NULL, 0));
+        int rc = launch_game();
+        if (getenv("TEST_BAD_SHADER")) {
+            assert(rc != 0 && shader_pack_abi(g_cfg.shader_pack) == XE_ABI_VERSION);
+            return 0;
+        }
+        assert(!rc && shader_pack_abi(g_cfg.shader_pack) == atoi(getenv("TEST_ABI")));
+        assert(check_setup_ready(NULL, 0));
+        return rc;
+    }
     InitializeCriticalSection(&g_ui.lock);
     if (getenv("TEST_RECOVER")) {
         begin_repair(REPAIR_SCAN);

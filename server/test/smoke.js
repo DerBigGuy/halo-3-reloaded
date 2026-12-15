@@ -110,7 +110,8 @@ const testWindows = [[filetime('2010-09-02T18:00:00Z'), filetime('2010-09-06T09:
     [filetime('2010-09-09T18:00:00Z'), filetime('2010-09-13T09:00:00Z')]];
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'matchmaking_hopper_011.bin'), buildTestHopperBlf(10, 10, testWindows));
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'manifest_001.bin'),
-    buildTestManifestBlf(['/default_hoppers/matchmaking_hopper_011.bin', '/default_hoppers/network_configuration_125.bin']));
+    buildTestManifestBlf(['/default_hoppers/matchmaking_hopper_011.bin', '/default_hoppers/dynamic_hopper_statistics.bin',
+        '/default_hoppers/network_configuration_125.bin']));
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', API_PORT: API, RELAY_PORT: RELAY,
@@ -255,6 +256,31 @@ async function main() {
     b.sock.send(data, RELAY, '127.0.0.1');
 
     // a hosts a matchmaking lobby in hopper 109
+    const rawStorageBytes = (req) => new Promise((resolve, reject) => {
+        const s = net.connect(STORAGE, '127.0.0.1', () => s.write(req));
+        const chunks = [];
+        s.on('data', (c) => chunks.push(c));
+        s.on('end', () => {
+            const full = Buffer.concat(chunks);
+            const sep = full.indexOf('\r\n\r\n');
+            resolve({ head: full.subarray(0, sep).toString('latin1'), body: full.subarray(sep + 4) });
+        });
+        s.on('error', reject);
+    });
+    async function populations() {
+        const { body: data } = await rawStorageBytes('GET /storage/title/tracked/11855/default_hoppers/dynamic_hopper_statistics.bin HTTP/1.0\r\n\r\n');
+        assert.strictEqual(data.length, 337);
+        assert.strictEqual(data.toString('ascii', 48, 52), 'mmhs');
+        assert.strictEqual(data.readUInt32BE(332), 320);
+        const [, status] = await call('GET', '/status');
+        assert.strictEqual(data.readUInt32BE(60), status.playersOnlineByGame.halo3);
+        const table = new Map();
+        for (let at = 64; at < 320; at += 8)
+            table.set(data.readUInt32BE(at), data.readUInt32BE(at + 4));
+        assert.strictEqual(table.get(101), 0, 'configured but empty');
+        return table;
+    }
+    assert.strictEqual((await populations()).has(109), false);
     const sid = '8A1F33C07E2B9D04';
     const props = [{ id: '10000015', type: 'int32', value: 109 }];
     const ctxs = [{ id: '0000800A', value: 1 }, { id: '0000800B', value: 3 }];
@@ -283,6 +309,7 @@ async function main() {
     assert.strictEqual(st, 200);
     [st, body] = await call('GET', `${T}/sessions/${sid}`, undefined, b.token);
     assert.strictEqual(body.filledPublicSlots, 3);
+    assert.strictEqual((await populations()).get(109), 3, 'host, guest and peer counted once');
     assert.strictEqual(body.openPublicSlots, 1);
     [st] = await call('POST', `${T}/sessions/${sid}/join`, { players: [{ xuid: '0009000000000AAA' },
         { xuid: '0009000000000BBB' }] }, b.token);
@@ -728,6 +755,7 @@ async function main() {
 
     [st] = await call('DELETE', `${T}/sessions/${sid}`, undefined, b.token);
     assert.strictEqual(st, 200);
+    assert.strictEqual((await populations()).has(109), false, 'no stale snapshot after deletion');
     [st] = await call('GET', `${T}/sessions/${sid}`, undefined, a.token);
     assert.strictEqual(st, 404);
     [st] = await call('POST', '/xlive/v1/relay/ticket', {}, 'bogus');
@@ -1346,17 +1374,6 @@ async function main() {
     // matchmaking_hopper_011.bin from manifest_001.bin so clients do not reject the widened file against the old hash;
     // the weekend rotation moves each dated playlist on by whole two-week turns to its current or next weekend
     {
-        const rawStorageBytes = (req) => new Promise((resolve, reject) => {
-            const s = net.connect(STORAGE, '127.0.0.1', () => s.write(req));
-            const chunks = [];
-            s.on('data', (c) => chunks.push(c));
-            s.on('end', () => {
-                const full = Buffer.concat(chunks);
-                const sep = full.indexOf('\r\n\r\n');
-                resolve({ head: full.subarray(0, sep).toString('latin1'), body: full.subarray(sep + 4) });
-            });
-            s.on('error', reject);
-        });
         // fetch manifest first (as the game does)
         const man = await rawStorageBytes('GET /storage/title/tracked/11855/default_hoppers/manifest_001.bin HTTP/1.0\r\n\r\n');
         assert.ok(man.head.startsWith('HTTP/1.1 200'), man.head);

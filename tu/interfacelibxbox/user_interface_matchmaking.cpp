@@ -394,6 +394,10 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
     bool in_squad_session = false;
     if (g_network_life_cycle_globals.initialized) {
       c_network_session *current = g_network_life_cycle_globals.manager.m_active_squad_session;
+#if !defined(_XBOX) || defined(__clang__)
+      if (!current)
+        return;
+#endif
       if (current->current_local_state() != 0) {
         squad_session = current;
         in_squad_session = true;
@@ -410,13 +414,23 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
     }
     statistics_updated = set_result;
   } else {
+#if !defined(_XBOX) || defined(__clang__)
+    // The host refreshes the counts even when the party stays in one playlist.
+    if (hopper == 0xffff)
+        return;
+#else
     if (hopper == 0xffff || *last_hopper == hopper)
       return;
+#endif
     long has_statistics = false;
     c_network_session *squad_session = 0;
     bool in_squad_session = false;
     if (g_network_life_cycle_globals.initialized) {
       c_network_session *current = g_network_life_cycle_globals.manager.m_active_squad_session;
+#if !defined(_XBOX) || defined(__clang__)
+      if (!current)
+        return;
+#endif
       if (current->current_local_state() != 0) {
         squad_session = current;
         in_squad_session = true;
@@ -430,6 +444,12 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
             &membership->matchmaking_hopper_statistics;
         if (parameter->get_allowed())
           hopper_data = parameter->get();
+#if !defined(_XBOX) || defined(__clang__)
+        if (!hopper_data || (*last_hopper == hopper &&
+            statistics->total_population == hopper_data->total_population &&
+            statistics->hopper_population == hopper_data->hopper_population))
+          return;
+#endif
         long total_population = hopper_data->total_population;
         has_statistics = true;
         statistics->total_population = total_population;

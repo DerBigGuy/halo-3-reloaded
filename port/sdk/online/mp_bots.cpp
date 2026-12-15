@@ -479,10 +479,9 @@ static void sync_virtual_bot_peer_properties(c_network_session *session)
 // when it joins can be trusted once the host switches to a team game or changes sides. Run from the lobby idle tick:
 // people stay where they chose to be, the teams in play are the ones people are on (two at least), and bots are moved,
 // as few as possible, until no team in play is more than one player bigger than another.
-static void balance_custom_bot_teams(c_network_session *session)
+static void balance_custom_bot_teams(c_network_session *session, const c_game_variant *variant)
 {
-    const c_game_variant *variant = user_interface_game_settings_get_game_variant();
-    if (!variant || !variant->has_teams())
+    if (!variant || (unsigned long)variant->engine_type >= k_game_engine_type_count || !variant->has_teams())
         return;
     const c_network_session_membership *membership = session->get_session_membership();
     if (!membership || !membership->has_membership())
@@ -650,8 +649,13 @@ static bool add_virtual_bot_peer(c_network_session *session, unsigned __int64 fo
     unsigned __int64 party_nonce = forced_party_nonce ? forced_party_nonce : join_nonce;
 
     long host_peer_index = membership->local_peer_index();
-    const s_network_session_peer *host_peer = (host_peer_index >= 0) ? membership->get_peer(host_peer_index) : 0;
-    long peer_version = host_peer ? host_peer->peer_version : 12070;
+    if ((unsigned long)host_peer_index >= 16 || !membership->is_peer_valid(host_peer_index))
+        return false;
+    const s_network_session_peer *host_peer = membership->get_peer(host_peer_index);
+    const long local_player = port_bot_host_player(host_peer->user_player_indices, membership->get_player_valid_mask());
+    if (assign_custom_team && local_player == -1)
+        return false; // local player registration can trail the switch to Custom Games
+    long peer_version = host_peer->peer_version;
 
     // Note: c_network_session_membership::add_peer takes (join_nonce, party_nonce) and stores them as
     // peer->party_nonce = arg4, peer->join_nonce = arg5! Pass party_nonce first so peer->party_nonce matches.
@@ -666,7 +670,7 @@ static bool add_virtual_bot_peer(c_network_session *session, unsigned __int64 fo
 
     unsigned __int64 xuid = bot_profile_xuid(persona_idx); // the same in every match: its statistics follow it
     bool is_online = (session->m_session_class == _network_session_class_xbox_live);
-    const s_network_session_player *host_player = (host_peer_index >= 0) ? membership->get_player_from_peer(host_peer_index, 0) : 0;
+    const s_network_session_player *host_player = local_player >= 0 ? membership->get_player(local_player) : 0;
 
     // Start from the host player's client configuration so all capability/permission flags match Halo 3's checks
     // (note the decompiled field names: online=is-silver-or-gold-live, silver=is-online-enabled,
@@ -7150,6 +7154,11 @@ extern "C" void port_bots_session_idle(void *network_session)
     if (!session->is_host() || !session->established())
         return;
 
+    const c_network_session_membership *roster = session->get_session_membership();
+    if (!roster || !roster->has_membership() || (unsigned long)roster->local_peer_index() >= 16 ||
+        !roster->is_peer_valid(roster->local_peer_index()))
+        return;
+
     // 1. Always keep virtual bot peer properties (map status, connectivity, arbitration flags) synced to host.
     sync_virtual_bot_peer_properties(session);
     bot_profiles_session_update(session); // and each bot's own statistics (mp_bots_profiles.inl)
@@ -7171,7 +7180,7 @@ extern "C" void port_bots_session_idle(void *network_session)
     // 3. Squad session: manage Custom Games bots (Start Menu > Settings > Network > Custom Game Bots).
     if (session->m_session_type == _network_session_type_squad) {
         c_network_session_parameters *params = session->get_session_parameters();
-        if (!params)
+        if (!params || !params->m_parameters.session_mode.get_allowed())
             return;
         long mode = params->m_parameters.session_mode.get();
         // Only modify roster while sitting idle in pre-game lobby (mode == 1).
@@ -7183,17 +7192,17 @@ extern "C" void port_bots_session_idle(void *network_session)
             return;
         g_last_custom_sync_ms = now_ms;
 
-        bool in_custom_games = false;
-        if (params->m_parameters.ui_game_mode.get_allowed()) {
-            const e_gui_game_mode *ui_mode = params->m_parameters.ui_game_mode.get();
-            if (ui_mode && *ui_mode == _gui_game_mode_multiplayer)
-                in_custom_games = true;
-        }
+        // Unpublished parameters during a lobby transition do not mean the player left.
+        if (!params->m_parameters.ui_game_mode.get_allowed())
+            return;
+        const e_gui_game_mode *ui_mode = params->m_parameters.ui_game_mode.get();
+        if (!ui_mode)
+            return;
 
         const c_network_session_membership *membership = session->get_session_membership();
         int cur_bots = count_virtual_bot_peers(membership);
 
-        if (!in_custom_games) {
+        if (*ui_mode != _gui_game_mode_multiplayer) {
             // Left Custom Games (e.g. switched to Matchmaking, Campaign, Forge, or Theater): remove Custom Games bots!
             if (cur_bots > 0)
                 remove_all_virtual_bot_peers(session);
@@ -7201,6 +7210,10 @@ extern "C" void port_bots_session_idle(void *network_session)
         }
 
         int desired_bots = port_config_custom_bots();
+        // The UI can already say Custom Games while the new session's rules are
+        // still unavailable. Never balance against a previous screen's variant.
+        const c_game_variant *variant = params->m_parameters.game_variant.get_allowed()
+            ? params->m_parameters.game_variant.get() : 0;
         // cross-play: no bots in a lobby with another port's player (none added while it is not known yet). A Local
         // lobby has nobody else in it, so there is nothing to ask.
         const int other_port = session->m_session_class == _network_session_class_offline
@@ -7210,18 +7223,19 @@ extern "C" void port_bots_session_idle(void *network_session)
         else if (other_port == -1 && desired_bots > cur_bots)
             desired_bots = cur_bots;
         int humans = count_human_players(membership);
-        int max_bots = 16 - humans;
-        if (max_bots < 0)
-            max_bots = 0;
-        if (desired_bots > max_bots)
-            desired_bots = max_bots;
+        if (desired_bots && (!variant || variant->engine_type <= _game_engine_type_none ||
+            variant->engine_type >= k_game_engine_type_count || !humans))
+            return;
+        long slots = membership->m_current_membership.public_slot_count +
+                     membership->m_current_membership.private_slot_count;
+        desired_bots = port_custom_bot_target(desired_bots, slots, humans);
 
         if (cur_bots < desired_bots)
             add_virtual_bot_peer(session, 0, true);
         else if (cur_bots > desired_bots)
             remove_one_virtual_bot_peer(session);
-        else
-            balance_custom_bot_teams(session); // the lobby has all its bots: keep the teams even
+        else if (cur_bots)
+            balance_custom_bot_teams(session, variant); // the lobby has all its bots: keep the teams even
 
         // For the simulation director: when the Custom Games lobby was last seen, and since when it has had all
         // of its bots.

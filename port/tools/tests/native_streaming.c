@@ -37,6 +37,14 @@ typedef struct {
 
 static test_read_block *latest;
 static unsigned clock_ms, error_code, owner = 1, live, stops, callbacks;
+static unsigned timeouts, short_reads;
+void PORT_MS_ABI port_write_error(const char *text)
+{
+    CHECK(!busy);
+    if (strstr(text, "timed out")) ++timeouts;
+    else if (strstr(text, "ended early")) ++short_reads;
+    else abort();
+}
 static int file;
 
 unsigned long PORT_MS_ABI GetTickCount(void) { return clock_ms; }
@@ -86,7 +94,11 @@ unsigned port_stream_host_start(port_stream_block *block, unsigned long long off
 }
 
 int port_stream_host_done(port_stream_block *block) { return ((test_read_block *)block)->ready; }
-void port_stream_host_cancel(port_stream_block *block) { ((test_read_block *)block)->cancelled = 1; }
+void port_stream_host_cancel(port_stream_block *block)
+{
+    CHECK(!((test_read_block *)block)->cancelled);
+    ((test_read_block *)block)->cancelled = 1;
+}
 void port_stream_host_stop(void) { ++stops; }
 
 void port_stream_host_close(port_stream_block *block)
@@ -221,6 +233,8 @@ int main(void)
     CHECK(port_cache_io_read_page(&file, data, 6000, 8192, &page, cancelled));
     test_read_block *late = latest;
     port_cache_io_cancel_page(&page);
+    port_cache_io_cancel_page(&page);
+    CHECK(late->cancelled && callbacks == 0 && !port_stream_check_marker(&page));
     owner = 2;
     CHECK(!SleepEx(0, 1) && !callbacks);
     owner = 1;
@@ -241,6 +255,11 @@ int main(void)
     CHECK(port_stream_next(&arena, 0, &slot, &bytes, &marker) == 1);
     CHECK(slot == 7 && marker == &token && bytes == payload && !live);
     CHECK(data[0] == 42 && data[payload - 1] == 17 && !data[payload]);
+    CHECK(!short_reads && !timeouts);
+    CHECK(port_stream_submit(&arena, 3, &file, 0, 6000, 8192, data, &token));
+    finish(latest, 5000, 42);
+    CHECK(port_stream_next(&arena, 0, &slot, &bytes, &marker) == 1);
+    CHECK(bytes == 5000 && short_reads == 1 && !live);
 
     // A deadline that crosses tick wraparound releases the marker exactly once.
     clock_ms = ~0u - 42;
@@ -248,7 +267,9 @@ int main(void)
     clock_ms += PORT_STREAM_DEADLINE_MS;
     CHECK(port_stream_next(&arena, 0, &slot, &bytes, &marker) == -1);
     CHECK(error_code == 1460 && slot == 3 && marker == &token && !bytes && latest->cancelled);
+    CHECK(timeouts == 1);
     finish(latest, 4096, 33);
+    CHECK(port_stream_check_marker(&token) && !live);
     CHECK(!port_stream_next(&arena, 0, &slot, &bytes, &marker) && !marker && !live && data[0] == 42);
     // A device can retain the private block beyond shutdown's wait budget.
     // The exit fallback may collect it only after the device has finished.

@@ -1208,14 +1208,33 @@ extern "C" void simulation_write_snippet_snapshot(bool force)
   if (!exists && !force && cooperative) {
     if (!g_saved_film_work_globals.buffer)
       g_saved_film_work_globals.buffer = saved_film_get_async_buffer();
+#if !defined(_XBOX) || defined(__clang__)
+    if (!g_saved_film_work_globals.buffer || !game_state_globals.game_state_buffer)
+      return;
+#endif
     if (g_saved_film_work_globals.buffer->ready_to_write()) {
       bool seekable = false;
+#if !defined(_XBOX) || defined(__clang__)
+      long previous = saved_film_snippet_find_best_marker_for_tick(g_saved_film_work_globals.markers, tick, true);
+      seekable = (unsigned long)previous >= 16 ||
+        tick - g_saved_film_work_globals.markers[previous].tick >= g_saved_film_work_globals.playback_length / 9;
+#else
       if (saved_film_get_marker_count(g_saved_film_work_globals.markers) == 0 ||
         tick - g_saved_film_work_globals.markers[saved_film_snippet_find_best_marker_for_tick(g_saved_film_work_globals.markers, tick, true)].tick >=
           g_saved_film_work_globals.playback_length / 9)
         seekable = true;
+#endif
       s_saved_film_snippet_marker *entry = saved_film_new_work_entry(g_saved_film_work_globals.markers, seekable);
+#if !defined(_XBOX) || defined(__clang__)
+      if (!entry)
+        return;
+      if (!g_saved_film_work_globals.buffer->set_position(entry->buffer_offset)) {
+        entry->recorded = false;
+        return;
+      }
+#else
       g_saved_film_work_globals.buffer->set_position(entry->buffer_offset);
+#endif
       game_state_lock_and_halt_render_thread(0x100);
       long bytes_written = 0;
       char *buffer = game_state_globals.game_state_buffer;
@@ -1230,6 +1249,10 @@ extern "C" void simulation_write_snippet_snapshot(bool force)
           success = true;
       }
       game_state_unlock_and_resume_render_thread(0x100);
+#if !defined(_XBOX) || defined(__clang__)
+      if (!success)
+        entry->recorded = false;
+#endif
     }
     if (!success && !g_saved_film_timer_globals.request_pending) {
       g_saved_film_timer_globals.request_pending = true;

@@ -899,6 +899,7 @@ static port_kbm_bindings g_bindings;               // as of g_bindings_revision
 static unsigned long g_bindings_revision = ~0ul;
 static port_kbm_mapping g_layout[PORT_KBM_CODE_COUNT];
 static int g_control_keys[22]; // XInput buttons, triggers and four movement directions
+static int g_main_menu_start_key; // display only, owned by the input thread
 static int g_action_keys[PORT_KBM_ACTION_COUNT];
 static unsigned g_layout_weapon_context;
 static unsigned g_previous_actions;
@@ -1139,8 +1140,19 @@ int port_input_keyboard_state(port_input_gamepad *out)
             down[PORT_KBM_WHEEL_UP] = down[PORT_KBM_WHEEL_DOWN] = 0;
             g_previous_actions = 0;
         }
-        for (unsigned bit = 0; bit < sizeof(g_control_keys) / sizeof(g_control_keys[0]); ++bit)
-            __atomic_store_n(&g_control_keys[bit], port_kbm_context_button_key(role, 1u << bit, &g_bindings, next), __ATOMIC_RELAXED);
+        // The main menu still renders under Settings and the Guide. Its Start glyph
+        // must not turn into the overlay's Start binding (or "Unbound"). Input stays
+        // on the active layout so Escape can still go back in the overlay.
+        if (!port_kbm_menu_context(role) && !port_kbm_guide_context(role))
+            g_main_menu_start_key = 0;
+        for (unsigned bit = 0; bit < sizeof(g_control_keys) / sizeof(g_control_keys[0]); ++bit) {
+            int key = port_kbm_context_button_key(role, 1u << bit, &g_bindings, next);
+            if ((1u << bit) == PORT_XINPUT_START) {
+                if (role == k_kbm_main_menu) g_main_menu_start_key = key;
+                else if (g_main_menu_start_key) key = g_main_menu_start_key;
+            }
+            __atomic_store_n(&g_control_keys[bit], key, __ATOMIC_RELAXED);
+        }
         for (int a = 0; a < PORT_KBM_ACTION_COUNT; ++a)
             __atomic_store_n(&g_action_keys[a], port_kbm_context_action_key(a, &g_bindings, next), __ATOMIC_RELAXED);
         __builtin_memcpy(g_layout, next, sizeof(next));

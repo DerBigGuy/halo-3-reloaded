@@ -490,7 +490,9 @@ void saved_film_close(void)
     g_saved_film_recording_globals.async_buffer.close_file();
     g_saved_film_recording_globals.async_buffer.release_storage(&g_saved_film_allocator);
     g_saved_film_recording_globals.film.close();
+#if defined(_XBOX) && !defined(__clang__)
     g_saved_film_recording_globals.film.close();
+#endif
     g_saved_film_recording_globals.film.m_async_buffer.release_storage(&g_saved_film_allocator);
     saved_film_reset_recording_state();
     if (g_saved_film_slots.initialized)
@@ -498,12 +500,18 @@ void saved_film_close(void)
         s_saved_film_async_state *slots = g_saved_film_slots.streams;
         for (long i = 0; i < 2; i++)
             async_double_buffer_flush(&slots[i].async_buffer);
+#if !defined(_XBOX) || defined(__clang__)
+        // The history file belongs to stream zero. Closing it must not acquire a
+        // new reference while another stream owns the shared scratch memory.
+        slots[0].async_buffer.close_file();
+#else
         c_async_double_buffer *buffer = saved_film_get_async_buffer();
         long count = g_saved_film_slots.streams[0].count - 1;
         g_saved_film_slots.streams[0].count = count;
         if (count == 0)
             g_saved_film_slots.streams[0].state = count;
         buffer->close_file();
+#endif
     }
     if (g_saved_film_work_globals.buffer)
     {
@@ -1437,7 +1445,12 @@ bool c_saved_film::close()
         }
         break;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (!m_async_buffer.close_file())
+        success = false;
+#else
     m_async_buffer.close_file();
+#endif
     if (rename_file && success) {
         c_static_string<256> name;
         char temporary_name[256];
@@ -1446,7 +1459,11 @@ bool c_saved_film::close()
         strncpy(name.m_string, temporary_name, sizeof(name.m_string));
         name.m_string[255] = 0;
         name.append(".film");
+#if !defined(_XBOX) || defined(__clang__)
+        success = file_rename(&m_file_reference, name.m_string);
+#else
         file_rename(&m_file_reference, name.m_string);
+#endif
     }
     if (!saved_film_controller_index_invalid(m_cached_controller_index)) {
         c_content_catalogue *catalogue = (c_content_catalogue *)&content_catalogues().catalogues[m_cached_controller_index];
@@ -1539,6 +1556,10 @@ bool c_saved_film::header_valid(const s_blf_saved_film *film, bool ignore_versio
 {
     bool valid = true;
     long payload_size = film->m_data.header.chunk_size;
+#if !defined(_XBOX) || defined(__clang__)
+    if (payload_size < 12)
+        return false; // the data chunk size includes its own BLF header
+#endif
     if (payload_size < 0 || payload_size + sizeof(s_blf_saved_film) > 0x6400000)
         valid = false;
     if (valid && !ignore_version) {
@@ -1715,6 +1736,10 @@ extern "C" void saved_film_initialize_history_storage(e_map_memory_configuration
     {
         saved_film_initialize_memory(&g_saved_film_slots);
         c_async_double_buffer *buffer = saved_film_get_async_buffer();
+#if !defined(_XBOX) || defined(__clang__)
+        if (!buffer)
+            return;
+#endif
         long count = g_saved_film_slots.streams[0].count - 1;
         g_saved_film_slots.streams[0].count = count;
         if (count == 0)
@@ -1739,10 +1764,23 @@ extern "C" void saved_film_update_state_checkpoint(void)
         {
             if (!g_saved_film_work_globals.buffer)
                 g_saved_film_work_globals.buffer = saved_film_get_async_buffer();
+#if !defined(_XBOX) || defined(__clang__)
+            if (!g_saved_film_work_globals.buffer || !game_state_globals.game_state_buffer)
+                return;
+#endif
             if (g_saved_film_work_globals.buffer->ready_to_write())
             {
                 s_saved_film_work_entry *entry = saved_film_new_work_entry(g_saved_film_work_globals.entries, true);
+#if !defined(_XBOX) || defined(__clang__)
+                if (!entry)
+                    return;
+                if (!g_saved_film_work_globals.buffer->set_position(entry->buffer_offset)) {
+                    entry->flags[2] = 0; // never publish a checkpoint that was not written
+                    return;
+                }
+#else
                 g_saved_film_work_globals.buffer->set_position(entry->buffer_offset);
+#endif
                 long bytes_written = 0;
                 char *buffer = game_state_globals.game_state_buffer;
                 entry->checksum = fast_checksum_buffer(
@@ -1756,6 +1794,10 @@ extern "C" void saved_film_update_state_checkpoint(void)
                     if (bytes_written == 0x7e0000 && g_saved_film_work_globals.buffer->flush())
                         success = true;
                 }
+#if !defined(_XBOX) || defined(__clang__)
+                if (!success)
+                    entry->flags[2] = 0;
+#endif
             }
         }
         if (!success)
@@ -1874,6 +1916,10 @@ extern "C" s_saved_film_work_entry *saved_film_new_work_entry(s_saved_film_work_
         index = saved_film_work_entry_find_free(entries);
     if (index == -1)
         index = saved_film_find_evictable_work_entry(entries);
+#if !defined(_XBOX) || defined(__clang__)
+    if ((unsigned long)index >= 16)
+        return 0;
+#endif
     s_saved_film_work_entry *entry = &entries[index];
     saved_film_work_entry_reset(entry);
     entries[index].buffer_offset = index * 0x7f0000;
@@ -1935,6 +1981,10 @@ extern "C" int saved_film_find_evictable_work_entry(s_saved_film_work_entry *ent
         row += sizeof(s_saved_film_work_entry) * 4;
     } while (i < 16);
 
+#if !defined(_XBOX) || defined(__clang__)
+    if (best < 0)
+        return -1; // all slots are protected checkpoints
+#endif
     s_saved_film_work_entry *best_record = entries + best;
     // match: 0x291858: retain the byte cursor and zero-offset value load to preserve the native loop anchor.
     row = (char *)entries + 28;
@@ -3070,9 +3120,17 @@ struct s_map_variant_validation;
 // @address 0x290d78 saved_film_load_game_state
 extern "C" bool saved_film_load_game_state(long index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if ((unsigned long)index >= 16 || !g_saved_film_work_globals.entries[index].active)
+        return false;
+#endif
     bool success = false;
     s_saved_film_work_entry *entry = &g_saved_film_work_globals.entries[index];
     c_async_double_buffer *buffer = saved_film_get_async_buffer();
+#if !defined(_XBOX) || defined(__clang__)
+    if (!buffer)
+        return false;
+#endif
     long count = g_saved_film_slots.streams[0].count - 1;
     g_saved_film_slots.streams[0].count = count;
     if (count == 0)

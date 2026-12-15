@@ -86,6 +86,7 @@ enum port_setting {
     PORT_SETTING_KBM_PRESET,    // [input]   kbm_preset     HALO3_KBM_PRESET     modern | classic                 (live)
     PORT_SETTING_VIBRATION,     // [input]   vibration      HALO3_VIBRATION      0 (off) .. 100 (percent)         (live)
     PORT_SETTING_CONTROLLER_AIMING, // [input] controller_aiming HALO3_CONTROLLER_AIMING original | modern         (live)
+    PORT_SETTING_GUIDE_SHORTCUT, // [input] guide_shortcut HALO3_GUIDE_SHORTCUT 0 | 1 (live)
     PORT_SETTING_NATIVE_STREAMING, // [engine] native_streaming HALO3_NATIVE_STREAMING 1 | 0 (restart)
     // [bindings] <action> = <inputs>: one per keyboard and mouse action (kbm_bindings.h's PORT_KBM_ACTIONS, in its
     // order: PORT_SETTING_BINDING_FIRST + port_kbm_action), "space", "1, wheel", "none"; no variable (live)
@@ -157,6 +158,7 @@ PORT_MS_ABI float port_config_field_of_view(void); // the player's view in degre
 PORT_MS_ABI int port_config_centered_crosshair(void); // 0 lowered (Halo 3's own), 1 centered
 PORT_MS_ABI int port_config_coop_4p(void);     // 1 on, 0 off
 PORT_MS_ABI int port_config_vibration(void);   // controller rumble strength: 0 (off) .. 100 percent
+PORT_MS_ABI int port_config_guide_shortcut(void);
 // The volume settings: 0 (off) .. 100 percent of `setting` (one of PORT_SETTING_VOLUME_*).
 PORT_MS_ABI int port_config_volume_percent(int setting);
 // What a sound of Halo 3's sound class `sound_class` (the 'sncl' tag's index, sound_classes.cpp's sound_class_names)

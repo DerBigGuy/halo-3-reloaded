@@ -22,6 +22,11 @@
 
 #include "interface/controller_types.h"
 #include "interface/controller_inline.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/gui_screens/start_menu/start_menu_string_ids.h"
+#include "interface/user_interface_utilities.h"
+#include "interface/gui_widget_navigation.h"
+#endif
 
 
 extern "C" {
@@ -387,6 +392,22 @@ static __forceinline long start_menu_settings_appearance_colors_color_index(c_gu
     return minimum(maximum(((c_gui_list_widget *)list)->get_focused_element_handle(), 0L), 31L);
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+void c_start_menu_settings_appearance_colors::update_render_state(unsigned long current_milliseconds)
+{
+    c_gui_widget::update_render_state(current_milliseconds);
+    // Use the same live swatch as the model, including before the choice is committed.
+    c_gui_widget *primary = get_child_widget(_gui_list_widget, _appearance_color_primary);
+    if (!primary)
+        return;
+    long color = start_menu_settings_appearance_colors_color_index(primary);
+    for (c_gui_widget *frame = get_child_widget(_gui_bitmap_widget, _start_menu_string_base_color);
+         frame; frame = gui_widget_get_next_sibling_of_type(frame, _gui_bitmap_widget))
+        if (frame->m_name == _start_menu_string_base_color)
+            tint_widget_to_change_color(frame, color, false);
+}
+#endif
+
 // @address 0x4d45e8 ?update@c_start_menu_settings_appearance_colors@@UAAXK@Z
 void c_start_menu_settings_appearance_colors::update(unsigned long current_milliseconds)
 {
@@ -446,6 +467,10 @@ bool c_start_menu_settings_appearance_colors::handle_controller_input_message(co
                 {
                     c_gui_widget *current = get_focused_widget();
                     c_gui_widget *parent_item = current ? gui_widget_get_parent_list_item_widget(current) : 0;
+#if !defined(_XBOX) || defined(__clang__)
+                    if (!parent_item)
+                        return false;
+#endif
                     c_gui_widget *picker = get_child_widget(_gui_list_widget, parent_item->m_name);
                     if (picker)
                     {

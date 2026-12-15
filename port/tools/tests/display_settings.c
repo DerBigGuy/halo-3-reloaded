@@ -100,6 +100,9 @@ static int check_context_settings(void)
     CHECK(port_context_read(PORT_CONTEXT_AIMING, &row) && !strcmp(row.detail, "Original"));
     CHECK(port_context_change(PORT_CONTEXT_AIMING, 1) && port_config_controller_aiming() == 1);
     CHECK(port_context_change(PORT_CONTEXT_VIBRATION, -1) && port_config_vibration() == 75);
+    CHECK(!port_config_guide_shortcut());
+    CHECK(port_context_change(PORT_CONTEXT_GUIDE_SHORTCUT, 1) && port_config_guide_shortcut());
+    CHECK(port_context_read(PORT_CONTEXT_GUIDE_SHORTCUT, &row) && !strcmp(row.detail, "Back + Start"));
     CHECK(port_context_change(PORT_CONTEXT_COOP, 1) && !port_config_coop_4p());
     CHECK(port_context_change(PORT_CONTEXT_BACKFILL, 1) && port_config_bot_backfill() == 1);
     CHECK(port_context_change(PORT_CONTEXT_BACKFILL, 1) && port_config_bot_backfill() == 2);
@@ -109,9 +112,11 @@ static int check_context_settings(void)
     memset(&g_config, 0, sizeof(g_config));
     port_config_init();
     CHECK(port_config_controller_aiming() == 1 && port_config_vibration() == 75);
+    CHECK(port_config_guide_shortcut());
     CHECK(!port_config_coop_4p() && port_config_bot_backfill() == 2 && port_config_bot_telemetry() == 1);
     port_settings_reset_defaults();
     CHECK(port_config_controller_aiming() == 0 && port_config_vibration() == 100);
+    CHECK(!port_config_guide_shortcut());
     CHECK(port_config_coop_4p() && port_config_bot_backfill() == 0 && port_config_bot_telemetry() == 0);
     memset(&g_config, 0, sizeof(g_config));
     launch_name = "HALO3_BOT_BACKFILL";

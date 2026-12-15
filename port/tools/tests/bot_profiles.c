@@ -44,6 +44,16 @@ PORT_MS_ABI void port_live_read_stats(const unsigned long long *xuids, unsigned 
 
 int main(void)
 {
+    long users[] = {-1, -1, 16, -1};
+    CHECK(port_bot_host_player(users, 0xffff) == -1);
+    users[1] = 2;
+    CHECK(port_bot_host_player(users, 0) == -1);
+    CHECK(port_bot_host_player(users, 4) == 2);
+    CHECK(port_custom_bot_target(15, 16, 0) == 0);
+    CHECK(port_custom_bot_target(1, 16, 1) == 1);
+    CHECK(port_custom_bot_target(15, 0, 2) == 14);
+    CHECK(port_custom_bot_target(15, 8, 2) == 6);
+    CHECK(port_custom_bot_target(15, 8, 8) == 0);
     const u64 xuid = 42;
     struct { port_bot_stats stats; unsigned int guard[20]; } result;
     __builtin_memset(&result, 0x5a, sizeof(result));

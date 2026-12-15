@@ -102,6 +102,13 @@ Serve the API through a single process. Party and mailbox state live in memory a
   Keep request and response bodies out of proxy logs. Allow up to 20 voice requests per second per
   active account on `POST /xlive/v1/social/voice`.
 
+## Halo 3 playlist populations
+
+Title storage generates `dynamic_hopper_statistics.bin` on each request. The total counts connected Halo 3 players.
+Each playlist counts connected players in its sessions, including the host once. Bots and ODST players are excluded.
+The storage manifest omits this file so a cached sample cannot override the current numbers. Clients can cache a
+response for 30 seconds. Deploy the updated server for the new numbers to appear in the game.
+
 ## Halo 3: ODST
 
 Halo 3: ODST (Campaign disc, title `4D530877`) uses the same server: any ODST port, Summer's (summers-aaron/halo-3-odst)
