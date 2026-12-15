@@ -155,14 +155,15 @@ fi
     retail_pe=/retail/default.pe
     if [[ $target == desktop-release ]]; then
       export HALO3_OBJECT_LIST_ONLY=1
-      retail_pe=""
+      # Keep the nonempty CMake argument so the next positional argument
+      # remains the target architecture. The object-only step never opens it.
     elif [[ ! -f $retail_pe ]]; then
       mkdir -p /tmp/halo3-xex
       odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed
       /tmp/halo3-xex/xex2pe /retail/default.xex /tmp/halo3-xex/default.pe
       retail_pe=/tmp/halo3-xex/default.pe
     fi
-    if [[ -n $retail_pe ]]; then echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"; fi
+    if [[ $target != desktop-release ]]; then echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"; fi
 
     xe_abi=$(awk "/^#define XE_ABI_VERSION/ {print \$3}" /src/port/shaders/xenos_spirv_abi.h)
     xenos_rev=$(LC_ALL=C cat /src/port/tools/xenos_spirv/*.odin /src/port/tools/shaderpack/xenos.odin | sha256sum | cut -c1-8)
