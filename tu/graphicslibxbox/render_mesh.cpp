@@ -96,6 +96,12 @@ void render_mesh_submit_rigid_matrix(struct real_matrix4x3 const * matrix)
     } else {
         c_rasterizer::get_device()->SetVertexShaderConstantF(16, constants.rows[0], 3);
     }
+#if !defined(_XBOX) || defined(__clang__)
+    // Rigid structure and shadow draws replace the first skinning transform
+    // at c16. A later pass over the same object must upload its palette again.
+    g_last_skinning_matrix_address = 0;
+    g_last_skinning_matrix_count = 0;
+#endif
 }
 
 
