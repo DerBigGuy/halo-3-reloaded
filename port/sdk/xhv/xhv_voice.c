@@ -15,6 +15,7 @@
 #include "xhv_voice.h"
 #include "xhv_host.h"
 #include "xhv_codec.h"
+#include "bot_voice.h"
 
 #include <stdint.h>
 
@@ -371,6 +372,7 @@ static void local_process(const short *pcm)
         }
     }
     atomic_store(&talker->talking, (unsigned)g_capture.active);
+    bot_voice_capture_frame(pcm, g_capture.active); // the bots' ears (bot_voice.c): nothing unless they are listening
 
     unsigned enabled = (channel & 3u) ? (channel & 3u) == XHV_PARTY_CHAT : atomic_load(&talker->enabled);
     if (g_capture.active && enabled) {

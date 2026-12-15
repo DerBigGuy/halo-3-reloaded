@@ -137,6 +137,40 @@ void xhv_host_thread_join(void)
     g_thread = 0;
 }
 
+static void (*g_worker_main)(void);
+
+static unsigned long __stdcall worker_entry(void *parameter)
+{
+    (void)parameter;
+    g_worker_main();
+    return 0;
+}
+
+int xhv_host_worker_start(void (*main)(void))
+{
+    g_worker_main = main;
+    void *thread = host_CreateThread(0, 0, worker_entry, 0, 0, 0);
+    if (thread == 0)
+        return 0;
+    host_CloseHandle(thread); // never joined: the thread runs on without its handle
+    return 1;
+}
+
+void *xhv_host_library_open(const char *const *names, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        void *library = names[i] && names[i][0] ? host_LoadLibraryA(names[i]) : 0;
+        if (library != 0)
+            return library;
+    }
+    return 0;
+}
+
+void *xhv_host_library_symbol(void *library, const char *name)
+{
+    return library != 0 ? host_GetProcAddress(library, name) : 0;
+}
+
 // ---- waveIn ----
 
 #pragma pack(push, 1)

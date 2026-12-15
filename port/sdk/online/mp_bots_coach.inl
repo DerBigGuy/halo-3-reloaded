@@ -307,7 +307,7 @@ static void director_coach(long now, const s_director_member *members)
                 (carrier >= 0 && !friendly && (guard || t.kind == _bot_task_none || t.kind == _bot_task_hunt));
             bool formation = d.order[p].role && (t.directed || !(guard || t.kind == _bot_task_hunt));
             available[p] = eligible && !fighting && v.allies[p].bot && !v.allies[p].riding && !formation &&
-                p != carrier && !g_brains[p].task_carrying;
+                p != carrier && !g_brains[p].task_carrying && !bot_order_holds(p);
             board.busy[p] = !available[p];
             if (!available[p])
                 d.advice[p] = {};

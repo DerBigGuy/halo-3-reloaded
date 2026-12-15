@@ -139,6 +139,9 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "menu sounds in percent: 0 (off) to 100" },
     { k_section_audio, "voice_chat_volume", "HALO3_VOICE_CHAT_VOLUME", k_kind_number, 1, 0, 100, 0, "100",
       "other players' voices in voice chat in percent: 0 (off) to 100" },
+    { k_section_audio, "bot_voice_commands", "HALO3_BOT_VOICE_COMMANDS", k_kind_flag, 1, 0, 0, 0, "0",
+      "squad commands spoken into the microphone (\"follow me\", \"get on the gun\") steer your team's bots in team\n"
+      "games you host: 1 on, 0 off. Needs the microphone, plus libvosk and a voice-model folder beside halo3.ini" },
     { k_section_network, "lan", "HALO3_LAN", k_kind_flag, 0, 0, 0, 0, "1",
       "System Link (LAN) play: 1 on, 0 off" },
     { k_section_network, "lan_port", "HALO3_LAN_PORT", k_kind_number, 0, 1, 65535, 0, "3074",
@@ -225,6 +228,7 @@ static int exported(int setting)
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_BOT_VOICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
@@ -1574,6 +1578,7 @@ PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
 PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
 PORT_MS_ABI int port_config_guide_shortcut(void) { return flag_now(PORT_SETTING_GUIDE_SHORTCUT, 0); }
+PORT_MS_ABI int port_config_bot_voice(void) { return flag_now(PORT_SETTING_BOT_VOICE, 0); }
 
 PORT_MS_ABI int port_config_vibration(void)
 {

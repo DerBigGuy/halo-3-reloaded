@@ -94,6 +94,9 @@ static const port_setting_descriptor k_audio_rows[] = {
     { PORT_SETTING_VOLUME_VOICE_CHAT, "Voice Chat", "Other players' voices in voice chat.", { 0 }, { 0 } },
     { PORT_SETTING_MIC_DEVICE, "Microphone", "Voice chat input device for multiplayer and co-op.",
       { "off", "default" }, { "Off", "System Default" } },
+    { PORT_SETTING_BOT_VOICE, "Bot Voice Commands",
+      "Say \"follow me\", \"get on the gun\", \"let me drive\" or \"hold there\" to steer your team's bots in games you host. Needs the microphone and a speech model.",
+      { "0", "1" }, { "Off", "On" } },
 };
 
 static const port_setting_descriptor k_network_rows[] = {
@@ -152,7 +155,7 @@ static const port_settings_category k_categories[] = {
     [PORT_DISPLAY_CATEGORY] = { "Display", "Window mode, resolution, frame rate, brightness and subtitles.", k_display_rows, ROW_COUNT(k_display_rows), 0 },
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
     { "Gameplay / HUD", "Field of view, crosshair position and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
-    { "Audio", "Stereo or 5.1 speakers, the volume of music, dialogue, sound effects, menus and voice chat, and the microphone.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
+    { "Audio", "Stereo or 5.1 speakers, the volume of music, dialogue, sound effects, menus and voice chat, the microphone and bot voice commands.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
     { "Network", "System Link, port forwarding, lobby friends and modded maps.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
     { "Privacy", "Choose whether to share gameplay data for bot training.", k_privacy_rows, ROW_COUNT(k_privacy_rows), 0 },
     // Not in the Settings list: Game Controls' Keyboard & Mouse view (LB / RB, or Q / E, switch the views).

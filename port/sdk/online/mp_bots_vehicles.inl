@@ -36,6 +36,7 @@ enum {
     _veh_leave_no_way = 7,      // parked where nothing can be driven to
     _veh_leave_wreck = 8,       // what it is sitting on is a wreck (it boarded it and saw to that)
     _veh_leave_bailout = 9,     // doomed/burning or plasma/spike-stuck: eject immediately
+    _veh_leave_ordered = 10,    // a teammate told it to get out, or to get in somewhere else (mp_bots_orders.inl)
 };
 
 #define BOT_MAX_VEHICLES 24
@@ -841,7 +842,7 @@ static bool veh_driver_coming(int abs, const s_bot_vehicle &v)
         if (g_brains[b].veh_want == v.index && g_brains[b].veh_role == _veh_seat_driver)
             return true;
     }
-    return false;
+    return bot_order_driver_expected(abs, v.index); // told to man it by someone coming to drive
 }
 
 // A vehicle someone got out of because it would not move, and where: left alone by everyone while it is still there.
@@ -1343,6 +1344,8 @@ static bool veh_should_wait_for_crew(const s_bot_vehicle &v, const s_veh_ctx &c,
         brain.veh_human_wait_tick = 0;
         return false;
     }
+    if (bot_order_wait_for_issuer((int)c.abs, root))
+        return true; // told to drive it: for whoever said so
     const int my_side = g_obj_players[c.abs].side;
     // 1. Bot teammates already walking to this vehicle (first 10s after boarding).
     if (!c.enemy_unit && c.now_tick - brain.veh_in_tick < 300) {
@@ -1975,6 +1978,8 @@ static bool bot_vehicle_act(const s_veh_ctx &c)
         leave = _veh_leave_on_foot_job;
     } else if (role != _veh_seat_driver && c.carrying && task.kind == _bot_task_carry && vec_dist_2d(vpos, task.pos) < 7.0f) {
         leave = _veh_leave_on_foot_job; // home with the flag
+    } else if (v && seat && role != _veh_seat_boarding && bot_order_wants_out((int)abs, root, role)) {
+        leave = _veh_leave_ordered;
     }
     if (v && seat && role != _veh_seat_driver && role != _veh_seat_boarding) {
         // Nobody at the wheel and nobody coming to it: bail after ~2.5s (so we can swap into the driver seat

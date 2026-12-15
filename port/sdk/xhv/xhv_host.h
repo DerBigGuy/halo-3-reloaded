@@ -20,6 +20,15 @@ void xhv_host_sleep_ms(unsigned milliseconds);
 int xhv_host_thread_start(void (*main)(void));
 void xhv_host_thread_join(void);
 
+// The bots' speech recognizer's thread (bot_voice.c): one more, started once and never joined (it waits idle while
+// nothing is said and ends with the process).
+int xhv_host_worker_start(void (*main)(void));
+
+// A shared library loaded at run time (the first of `names` that opens: a file name the system looks up, or a path),
+// and a function of it; 0 when none opens or it has no such function.
+void *xhv_host_library_open(const char *const *names, unsigned count);
+void *xhv_host_library_symbol(void *library, const char *name);
+
 #define XHV_DEVICE_ID_MAX   256
 #define XHV_DEVICE_NAME_MAX 64
 #define XHV_MAX_DEVICES     16

@@ -11,6 +11,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -60,6 +61,41 @@ int xhv_host_thread_start(void (*main)(void))
 }
 
 void xhv_host_thread_join(void) { pthread_join(g_thread, 0); }
+
+static void (*g_worker_main)(void);
+
+static void *worker_entry(void *parameter)
+{
+    (void)parameter;
+    g_worker_main();
+    return 0;
+}
+
+int xhv_host_worker_start(void (*main)(void))
+{
+    g_worker_main = main;
+    pthread_t thread;
+    if (pthread_create(&thread, 0, worker_entry, 0) != 0)
+        return 0;
+    pthread_detach(thread);
+    return 1;
+}
+
+void *xhv_host_library_open(const char *const *names, unsigned count)
+{
+    // RTLD_LOCAL keeps the library's names out of the global namespace, where the game's own live.
+    for (unsigned i = 0; i < count; i++) {
+        void *library = names[i] && names[i][0] ? dlopen(names[i], RTLD_NOW | RTLD_LOCAL) : 0;
+        if (library != 0)
+            return library;
+    }
+    return 0;
+}
+
+void *xhv_host_library_symbol(void *library, const char *name)
+{
+    return library != 0 ? dlsym(library, name) : 0;
+}
 
 // ---- permission ----
 

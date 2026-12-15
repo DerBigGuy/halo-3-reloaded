@@ -112,6 +112,7 @@
 #include "items/equipment_definitions.h"
 #include "objects/crate_definitions.h"
 #include "interface/chud/chud_scripting_globals_types.h"
+#include "interface/chud/chud_user_data_types.h" // (the HUD line a bot answers an order with)
 #include "motor/player_equipment_action_state.h"
 #include "physics/physics_constants_globals.h"
 
@@ -155,11 +156,14 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 #include "structures/structure_bsp_tag.h"
 #include "ai/pathfinding_data.h"
 #include "../kernel/storage.h"
+#include "bot_commands.h"     // spoken squad commands (mp_bots_orders.inl)
+#include "../xhv/bot_voice.h" // ... heard by the microphone
 
 extern "C" {
 int port_config_bot_backfill(void);
 int port_config_custom_bots(void);
 PORT_MS_ABI int port_config_bot_telemetry(void);
+PORT_MS_ABI int port_config_bot_voice(void);
 char *getenv(const char *name);
 void port_write_error(const char *text);
 // live.h (cross-play & opt-in community bot telemetry)
@@ -7533,6 +7537,11 @@ static bool g_sim_round_over_logged = false;
 // fighting is, live explosives, and the simulation log's match-level lines.
 #include "mp_bots_reflex.inl"
 #include "mp_bots_game.inl"
+// What a bot has been told by a teammate (mp_bots_orders.inl, below), as the vehicles and the coach ask it.
+static bool bot_order_holds(int abs);
+static bool bot_order_driver_expected(int abs, long vehicle);
+static bool bot_order_wait_for_issuer(int abs, long vehicle);
+static bool bot_order_wants_out(int abs, long vehicle, int role);
 #include "mp_bots_vehicles.inl"
 #include "mp_bots_terrain.inl"
 #include "mp_bots_threat.inl"
@@ -7605,6 +7614,7 @@ static void nav_check_spawn_floor(long now)
 #include "mp_bots_spatial.inl"
 #include "mp_bots_tactical.inl"
 #include "mp_bots_director.inl"
+#include "mp_bots_orders.inl"
 
 static const float *director_heat(int self)
 {
@@ -7646,6 +7656,7 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     game_sense_tick(now_tick);
     game_world_tick(now_tick);
     director_tick(now_tick);
+    bot_orders_tick(now_tick);
     bot_control_tick(now_tick);
     game_world_log(now_tick);
     nav_objects_log(now_tick);
@@ -9316,6 +9327,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
     }
     }
+    // What a teammate told it to do comes before its own choice (mp_bots_orders.inl).
+    bot_order_apply((int)player_absolute_index, now_tick, me->unit_index, my_pos, in_vehicle, carried != 0, brain);
     s_bot_task task = brain.task;
 
     // ---- 1c. Vehicles: in one, everything from here on is the vehicle's (mp_bots_vehicles.inl). On foot, a
@@ -10402,6 +10415,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // forced retreat takes precedence over maintaining the formation.
         float urgency = task.directed && task_dist > 7.0f ? 1.8f : 0.0f;
         push_cand(_intent_objective, (task.weight >= 2 ? 7.0f : 5.4f) + urgency, task.pos, _bot_mode_roam,
+            false, false, false, best_enemy_unit != 0, false, task.kind);
+    }
+    if (task.kind == _bot_task_guard && task.key == k_order_task_key && !in_vehicle && !running_to_cover &&
+        task_dist > task.radius + 1.0f && (!best_enemy_unit || best_enemy_dist > 6.0f)) {
+        // Told to hold a place, and drawn away from it (a chase, a gun to pick up): back to it.
+        push_cand(_intent_objective, task_dist > 8.0f ? 7.6f : 6.4f, task.pos, _bot_mode_roam,
             false, false, false, best_enemy_unit != 0, false, task.kind);
     }
     if (want_pickup) {
