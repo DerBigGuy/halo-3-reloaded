@@ -411,7 +411,7 @@ setInterval(() => {
 // ---------------------------------------------------------------------------------------------------------------
 // in-memory state: online consoles, sessions, relay registrations
 
-// xuid -> { xuid, gamertag, machineId, mac, lastSeen, sponsor }
+// xuid -> { xuid, gamertag, machineId, mac, lastSeen, sponsor, title }
 const players = new Map();
 // SID -> session (see createSession)
 const sessions = new Map();
@@ -650,6 +650,19 @@ function playerActivity(activity, before) {
     return { activity: text, look, matchStarted: kept ? before.matchStarted : started };
 }
 
+// Count the game reported by the heartbeat. Other authenticated requests can
+// change clientByXuid, and guests have no account entry there at all.
+function onlinePlayers() {
+    return [...players.values()].filter((p) => {
+        if (!online(p.xuid) || isBotXuid(p.xuid))
+            return false;
+        if (!p.sponsor)
+            return true;
+        const sponsor = players.get(p.sponsor);
+        return sponsor && online(p.sponsor) && sponsor.machineId === p.machineId && sponsor.title === p.title;
+    });
+}
+
 function routePlayers(req, body) {
     const xuid = upper(body.xuid || '');
     const machineId = upper(body.machineId || '');
@@ -657,6 +670,7 @@ function routePlayers(req, body) {
         throw new HttpError(400, 'invalid', 'xuid and machineId are required.');
     const account = authAccount(req, false);
     const guest = guestNumber(xuid);
+    let title = req.title;
     if (guest === 0) {
         if (!account || account.xuid !== xuid)
             throw new HttpError(401, 'unauthorized', 'Sign in again.');
@@ -665,6 +679,7 @@ function routePlayers(req, body) {
         const sponsor = players.get(sponsorOf(xuid));
         if (!sponsor || sponsor.machineId !== machineId || !online(sponsor.xuid))
             throw new HttpError(403, 'forbidden', 'The guest\'s sponsor is not signed in on this console.');
+        title = sponsor.title;
     }
     if (body.newInstance === true) {
         // a new run of this console: what an earlier run left behind goes
@@ -674,7 +689,7 @@ function routePlayers(req, body) {
     }
     const gamertag = guest === 0 ? account.gamertag : String(body.gamertag || '').slice(0, 31);
     players.set(xuid, {
-        xuid, gamertag, machineId, mac: upper(body.macAddress || ''), lastSeen: now(),
+        xuid, gamertag, machineId, title, mac: upper(body.macAddress || ''), lastSeen: now(),
         sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
         ...(guest === 0 ? playerActivity(body.activity, players.get(xuid)) : {}),
     });
@@ -2697,11 +2712,11 @@ async function handleApi(req, res, raw) {
         return routeWeb(p, url);
     if (m === 'GET' && p === '/status') {
         const notice = activeNotice();
-        const on = [...players.values()].filter((x) => online(x.xuid));
+        const on = onlinePlayers();
         return [200, {
             playersOnline: on.length,
-            playersOnlineByGame: { halo3: on.filter((x) => titleOf(x.xuid) === TITLE).length,
-                odst: on.filter((x) => titleOf(x.xuid) === ODST_TITLE).length },
+            playersOnlineByGame: { halo3: on.filter((x) => x.title === TITLE).length,
+                odst: on.filter((x) => x.title === ODST_TITLE).length },
             sessions: sessions.size, relayConsoles: relayByMac.size, accounts: accounts.size,
             dataThisMonthMB: Math.round(usage.bytes / 10485.76) / 100, monthlyLimitMB: MONTHLY_BYTES / 1048576,
             ...(notice ? { notice } : {}),
@@ -3574,10 +3589,7 @@ function stripManifestEntry(buf, suffix) {
 // sample shipped in some storage trees) would freeze both the UI and low-population search.
 function liveHopperStatistics(root) {
     storageFile('matchmaking_hopper_011.bin', root);
-    const humans = new Set();
-    for (const xuid of players.keys())
-        if (online(xuid) && titleOf(xuid) === TITLE && !isBotXuid(xuid))
-            humans.add(xuid);
+    const humans = new Set(onlinePlayers().filter((p) => p.title === TITLE).map((p) => p.xuid));
     const current = new Map();
     for (const session of sessions.values()) {
         const id = Number(session.properties.get('10000015')?.value);

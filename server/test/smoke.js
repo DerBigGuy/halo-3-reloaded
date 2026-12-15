@@ -1037,11 +1037,27 @@ async function main() {
         assert.deepStrictEqual(body.invites.map((i) => i.session.sessionId), [fsid], 'ODST to ODST');
         [st, body] = await call('GET', '/status');
         assert.strictEqual(body.playersOnlineByGame.odst, 2);
+        const halo3Before = body.playersOnlineByGame.halo3;
+        // An account lookup has no game header and must not move an active ODST player.
+        [st] = await call('POST', '/xlive/v1/players/ports', { xuids: [mate.xuid] }, firefighter.token);
+        assert.strictEqual(st, 200);
+        assert.strictEqual((await call('GET', '/status'))[1].playersOnlineByGame.halo3, halo3Before);
+        const odstGuest = (BigInt('0x' + mate.xuid) | (1n << 54n)).toString(16).toUpperCase().padStart(16, '0');
+        [st] = await call('POST', '/xlive/v1/players', { xuid: odstGuest, machineId: mate.machineId });
+        assert.strictEqual(st, 200);
+        [st, body] = await call('GET', '/status');
+        assert.strictEqual(body.playersOnlineByGame.halo3, halo3Before, 'ODST guest excluded from Halo 3');
+        assert.strictEqual(body.playersOnlineByGame.odst, 3);
+        assert.strictEqual(body.playersOnline, halo3Before + 3);
+        await populations();
         // back in Halo 3 (its game sends no title): Halo 3 again
         [st] = await call('POST', '/xlive/v1/players', { xuid: mate.xuid, gamertag: 'Online Mate', machineId: mate.machineId,
             macAddress: mate.macHex, hostAddress: '127.0.0.1', port: 3074 }, mate.token, ours1);
         [st, body] = await call('GET', '/status');
-        assert.strictEqual(body.playersOnlineByGame.odst, 1);
+        assert.strictEqual(body.playersOnlineByGame.odst, 1, 'the old guest no longer has an ODST sponsor');
+        assert.strictEqual(body.playersOnlineByGame.halo3, halo3Before + 1, 'only the sponsor switched games');
+        assert.strictEqual(body.playersOnline, halo3Before + 2);
+        await populations();
         [st, body] = await call('POST', '/xlive/v1/players/ports', { xuids: [mate.xuid] }, host.token, ours1);
         assert.strictEqual(body.ports[mate.xuid], 'halo3online', "playing ODST doesn't change which Halo 3 port an account is");
     }
