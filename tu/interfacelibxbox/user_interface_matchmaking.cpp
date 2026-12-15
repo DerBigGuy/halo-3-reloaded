@@ -29,6 +29,10 @@
 #include "networking/logic/storage/network_http_buffer_url_api.h"
 #include "networking/tools/blf_authentication_types.h"
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/matchmaking_population.h"
+#endif
+
 struct utf8;
 
 // @address 0xf6db48 g_network_life_cycle_globals
@@ -289,6 +293,9 @@ struct s_cached_hopper_population_entry
 
 static s_cached_hopper_population_entry g_cached_hopper_populations[32];
 static bool g_cached_hopper_populations_valid = false;
+#if !defined(_XBOX) || defined(__clang__)
+static bool g_sample_hopper_populations = false;
+#endif
 
 static void user_interface_matchmaking_cache_hopper_populations(const s_dynamic_matchmaking_hopper_statistics *hopper_statistics)
 {
@@ -298,7 +305,13 @@ static void user_interface_matchmaking_cache_hopper_populations(const s_dynamic_
     g_cached_hopper_populations[index].hopper_id = network_blf_payload_long(hopper_statistics->hoppers[index].hopper_id);
     g_cached_hopper_populations[index].hopper_population = network_blf_payload_long(hopper_statistics->hoppers[index].hopper_population);
   }
+#if !defined(_XBOX) || defined(__clang__)
+  g_sample_hopper_populations = matchmaking_sample_population(
+      network_blf_payload_long(hopper_statistics->total_population), g_cached_hopper_populations);
+  g_cached_hopper_populations_valid = !g_sample_hopper_populations;
+#else
   g_cached_hopper_populations_valid = true;
+#endif
 }
 
 extern "C" bool user_interface_matchmaking_get_cached_hopper_population(unsigned short hopper_id, long *out_population)
@@ -361,22 +374,20 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
     if (hopper_statistics != 0)
       user_interface_matchmaking_cache_hopper_populations(hopper_statistics);
 #if !defined(_XBOX) || defined(__clang__)
-    if (hopper_statistics == 0 || hopper == 0xffff)
+    // Keep checking expiry while title storage retries a previously identified sample.
+    if ((!hopper_statistics && !g_sample_hopper_populations) || hopper == 0xffff)
       return;
-    long new_total = network_blf_payload_long(hopper_statistics->total_population);
+    long new_total = g_sample_hopper_populations ? port_live_halo3_population() :
+        network_blf_payload_long(hopper_statistics->total_population);
     long new_hopper = -1;
-    for (long idx = 0; idx < 32; idx++) {
-      if (network_blf_payload_long(hopper_statistics->hoppers[idx].hopper_id) == hopper) {
-        new_hopper = network_blf_payload_long(hopper_statistics->hoppers[idx].hopper_population);
-        break;
-      }
-    }
+    user_interface_matchmaking_get_cached_hopper_population(hopper, &new_hopper);
     if (*last_hopper == hopper && statistics->total_population == new_total && statistics->hopper_population == new_hopper)
       return;
+    statistics->total_population = new_total;
+    statistics->hopper_population = new_hopper;
 #else
     if (hopper_statistics == 0 || hopper == 0xffff || *last_hopper == hopper)
       return;
-#endif
     statistics->total_population = network_blf_payload_long(hopper_statistics->total_population);
     statistics->hopper_population = -1;
     long index = 0;
@@ -389,6 +400,7 @@ void user_interface_matchmaking_update_hopper_statistics_for_screen(
       index++;
       entry++;
     } while ((unsigned long)index < 32);
+#endif
     bool set_result = false;
     c_network_session *squad_session = 0;
     bool in_squad_session = false;

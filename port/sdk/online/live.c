@@ -2417,12 +2417,56 @@ static int poll_invites(void);
 static void qos_listen_retry(void);
 static void presence_refresh_if_wanted(u64 now);
 
+// Only requested by lobbies with placeholder title storage. Publish time and count
+// together so the UI can never pair an old count with a new timestamp.
+static u64 population_snapshot;
+static int population_wanted;
+
+static int population_from_status(const char *body)
+{
+    const char *end = json_skip_value(body);
+    if (end == body || end[-1] != '}' || *skip_ws(end))
+        return -1;
+    const char *games = json_find_key(body, "playersOnlineByGame");
+    if (!games || *games != '{' || json_skip_value(games) >= end)
+        return -1;
+    const char *p = json_find_key(games, "halo3");
+    if (!p || *p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9'))
+        return -1;
+    u64 count = 0;
+    do {
+        count = count * 10 + (unsigned int)(*p++ - '0');
+        if (count > 0x7fffffff)
+            return -1;
+    } while (*p >= '0' && *p <= '9');
+    p = skip_ws(p);
+    return *p == ',' || *p == '}' ? (int)count : -1;
+}
+
+PORT_MS_ABI int port_live_halo3_population(void)
+{
+    __atomic_store_n(&population_wanted, 1, __ATOMIC_RELAXED);
+    const u64 snapshot = __atomic_load_n(&population_snapshot, __ATOMIC_ACQUIRE);
+    const u32 now = (u32)(lan_host_microseconds() / 1000000ull);
+    return snapshot && now - (u32)(snapshot >> 32) < 45u ? (int)((u32)snapshot - 1u) : -1;
+}
+
+static void cache_population(const char *body)
+{
+    const int count = population_from_status(body);
+    if (count >= 0) {
+        const u64 seconds = lan_host_microseconds() / 1000000ull;
+        __atomic_store_n(&population_snapshot, (seconds << 32) | ((u32)count + 1u), __ATOMIC_RELEASE);
+    }
+}
+
 // The heartbeat thread: the player's heartbeat (register_player) every LIVE_HEARTBEAT_MS, and the game invites poll
 // every LIVE_INVITE_POLL_MS (twice as long after each failure to reach the server, up to LIVE_INVITE_POLL_MAX_MS; never
 // again once the server has said it keeps no invites).
 static void heartbeat_thread(void *arg)
 {
     (void)arg;
+    u64 next_population = 0;
     u64 next_heartbeat = lan_host_microseconds() + LIVE_HEARTBEAT_MS * 1000ull;
     u64 next_poll = lan_host_microseconds() + LIVE_INVITE_POLL_MS * 1000ull;
     unsigned int poll_every = LIVE_INVITE_POLL_MS;
@@ -2467,6 +2511,12 @@ static void heartbeat_thread(void *arg)
             poll_every = result != -1 ? LIVE_INVITE_POLL_MS
                          : poll_every >= LIVE_INVITE_POLL_MAX_MS / 2 ? LIVE_INVITE_POLL_MAX_MS : poll_every * 2;
             next_poll = lan_host_microseconds() + poll_every * 1000ull;
+        }
+        if (u0 && now >= next_population && __atomic_exchange_n(&population_wanted, 0, __ATOMIC_RELAXED)) {
+            char body[4096];
+            if (live_http_request_auth("GET", "/status", 0, 0, body, sizeof(body)) == 200)
+                cache_population(body);
+            next_population = lan_host_microseconds() + LIVE_HEARTBEAT_MS * 1000ull;
         }
     }
 }

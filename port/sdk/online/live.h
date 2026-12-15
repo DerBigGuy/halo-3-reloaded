@@ -85,6 +85,7 @@ typedef char port_live_arb_machine_size_check[sizeof(port_live_arb_machine) == 1
 
 PORT_MS_ABI int port_live_enabled(void);
 PORT_MS_ABI int port_live_signed_in(void);
+PORT_MS_ABI int port_live_halo3_population(void);
 PORT_MS_ABI int port_live_startup(void);
 PORT_MS_ABI void port_live_cleanup(void);
 PORT_MS_ABI unsigned long long port_live_xuid(void);
