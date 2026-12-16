@@ -1042,8 +1042,14 @@ void c_object_renderer::render_object_context_mesh_part(s_context_mesh_part *mes
   } else {
     matrices = render_objects_skinning_rigid_matrix(skinning, mesh_part->region_index);
   }
+#if !defined(_XBOX) || defined(__clang__)
+  // The PC renderer reuses transient matrix storage and records independent
+  // command streams. Pointer equality cannot prove c16 still holds this pose.
+  (void)entry_point;
+#else
   if ((unsigned char)entry_point == 0 || g_last_skinning_matrix_address != matrices ||
       g_last_skinning_matrix_count != matrix_count)
+#endif
     render_mesh_submit_skinning(matrices, matrix_count);
   render_method_submit_set_extern_info(31 - _CountLeadingZeros(-((long)g_active_structure_bsp_mask) & ((long)g_active_structure_bsp_mask)),
       mesh_part->object_info->shader_extern_info);

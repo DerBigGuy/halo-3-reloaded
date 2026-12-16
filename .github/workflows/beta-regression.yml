@@ -29,6 +29,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Check pose uploads, player selection and achievement retries
+        run: |
+          python3 -B port/tools/tests/pose_submission.py
+          clang -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude \
+            port/tools/tests/achievement_sync.c -o "$RUNNER_TEMP/achievement-sync"
+          "$RUNNER_TEMP/achievement-sync"
       - name: Compile Linux standalone launcher and check controller mappings
         run: |
           sudo apt-get update -qq

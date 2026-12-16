@@ -2100,7 +2100,15 @@ static int valid_account_token(const char *token)
     return 1;
 }
 
+// A managed auto-sign-in must not silently resume a different local binding.
+// Explicit Guide sign-ins and standalone aliases keep their existing behaviour.
+static int selected_player_matches(const char *selected, const char *profile, const char *name)
+{
+    return !selected || !*selected || (same_text_ci(selected, profile) && same_text_ci(selected, name));
+}
+
 static void sign_in_account(const char *path, const char *profile, const char *requested, int scoped,
+    const char *selected,
     live_account *account, port_live_auth_result *result)
 {
     live_host_lock();
@@ -2114,6 +2122,10 @@ static void sign_in_account(const char *path, const char *profile, const char *r
         auth_detail(result, PORT_LIVE_AUTH_STORAGE_ERROR, "The Live account file path is invalid.");
         return;
     }
+    if (!selected_player_matches(selected, profile, requested)) {
+        auth_detail(result, PORT_LIVE_AUTH_PROFILE_HAS_ACCOUNT, "Select the same player in Halo Reloaded and Halo 3.");
+        return;
+    }
     const char *name = requested;
     int resumed = read_account(path, account);
     if (!resumed && scoped && same_text_ci(g_live.server_origin, LIVE_SECURE_ORIGIN)) {
@@ -2123,7 +2135,8 @@ static void sign_in_account(const char *path, const char *profile, const char *r
         resumed = read_account(old_path, account);
     }
     if (resumed) {
-        if (!same_text_ci(requested, account->gamertag) && (!scoped || !same_text_ci(requested, profile))) {
+        if (!selected_player_matches(selected, profile, account->gamertag) ||
+            (!same_text_ci(requested, account->gamertag) && (!scoped || !same_text_ci(requested, profile)))) {
             auth_detail(result, PORT_LIVE_AUTH_PROFILE_HAS_ACCOUNT,
                 "This profile already has a saved Live account. Use its gamertag or choose another profile.");
             return;
@@ -2186,6 +2199,11 @@ static void sign_in_account(const char *path, const char *profile, const char *r
         !account_json_string(resp, "gamertag", reply.gamertag, sizeof(reply.gamertag)) || !reply.gamertag[0] ||
         (token && !account_json_string(resp, "token", reply.token, sizeof(reply.token))) || !valid_account_token(reply.token)) {
         auth_detail(result, PORT_LIVE_AUTH_SERVER_ERROR, "The Live server returned an invalid account.");
+        return;
+    }
+    if (!selected_player_matches(selected, profile, reply.gamertag)) {
+        auth_detail(result, PORT_LIVE_AUTH_PROFILE_HAS_ACCOUNT,
+            "Online player differs from the launcher selection. Check your profile before signing in.");
         return;
     }
     const int renamed = !same_text_ci(name, reply.gamertag);
@@ -2469,6 +2487,8 @@ static void cache_population(const char *body)
     }
 }
 
+static void retry_achievement_uploads(u64 now);
+
 // The heartbeat thread: the player's heartbeat (register_player) every LIVE_HEARTBEAT_MS, and the game invites poll
 // every LIVE_INVITE_POLL_MS (twice as long after each failure to reach the server, up to LIVE_INVITE_POLL_MAX_MS; never
 // again once the server has said it keeps no invites).
@@ -2514,6 +2534,7 @@ static void heartbeat_thread(void *arg)
             for (unsigned int u = 0; u < 4; u++)
                 register_player(u, 0);
             register_local_guests(0);
+            retry_achievement_uploads(now);
         }
         if (u0 && now >= next_poll && port_live_invites_supported()) {
             const int result = poll_invites();
@@ -2649,14 +2670,14 @@ int port_live_prepare_profile(const char *profile, port_live_account *account, p
     char path[LIVE_ACCOUNT_PATH_MAX];
     profile_account_path(profile, path);
     __builtin_memset(account, 0, sizeof(*account));
-    sign_in_account(path, profile, profile, 1, account, result);
+    sign_in_account(path, profile, profile, 1, 0, account, result);
     save_authenticated_account(path, account, result);
     return account_auth_ok(result->status);
 }
 
 // Commits credentials and publishes the identity only while this is still the active attempt.
 static int authenticate_user(unsigned int user_index, u32 generation, const char *profile, const char *requested,
-    const char *account_path)
+    const char *account_path, const char *selected)
 {
     live_user *user = &g_live.users[user_index];
     live_host_lock();
@@ -2678,7 +2699,7 @@ static int authenticate_user(unsigned int user_index, u32 generation, const char
     }
     live_account account = { 0 };
     port_live_auth_result result = { 0 };
-    sign_in_account(path, profile, requested, !account_path, &account, &result);
+    sign_in_account(path, profile, requested, !account_path, selected, &account, &result);
 
     live_host_lock();
     if (user->generation != generation) {
@@ -2716,11 +2737,65 @@ static int authenticate_user(unsigned int user_index, u32 generation, const char
 typedef struct {
     u32 user_index;
     u32 generation; // that user's sign-in when posted
+    u32 attempt;
+    u32 sequence;
     u32 count;
     u32 ids[PORT_LIVE_ACHIEVEMENTS_MAX];
     u64 earned[PORT_LIVE_ACHIEVEMENTS_MAX];
 } live_achievements_job;
 typedef char live_achievements_job_size[sizeof(live_achievements_job) <= PORT_LIVE_POST_MAX ? 1 : -1];
+
+// One pending snapshot per local player. Never retry a previous sign-in's
+// achievements against the current user. New unlocks supersede old snapshots.
+static struct {
+    live_achievements_job job;
+    u32 sequence;
+    u64 due;
+} achievement_retries[4];
+
+static int achievement_retryable(int status, u32 attempt)
+{
+    return attempt < 2 && (status <= 0 || status == 408 || status == 429 || (status >= 500 && status < 600));
+}
+
+// All retry state is protected by live_host_lock. The sequence also covers
+// an old retry already queued when a fresh unlock posts a newer snapshot.
+static int achievement_current(const live_achievements_job *job)
+{
+    const u32 u = job->user_index;
+    return g_live.users[u].signed_in && g_live.users[u].generation == job->generation &&
+        achievement_retries[u].sequence == job->sequence;
+}
+
+static int schedule_achievement_retry(const live_achievements_job *job, int status, u64 now)
+{
+    if (!achievement_retryable(status, job->attempt) || !achievement_current(job))
+        return 0;
+    const u32 u = job->user_index;
+    achievement_retries[u].job = *job;
+    achievement_retries[u].job.attempt++;
+    achievement_retries[u].due = now + (job->attempt ? 120000000ull : 30000000ull);
+    return 1;
+}
+
+static PORT_MS_ABI void achievements_upload_job(const void *data);
+
+static void retry_achievement_uploads(u64 now)
+{
+    for (u32 u = 0; u < 4; ++u) {
+        live_achievements_job job;
+        int post = 0;
+        live_host_lock();
+        if (achievement_retries[u].due && now >= achievement_retries[u].due) {
+            job = achievement_retries[u].job;
+            achievement_retries[u].due = 0;
+            post = achievement_current(&job);
+        }
+        live_host_unlock();
+        if (post)
+            port_live_post(achievements_upload_job, &job, sizeof(job));
+    }
+}
 
 static PORT_MS_ABI void achievements_upload_job(const void *data)
 {
@@ -2728,7 +2803,7 @@ static PORT_MS_ABI void achievements_upload_job(const void *data)
     live_account account;
     live_host_lock();
     const u32 user = job->user_index;
-    const int current = g_live.users[user].generation == job->generation && snapshot_account_locked(user, &account);
+    const int current = achievement_current(job) && snapshot_account_locked(user, &account);
     live_host_unlock();
     if (!current || !account.token[0])
         return;
@@ -2761,7 +2836,10 @@ static PORT_MS_ABI void achievements_upload_job(const void *data)
         } else {
             sb_str(&message, " (no HTTP response)");
         }
-        sb_str(&message, ". Will retry at next sign-in.");
+        live_host_lock();
+        const int retry = schedule_achievement_retry(job, status, lan_host_microseconds());
+        live_host_unlock();
+        sb_str(&message, retry ? ". Will retry automatically." : ". Will retry at next sign-in.");
         lan_host_log(line);
         return;
     }
@@ -2798,11 +2876,15 @@ PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned
 {
     if (user_index >= 4 || (count != 0 && (ids == 0 || earned == 0)) || !port_live_enabled())
         return;
-    live_achievements_job job;
+    live_achievements_job job = { 0 };
     live_host_lock();
     const int signed_in = g_live.users[user_index].signed_in;
     job.user_index = user_index;
     job.generation = g_live.users[user_index].generation;
+    if (signed_in) {
+        job.sequence = ++achievement_retries[user_index].sequence;
+        achievement_retries[user_index].due = 0;
+    }
     live_host_unlock();
     if (!signed_in)
         return;
@@ -3429,7 +3511,10 @@ PORT_MS_ABI int port_live_startup(void)
         generation[u] = g_live.users[u].generation;
     live_host_unlock();
 
-    int primary_ok = 0, any_ok = 0;
+    int primary_ok = 0;
+    unsigned int connected = 0;
+    const char *managed = lan_host_getenv("RECOMPLAUNCHER");
+    const char *selected = managed && managed[0] == '1' && !managed[1] ? lan_host_getenv("HALO_RELOADED_PLAYER") : 0;
     for (unsigned int u = 0; u < 4; u++) {
         port_profile_user_info profile;
         if (!port_profile_user(u, &profile) || profile.kind != PORT_SIGNIN_PROFILE)
@@ -3454,8 +3539,9 @@ PORT_MS_ABI int port_live_startup(void)
                 continue;
             }
         }
-        const int ok = authenticate_user(u, generation[u], profile.name, name, 0) == 0;
-        any_ok |= ok;
+        const int ok = authenticate_user(u, generation[u], profile.name, name, 0, u == 0 ? selected : 0) == 0;
+        if (ok)
+            connected |= 1u << u;
         if (u == 0) {
             primary_ok = ok;
             if (!ok)
@@ -3475,8 +3561,11 @@ PORT_MS_ABI int port_live_startup(void)
     g_live.signin_running = 0;
     live_host_wake_all();
     live_host_unlock();
-    if (any_ok)
+    if (connected)
         port_live_finish_signin(0);
+    for (unsigned int u = 1; u < 4; ++u)
+        if (connected & (1u << u))
+            port_achievements_sync(u);
     return primary_ok ? 0 : -1;
 }
 
@@ -3545,7 +3634,7 @@ int port_live_connect_user(unsigned int user_index, const char *gamertag, const 
         return -1;
     const char *name = gamertag && *gamertag ? gamertag : profile.name;
     const int result = authenticate_user(user_index, generation, profile.name, name,
-        account_path && *account_path ? account_path : 0);
+        account_path && *account_path ? account_path : 0, 0);
     if (result == 0)
         port_live_finish_signin(user_index);
     return result;
@@ -3563,7 +3652,7 @@ typedef struct {
 static PORT_MS_ABI void live_connect_job_run(const void *data)
 {
     const live_connect_job *job = (const live_connect_job *)data;
-    const int ok = authenticate_user(job->user_index, job->generation, job->profile, job->gamertag, 0) == 0;
+    const int ok = authenticate_user(job->user_index, job->generation, job->profile, job->gamertag, 0, 0) == 0;
     if (job->done != 0 && job->generation == port_live_user_generation(job->user_index))
         job->done(job->user_index, job->generation, job->context);
     if (ok)
