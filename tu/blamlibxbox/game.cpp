@@ -1766,9 +1766,6 @@ void game_loss_update()
             players_death_status_calculate((unsigned char *)&players_dead, (unsigned char *)&players_alive);
         else
             players_death_status_calculate((unsigned char *)&players_alive, (unsigned char *)&players_dead);
-#if !defined(_XBOX) || defined(__clang__)
-        players_predicted_campaign_update();
-#endif
         game_lost(players_dead);
         if (game_globals->lost)
         {
@@ -1776,13 +1773,6 @@ void game_loss_update()
                 game_globals->revert_ticks--;
             if (game_globals->revert_ticks == 0)
             {
-#if !defined(_XBOX) || defined(__clang__)
-                if (simulation_campaign_state_active())
-                {
-                    players_predicted_campaign_respawn();
-                    return;
-                }
-#endif
                 if (!game_survival_reset_inline())
                     game_main_revert_map();
                 else

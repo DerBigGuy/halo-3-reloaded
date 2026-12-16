@@ -60,6 +60,9 @@
 #include "interface/gui_custom_bitmap_widget.h"
 #include "networking/tools/blf_header_types.h"
 #include "interface/user_interface_error_manager.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "networking/logic/storage/network_http_buffer_downloader.h"
 #include "interface/c_gui_screen_widget.h"
 #include "interface/gui_screens/campaign/gui_screen_download_widget.h"
@@ -423,6 +426,18 @@ void c_simulation_view::set_view_establishment(e_simulation_view_establishment_m
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+void c_simulation_view::reopen()
+{
+    if (is_dead() || m_establishment_mode < _simulation_view_establishment_mode_established)
+        return;
+    m_establishment_mode = _simulation_view_establishment_mode_ready_to_connect;
+    m_establishment_identifier = -1;
+    simulation_view_send_establishment(this);
+    update_view_activation_state();
+}
+#endif
+
 bool c_simulation_view::handle_remote_establishment(e_simulation_view_establishment_mode establishment_mode, long establishment_identifier,
     long validation_identifier, const void *validation_data)
 {
@@ -481,6 +496,11 @@ bool c_simulation_view::handle_remote_establishment(e_simulation_view_establishm
                     set_view_establishment(establishment_mode, establishment_identifier);
                 else if (establishment_mode >= 2 && m_establishment_identifier == establishment_identifier)
                     set_view_establishment(establishment_mode, establishment_identifier);
+#if !defined(_XBOX) || defined(__clang__)
+                else if (m_establishment_mode >= 2 && establishment_mode == _simulation_view_establishment_mode_ready_to_connect &&
+                    simulation_campaign_state_follow_host_reload(this))
+                    ;
+#endif
                 else if (m_establishment_mode >= 2)
                     kill_view(_simulation_view_reason_remote_establishment_lost);
                 else if (old_remote_mode == 0 && establishment_mode > 0)

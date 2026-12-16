@@ -295,11 +295,12 @@ void main_game_configure_map_memory(const game_options *options)
         }
     }
 #if !defined(_XBOX) || defined(__clang__)
-    const bool distributed_campaign = stage == 4 && options &&
+    // Stage 6 is the epilogue's, which follows the last mission in the same co-op game.
+    const bool distributed_campaign = (stage == 4 || stage == 6) && options &&
         (options->simulation_type == 4 || options->simulation_type == 5);
     const bool reconfigure = main_game_globals.state > 0 && distributed_campaign != g_map_memory_distributed_campaign;
     g_map_memory_distributed_campaign = distributed_campaign;
-    if (stage == 4 && options && options->simulation_type >= 2)
+    if ((stage == 4 || stage == 6) && options && options->simulation_type >= 2)
         port_net_note(distributed_campaign ? "campaign netcode: predicted" : "campaign netcode: lockstep");
     if (main_game_globals.state != stage || reconfigure)
 #else

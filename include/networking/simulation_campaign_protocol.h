@@ -17,7 +17,7 @@ enum { k_header_words = 3, k_argument_count_max = 10, k_entry_words_max = k_head
 enum e_argument_kind
 {
     _argument_plain,     // the value: a number, or an index into the map both machines loaded
-    _argument_entity,    // an object, by its replicated entity
+    _argument_entity,    // an object, by its replicated entity (in the host's own log, by its gamestate entity)
     _argument_name,      // an object only this machine has, by its scenario name
     _argument_cinematic, // a cutscene's object, by the hash of its name
     _argument_string,    // an offset into the scenario's script strings
@@ -87,6 +87,18 @@ struct command_log
     word words[t_capacity];
 
     void clear() { count = 0; }
+    // The host went back to `time`: what its scripts did after that has not happened.
+    void truncate_after(int time)
+    {
+        for (int used = 0; used < count;) {
+            const int size = command_words(words + used, count - used);
+            if (!size || (int)words[used + 1] > time) {
+                count = used;
+                return;
+            }
+            used += size;
+        }
+    }
     bool append(const command &entry)
     {
         if (count + k_header_words + entry.count > t_capacity)
@@ -125,6 +137,21 @@ struct command_log
         return true;
     }
 };
+
+// Gives every object argument in a run of whole commands the name translate(value) has for it.
+template<typename t_translate>
+inline void translate_entities(word *words, int count, t_translate translate)
+{
+    for (int used = 0; used < count;) {
+        const int size = command_words(words + used, count - used);
+        if (!size)
+            return;
+        for (int i = 0; i < size - k_header_words; ++i)
+            if (((words[used + 2] >> (i * k_kind_bits)) & 7) == _argument_entity)
+                words[used + k_header_words + i] = (word)translate((int)words[used + k_header_words + i]);
+        used += size;
+    }
+}
 
 // A cutscene object's name (as its table spells it) in one word.
 inline int name_hash(const char *name)

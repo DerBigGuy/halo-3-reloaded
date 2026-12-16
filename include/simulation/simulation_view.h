@@ -113,6 +113,11 @@ public:
     c_replication_control_view *get_control_view();
     bool observer_channel_backlogged(e_network_message_type message_type) const;
     void observer_channel_set_waiting_on_backlog(e_network_message_type message_type);
+#if !defined(_XBOX) || defined(__clang__)
+    // Back to where a view starts, with the other machine still connected: both ends establish it again and the
+    // authority sends everything again. For a checkpoint load in a predicted campaign game (simulation_campaign_state.h).
+    void reopen();
+#endif
 private:
     void kill_view(e_simulation_view_reason simulation_view_reason);
     friend class c_simulation_watcher;

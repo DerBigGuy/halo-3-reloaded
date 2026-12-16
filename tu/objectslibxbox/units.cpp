@@ -37,6 +37,7 @@
 #include "units/unit_seat.h"
 #include "units/unit_control.h"
 #include "units/unit_types.h"
+#include "networking/simulation_campaign_state.h"
 #include "units/unit_animation_types.h"
 #include "units/unit_definitions.h"
 #include "items/weapon_definition_access.h"
@@ -2564,6 +2565,13 @@ void unit_update_predicted_vehicle(long unit_index)
     if (!game_simulation::game_is_predicted())
         return;
     unit_datum *unit = unit_get(unit_index);
+#if !defined(_XBOX) || defined(__clang__)
+    // Made again after a campaign checkpoint was loaded, a unit comes fixed to its vehicle and in no seat, and so could
+    // neither ride nor get out. Let go of it, and it takes the seat it is told below.
+    if (simulation_campaign_state_is_client() && unit->object.parent_object_index != NONE && unit->unit.parent_seat_index == NONE
+        && unit->object.parent_object_index == unit->unit.predicted_vehicle_index)
+        object_detach(unit_index);
+#endif
     if (unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE)
     {
         if (unit->object.parent_object_index != unit->unit.predicted_vehicle_index
@@ -5992,7 +6000,11 @@ bool unit_update_weapons(long unit_index)
                 {
                     action_request request = {};
                     memset(&request, 0, sizeof(request));
+#if !defined(_XBOX) || defined(__clang__)
+                    if ((game_globals->options.game_mode == 2 || simulation_campaign_state_is_client()) && game_is_predicted())
+#else
                     if (game_globals->options.game_mode == 2 && game_is_predicted())
+#endif
                     {
                         if (units_weapon_update_is_remote(unit->unit.player_index))
                         {

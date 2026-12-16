@@ -2,6 +2,7 @@
 // include/networking/simulation_campaign_state.h.
 #if !defined(_XBOX) || defined(__clang__)
 #include <string.h>
+#include "cseries/cseries.h"
 #include "networking/simulation_campaign_state.h"
 #include "networking/simulation_campaign_protocol.h"
 #include "networking/messages/network_message_type_collection.h"
@@ -13,7 +14,10 @@
 #include "simulation/simulation_world_types.h"
 #include "simulation/simulation_view.h"
 #include "simulation/simulation_gamestate_entities.h"
+#include "simulation/simulation_watcher_types.h"
+#include "simulation/simulation_distributed_world_types.h"
 #include "simulation/game_interface/simulation_game_entities.h"
+#include "networking/simulation/simulation_entity_database.h"
 #include "game/game_globals_storage.h"
 #include "game/game_runtime_globals.h"
 #include "game/game_time_access.h"
@@ -22,11 +26,22 @@
 #include "hs/hs_function.h"
 #include "hs/hs_function_definition.h"
 #include "hs/hs_types.h"
+#include "cutscene/cinematics.h"
+#include "cutscene/cinematic_globals_types.h"
+#include "game/game_allegiance_types.h"
+#include "game/player_types.h"
+#include "ai/activities.h"
+#include "ai/behavior_stimulus_types.h"
 #include "interface/chud/chud_messaging.h"
 #include "main/main.h"
+#include "math/real_math.h"
+#include "math/real_math_functions.h"
+#include "motor/action_system.h"
+#include "memory/data_typed_access.h"
 #include "memory/tls_globals.h"
 #include "objects/objects.h"
 #include "objects/object_datum.h"
+#include "objects/object_iterator.h"
 #include "objects/object_name_list.h"
 #include "scenario/scenario.h"
 #include "scenario/scenario_tag.h"
@@ -34,8 +49,11 @@
 #include "sound/game_sound.h"
 #include "sound/scripted_sound_constants.h"
 #include "tag_files/tag_groups.h"
+#include "units/action_request.h"
+#include "units/motor_enums.h"
 #include "units/unit_dialogue.h"
 #include "units/unit_speech_item.h"
+#include "units/unit_types.h"
 
 namespace {
 
@@ -51,6 +69,8 @@ enum
     _command_begin_zone_set,
     _command_checkpoint,
     _command_line,                         // a unit, the sound it says, its playback label, its volume
+    _command_cutscene_skip,                // the screen fades; the checkpoint after the cutscene follows
+    _command_allegiance,                   // who is whose ally (relation_bits) or enemy (enemy_bits): which, 8 words
 };
 
 enum
@@ -58,6 +78,8 @@ enum
     k_batch_identifier = 0xca31,   // host to client: part of the log
     k_request_identifier = 0xca32, // client to host: send it, from the start
     k_speech_identifier = 0xca33,  // host to client: an actor speaks now
+    k_skip_identifier = 0xca34,    // client to host: its player wants to skip the cutscene
+    k_action_identifier = 0xca35,  // host to client: an actor's unit starts an animation
     k_log_words = 1 << 17,         // half a megabyte: some twenty thousand commands
     k_function_count_max = 2048,
     k_batches_per_update = 4,
@@ -65,6 +87,8 @@ enum
     k_object_wait_msec = 1500,     // an object the host named can still be on its way
     k_missing_count = 16,
     k_speech_count = 16,
+    k_action_count_max = 32,
+    k_allegiance_words = 8,
 };
 
 struct s_request_message
@@ -96,6 +120,16 @@ struct s_speech_message
     long unused;
 };
 
+struct s_action_message
+{
+    s_network_message_test header;
+    unsigned __int64 game_instance;
+    long entity_index;
+    long target_entity_index; // of the object the animation is lined up with, or -1
+    action_request request;
+    unsigned long arrived;    // the client's own clock
+};
+
 // The host's side of one client. A view's slot can be used again by another machine.
 struct s_recipient
 {
@@ -112,6 +146,10 @@ struct s_campaign_state
     bool full;
 
     s_recipient recipients[15]; // host
+    bool skip_requested;        // host
+    unsigned long skip_sent;    // client
+    bool allegiance_sent;       // host: what is in the log
+    unsigned long allegiances[2][k_allegiance_words];
 
     // client
     long cursor;                // the next command to make
@@ -124,6 +162,8 @@ struct s_campaign_state
     long missing_count;
     s_speech_message speech[k_speech_count]; // received since the last script update
     long speech_count;
+    s_action_message actions[k_action_count_max]; // likewise, and those whose unit is still on its way
+    long action_count;
 };
 
 s_campaign_state g_campaign_state;
@@ -198,7 +238,8 @@ bool encode_object(command &entry, long index, long object_index)
         const s_simulation_gamestate_entity_datum *entity = (const s_simulation_gamestate_entity_datum *)
             datum_try_and_get(tls_simulation_gamestate_entity_data(), object->gamestate_index);
         if (entity && entity->entity_index != -1) {
-            entry.set(index, campaign_protocol::_argument_entity, entity->entity_index);
+            // Its replicated entity is another one after a checkpoint load (rebuild_entities): looked up when sent.
+            entry.set(index, campaign_protocol::_argument_entity, object->gamestate_index);
             return true;
         }
     }
@@ -211,6 +252,13 @@ bool encode_object(command &entry, long index, long object_index)
         return true;
     }
     return false;
+}
+
+long entity_from_gamestate(long gamestate_index)
+{
+    const s_simulation_gamestate_entity_datum *entity = (const s_simulation_gamestate_entity_datum *)
+        datum_try_and_get(tls_simulation_gamestate_entity_data(), gamestate_index);
+    return entity ? entity->entity_index : -1;
 }
 
 bool encode_string(command &entry, long index, long address)
@@ -336,6 +384,8 @@ e_result make_call(const command &entry, bool history, long *missing)
             const object_datum *object = object_index == -1 ? 0 :
                 (const object_datum *)object_try_and_get_and_verify_type(object_index, object_type_mask(type));
             if (!object) {
+                if (flags & _campaign_relay_local)
+                    return _made; // nothing here to do it to: what the host has of it comes by replication
                 *missing = value;
                 return _object_missing;
             }
@@ -397,6 +447,70 @@ void speak(const s_speech_message &message)
     unit_speak(unit_index, &item);
 }
 
+// The animations an actor's unit is sent for, with what only the host may do left out: no weapon stowed, nobody hit, no
+// place in the level reserved.
+bool action_prepare(action_request *request)
+{
+    switch (request->action) {
+    case _action_custom_animation:
+        return request->custom_animation.animation != -1 &&
+            (!request->custom_animation.has_facing ||
+                (valid_real_point3d(&request->custom_animation.position) && valid_real_vector3d(&request->custom_animation.facing)));
+    case _action_posture:
+        return activities_try_and_get_posture(request->posture.posture) != 0 && (!request->posture.has_position ||
+            (valid_real_point3d(&request->posture.position) && valid_real_vector3d(&request->posture.forward)));
+    case _action_ai_impulse:
+        return !request->animation.has_vector || valid_real_point3d(&request->animation.vector);
+    case _action_melee_ai:
+        return !request->melee_ai.has_vector || (request->melee_ai.vector.i == request->melee_ai.vector.i &&
+            request->melee_ai.vector.j == request->melee_ai.vector.j);
+    case _action_smash:
+        request->melee.target = -1;
+        return true;
+    case _action_berserk:
+        request->bytes.a = false;
+        return true;
+    case _action_vault:
+    case _action_hoist:
+        request->hoist.reference.a = -1;
+        request->hoist.reference.b = -1;
+        return valid_real_point3d(&request->position) && valid_real_vector3d(&request->alignment);
+    case _action_stop_custom_animation:
+    case _action_posture_exit:
+    case _action_flurry:
+        return true;
+    }
+    return false;
+}
+
+long object_from_entity(long entity_index)
+{
+    const long gamestate_index = simulation_entity_get_gamestate_index(entity_index);
+    return gamestate_index == -1 ? -1 : simulation_gamestate_entity_get_object_index(gamestate_index);
+}
+
+// False: its unit is not here yet.
+bool act(s_action_message message)
+{
+    const long unit_index = object_from_entity(message.entity_index);
+    const unit_datum *unit = unit_index == -1 ? 0 :
+        (const unit_datum *)object_try_and_get_and_verify_type(unit_index, object_type_mask(_hs_type_unit));
+    if (!unit)
+        return false;
+    action_request &request = message.request;
+    if (unit->unit.player_index != -1 || unit->object.object_type == _object_type_vehicle || !action_prepare(&request))
+        return true;
+    if (request.action == _action_custom_animation) {
+        if (!tag_index_valid('jmad', request.custom_animation.animation))
+            return true;
+        const long target = message.target_entity_index == -1 ? -1 : object_from_entity(message.target_entity_index);
+        request.custom_animation.target = target != -1 && object_try_and_get_and_verify_type(target, ~0ul) ? target : -1;
+    }
+    const bool started = action_submit(unit_index, &request);
+    NETWORK_TRACE("S acted entity=%08lx action=%ld started=%d", message.entity_index, request.action, (int)started);
+    return true;
+}
+
 // A machine catching up goes to the zone set the mission is in, not through each one it was in.
 bool later_zone_switch(long cursor)
 {
@@ -449,6 +563,29 @@ void record_simple(unsigned short function, long count, long first, long second)
     record(entry);
 }
 
+// The host: its scripts' alliances, and those its players broke.
+void record_allegiances()
+{
+    const s_game_allegiance_globals *globals = campaign_state_is_host() ? tls_game_allegiance_globals() : 0;
+    if (!globals)
+        return;
+    const unsigned long *now[2] = { globals->relation_bits, globals->enemy_bits };
+    for (long table = 0; table < 2; ++table) {
+        if (g_campaign_state.allegiance_sent &&
+            !memcmp(g_campaign_state.allegiances[table], now[table], sizeof(g_campaign_state.allegiances[table])))
+            continue;
+        memcpy(g_campaign_state.allegiances[table], now[table], sizeof(g_campaign_state.allegiances[table]));
+        command entry = {};
+        entry.function = _command_allegiance;
+        entry.count = 1 + k_allegiance_words;
+        entry.time = game_time_get();
+        entry.arguments[0] = table;
+        memcpy(&entry.arguments[1], now[table], k_allegiance_words * sizeof(long));
+        record(entry);
+    }
+    g_campaign_state.allegiance_sent = true;
+}
+
 s_recipient *recipient_for(const c_simulation_view *view)
 {
     const long index = view->get_world_view_index();
@@ -492,12 +629,38 @@ void send_log(bool urgent)
             message.words = g_campaign_state.log.take(recipient->cursor, NUMBEROF(message.data), message.data);
             if (!message.words)
                 break;
+            campaign_protocol::translate_entities(message.data, message.words, entity_from_gamestate);
             const long size = (long)offsetof(s_batch_message, data) + message.words * 4;
             view->send_message(_network_message_type_test, size, &message, false);
             NETWORK_TRACE("S send view=%ld start=%ld words=%ld", view->get_world_view_index(), message.start, message.words);
             recipient->cursor += message.words;
         }
     }
+}
+
+// What happens once and is of no use later, to each client that is in the game and keeping up.
+void send_moment(c_simulation_world *world, const void *message, long size)
+{
+    s_simulation_world_view_iterator iterator;
+    world->iterator_begin(&iterator, 20);
+    c_simulation_view *view;
+    while (world->iterator_next(&iterator, &view)) {
+        if (!view->established() || view->observer_channel_backlogged(_network_message_type_test))
+            continue;
+        const s_recipient *recipient = recipient_for(view);
+        if (recipient && recipient->requested)
+            view->send_message(_network_message_type_test, size, message, false);
+    }
+}
+
+void restart_host_log()
+{
+    g_campaign_state.full = false;
+    g_campaign_state.allegiance_sent = false;
+    g_campaign_state.skip_requested = false;
+    ++g_campaign_state.generation;
+    for (s_recipient &recipient : g_campaign_state.recipients)
+        recipient.cursor = 0;
 }
 
 void restart_client_commands()
@@ -518,13 +681,9 @@ void simulation_campaign_state_initialize_for_new_map(bool map_reset)
         g_campaign_state.generation = 1;
     } else if (campaign_state_is_host()) {
         g_campaign_state.log.clear();
-        g_campaign_state.full = false;
-        ++g_campaign_state.generation;
-        for (s_recipient &recipient : g_campaign_state.recipients)
-            recipient.cursor = 0;
+        restart_host_log();
     }
     restart_client_commands();
-    players_predicted_campaign_initialize_for_new_map();
 }
 
 void simulation_campaign_state_dispose_from_old_map()
@@ -535,6 +694,7 @@ void simulation_campaign_state_dispose_from_old_map()
 
 void simulation_campaign_state_update()
 {
+    record_allegiances();
     send_log(false);
 }
 
@@ -552,8 +712,11 @@ void simulation_campaign_state_receive(c_network_channel *channel, long size, co
         return;
 
     if (world->is_authority()) {
-        if (!campaign_state_is_host() || !view->is_client_view() || size != (long)sizeof(s_request_message) ||
-            request.header.id != k_request_identifier)
+        if (!campaign_state_is_host() || !view->is_client_view() || size != (long)sizeof(s_request_message))
+            return;
+        if (request.header.id == k_skip_identifier)
+            g_campaign_state.skip_requested = true;
+        if (request.header.id != k_request_identifier)
             return;
         if (s_recipient *recipient = recipient_for(view)) {
             recipient->requested = true;
@@ -565,6 +728,14 @@ void simulation_campaign_state_receive(c_network_channel *channel, long size, co
     if (campaign_state_is_client() && view == world->get_authority_view() && request.header.id == k_speech_identifier) {
         if (size == (long)sizeof(s_speech_message) && g_campaign_state.speech_count < k_speech_count)
             g_campaign_state.speech[g_campaign_state.speech_count++] = *(const s_speech_message *)storage;
+        return;
+    }
+    if (campaign_state_is_client() && view == world->get_authority_view() && request.header.id == k_action_identifier) {
+        if (size == (long)sizeof(s_action_message) && g_campaign_state.action_count < k_action_count_max) {
+            s_action_message &action = g_campaign_state.actions[g_campaign_state.action_count++];
+            action = *(const s_action_message *)storage;
+            action.arrived = network_time_get();
+        }
         return;
     }
     if (!campaign_state_is_client() || view != world->get_authority_view() || request.header.id != k_batch_identifier ||
@@ -673,29 +844,185 @@ void simulation_campaign_state_send_speech(long unit_index, const unit_speech_it
     message.header.in_sequence = true;
     message.header.id = k_speech_identifier;
     message.game_instance = tls_game_globals()->options.game_instance;
-    message.entity_index = unit.arguments[0];
+    message.entity_index = entity_from_gamestate(unit.arguments[0]);
     message.sound_index = speech->sound_index;
     message.type = speech->type;
     message.delay = speech->delay;
+    send_moment(world, &message, sizeof(message));
+}
+
+void simulation_campaign_state_send_action(long unit_index, const action_request *request)
+{
+    c_simulation_world *world = campaign_state_is_host() ? campaign_state_world() : 0;
+    if (!world || !world->is_authority())
+        return;
+    const unit_datum *unit = (const unit_datum *)object_try_and_get_and_verify_type(unit_index, object_type_mask(_hs_type_unit));
+    if (!unit || unit->unit.player_index != -1 || unit->object.object_type == _object_type_vehicle ||
+        unit->object.gamestate_index == -1)
+        return;
+    s_action_message message = {};
+    message.request = *request;
+    if (!action_prepare(&message.request))
+        return;
+    message.entity_index = entity_from_gamestate(unit->object.gamestate_index);
+    if (message.entity_index == -1)
+        return;
+    message.target_entity_index = -1;
+    if (request->action == _action_custom_animation && request->custom_animation.target != -1) {
+        const object_datum *target = (const object_datum *)object_try_and_get_and_verify_type(request->custom_animation.target, ~0ul);
+        if (target && target->gamestate_index != -1)
+            message.target_entity_index = entity_from_gamestate(target->gamestate_index);
+    }
+    message.header.in_sequence = true;
+    message.header.id = k_action_identifier;
+    message.game_instance = tls_game_globals()->options.game_instance;
+    NETWORK_TRACE("S action tick=%ld entity=%08lx action=%ld", game_time_get(), message.entity_index, request->action);
+    send_moment(world, &message, sizeof(message));
+}
+
+bool simulation_campaign_state_is_client() { return campaign_state_is_client(); }
+
+bool simulation_campaign_state_send_cutscene_skip()
+{
+    if (!campaign_state_is_client())
+        return false;
+    c_simulation_world *world = campaign_state_world();
+    c_simulation_view *view = world ? world->get_authority_view() : 0;
+    const unsigned long now = network_time_get();
+    if (view && view->established() && now - g_campaign_state.skip_sent >= 1000) {
+        s_request_message request = {};
+        request.header.in_sequence = true;
+        request.header.id = k_skip_identifier;
+        request.game_instance = tls_game_globals()->options.game_instance;
+        view->send_message(_network_message_type_test, sizeof(request), &request, false);
+        g_campaign_state.skip_sent = now;
+    }
+    return true;
+}
+
+bool simulation_campaign_state_take_cutscene_skip()
+{
+    const bool requested = g_campaign_state.skip_requested;
+    g_campaign_state.skip_requested = false;
+    return requested && campaign_state_is_host();
+}
+
+void simulation_campaign_state_record_cutscene_skip()
+{
+    record_simple(_command_cutscene_skip, 0, 0, 0);
+}
+
+// ---- the host's world goes back to a checkpoint, or its map starts again
+
+namespace {
+
+// The replicated entities of the checkpoint's objects: the objects and their gamestate entities came back with it, the
+// network's half of them did not.
+void rebuild_entities(c_simulation_world *world)
+{
+    c_data_iterator<s_simulation_gamestate_entity_datum> iterator;
+    long rebuilt = 0;
+    iterator.begin(tls_simulation_gamestate_entity_data());
+    while (iterator.next()) {
+        s_simulation_gamestate_entity_datum *entity = iterator.get_datum();
+        const object_datum *object = entity->entity_index != -1 || entity->object_index == -1 ? 0 :
+            (const object_datum *)object_try_and_get_and_verify_type(entity->object_index, ~0ul);
+        if (!object || object->gamestate_index != iterator.get_index())
+            continue;
+        // As simulation_action_object_create: one picked up since counts as it did when it was made, on its own.
+        const e_simulation_entity_type type = simulation_entity_type_from_object_creation(object->definition_index, -1,
+            (object->recycling_flags & 2) != 0);
+        if ((long)type != -1)
+            rebuilt += simulation_entity_create(type, entity->object_index, iterator.get_index()) != -1;
+    }
+    // What describes one to a client names others (what it is attached to), so all of them first.
+    iterator.begin(tls_simulation_gamestate_entity_data());
+    while (iterator.next())
+        if (iterator.get_datum()->entity_index != -1)
+            world->m_distributed_world->m_entity_database.entity_capture_creation_data(iterator.get_datum()->entity_index);
+
+    long actors = 0;
+    c_object_iterator<unit_datum> units;
+    units.begin(object_type_mask(_hs_type_unit), 0);
+    while (units.next()) {
+        unit_datum *unit = units.get_datum();
+        if (unit->unit.simulation_actor_datum_index != -1) {
+            unit->unit.simulation_actor_datum_index = world->create_actor(-1, units.get_index());
+            ++actors;
+        }
+    }
+    char text[128];
+    csnzprintf(text, sizeof(text), "campaign netcode: checkpoint loaded at tick %d, %ld objects and %ld actors are sent again",
+        (int)game_time_get(), rebuilt, actors);
+    port_net_note(text);
+}
+
+} // namespace
+
+void simulation_campaign_state_host_reload_begin()
+{
+    c_simulation_world *world = campaign_state_world();
+    if (!world || !world->is_authority() || !campaign_state_is_host())
+        return;
+    world->reset_world();
     s_simulation_world_view_iterator iterator;
     world->iterator_begin(&iterator, 20);
     c_simulation_view *view;
-    while (world->iterator_next(&iterator, &view)) {
-        if (!view->established() || view->observer_channel_backlogged(_network_message_type_test))
-            continue;
-        const s_recipient *recipient = recipient_for(view);
-        if (recipient && recipient->requested)
-            view->send_message(_network_message_type_test, sizeof(message), &message, false);
-    }
+    while (world->iterator_next(&iterator, &view))
+        view->reopen();
+    // The host waits for the others, as it does at the start of a mission.
+    world->change_state_joining(g_simulation_globals.watcher->m_machine_valid_mask);
 }
 
-bool simulation_campaign_state_active() { return campaign_state_is_host() || campaign_state_is_client(); }
-bool simulation_campaign_state_follows_host_zone_set() { return campaign_state_is_client(); }
+void simulation_campaign_state_host_reload_loaded()
+{
+    if (campaign_state_world() && campaign_state_is_host())
+        simulation_gamestate_entities_notify_simulation_world_reset();
+}
+
+void simulation_campaign_state_host_reload_end()
+{
+    c_simulation_world *world = campaign_state_world();
+    if (!world || !world->is_authority() || !campaign_state_is_host())
+        return;
+    rebuild_entities(world);
+    g_campaign_state.log.truncate_after(game_time_get());
+    restart_host_log();
+}
+
+bool simulation_campaign_state_follow_host_reload(c_simulation_view *view)
+{
+    c_simulation_world *world = campaign_state_world();
+    if (!world || world->is_authority() || !campaign_state_is_client() || view != world->get_authority_view())
+        return false;
+    g_campaign_state.log.clear();
+    g_campaign_state.generation = 0;
+    g_campaign_state.speech_count = 0;
+    g_campaign_state.action_count = 0;
+    restart_client_commands();
+    g_campaign_state.waiting_for_map_reset = true; // it comes once the view is established again
+    view->reopen();
+    world->change_state_joining(0);
+    return true;
+}
 
 bool simulation_campaign_state_protects_object(long object_index)
 {
     const object_datum *object = (const object_datum *)object_try_and_get_and_verify_type(object_index, ~0ul);
     return g_applying && object && object->gamestate_index != -1;
+}
+
+void simulation_campaign_state_release_object(long object_index)
+{
+    const object_datum *object = (const object_datum *)object_try_and_get_and_verify_type(object_index, ~0ul);
+    if (!object || object->gamestate_index == -1)
+        return;
+    const long gamestate_index = object->gamestate_index;
+    s_simulation_gamestate_entity_datum *entity = (s_simulation_gamestate_entity_datum *)
+        datum_try_and_get(tls_simulation_gamestate_entity_data(), gamestate_index);
+    if (entity && entity->object_index == object_index)
+        entity->object_index = -1;
+    object_detach_gamestate_entity(object_index, gamestate_index);
 }
 
 bool simulation_campaign_state_applying() { return g_applying; }
@@ -722,8 +1049,24 @@ void simulation_campaign_state_apply()
     for (long i = 0; i < state.speech_count; ++i)
         speak(state.speech[i]);
     state.speech_count = 0;
+    // Each unit's in order: one that has to wait for its unit keeps that unit's later ones waiting by the same rule.
+    long waiting = 0;
+    for (long i = 0; i < state.action_count; ++i)
+        if (!act(state.actions[i]) && network_time_get() - state.actions[i].arrived < k_object_wait_msec)
+            state.actions[waiting++] = state.actions[i];
+    state.action_count = waiting;
     if (state.waiting_for_map_reset)
         return;
+
+    // The host marks a player as in the game and tells a client so through the multiplayer engine, which a campaign has
+    // not. Without it a client counts no players, and a cutscene leaves out what it shows for that number of them.
+    c_data_iterator<player_datum> players;
+    players.begin(tls_player_data());
+    while (players.next()) {
+        player_datum *player = players.get_datum();
+        if (!(player->flags & 2)) // left the game
+            player->flags |= 1;
+    }
 
     for (long made = 0; made < k_commands_per_tick; ++made) {
         command entry;
@@ -759,9 +1102,24 @@ void simulation_campaign_state_apply()
         case _command_line:
             result = make_line(entry, history, &missing);
             break;
+        case _command_allegiance:
+            if (entry.count == 1 + k_allegiance_words && (unsigned long)entry.arguments[0] < 2)
+                memcpy(entry.arguments[0] ? tls_game_allegiance_globals()->enemy_bits : tls_game_allegiance_globals()->relation_bits,
+                    &entry.arguments[1], k_allegiance_words * sizeof(long));
+            else
+                result = _refused;
+            break;
         case _command_checkpoint:
             if (!history)
                 chud_messaging_special_save(true);
+            break;
+        case _command_cutscene_skip:
+            // Only the fade: the map reset that follows the host's checkpoint load clears it.
+            if (!history) {
+                cinematic_globals->skip = true;
+                cinematic_globals->start_time = game_time_get();
+                cinematic_globals->skip_end_time = 0x7fffffff;
+            }
             break;
         default:
             result = make_call(entry, history, &missing);

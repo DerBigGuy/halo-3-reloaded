@@ -2292,6 +2292,9 @@ void main_reset_map_private()
     if (game_in_progress() && !game_time_is_paused())
     {
         main_reset_zone_requests(-1);
+#if !defined(_XBOX) || defined(__clang__)
+        simulation_campaign_state_host_reload_begin();
+#endif
         main_game_reset_map(main_globals.reset_map_parameter);
         main_globals.save_requested = 0;
         main_globals.reset_map_parameter = false;
@@ -3346,10 +3349,9 @@ void main_loop_process_global_state_changes()
         main_globals.map_change_requested = 0;
     }
 #if !defined(_XBOX) || defined(__clang__)
-    if (main_globals.revert_requested != 0 && simulation_campaign_state_active())
+    if (main_globals.revert_requested != 0 && simulation_campaign_state_is_client())
     {
-        // A script's or a player's: see simulation_campaign_state.h.
-        port_net_note("campaign netcode: checkpoint load ignored in a predicted game");
+        // The host's reaches this machine: see simulation_campaign_state.h.
         main_globals.game_change_requested = 0;
         main_globals.zone_change_requested = 0;
         main_globals.revert_requested = 0;
@@ -3361,7 +3363,13 @@ void main_loop_process_global_state_changes()
         SET_BIT(flags, 0, main_globals.game_change_requested);
         SET_BIT(flags, 1, main_globals.zone_change_requested);
         campaign_metagame_update_scores_before_revert();
+#if !defined(_XBOX) || defined(__clang__)
+        simulation_campaign_state_host_reload_begin();
+#endif
         game_state_revert(flags);
+#if !defined(_XBOX) || defined(__clang__)
+        simulation_campaign_state_host_reload_end();
+#endif
         campaign_metagame_update_scores_after_revert();
         c_datamine event(0, "checkpoint load", 1, "main");
         main_globals.game_change_requested = 0;

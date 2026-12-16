@@ -145,6 +145,48 @@ static int refuses_bad_input()
     return 0;
 }
 
+static int goes_back_to_a_checkpoint()
+{
+    static command_log<256> host, client;
+    int at_checkpoint = 0;
+    for (int time = 0; time < 20; ++time) {
+        CHECK(host.append(make((unsigned short)time, 3, time / 2 * 10))); // two commands a tick
+        if (time == 11)
+            at_checkpoint = host.count;
+    }
+    const int all = host.count;
+    host.truncate_after(90);
+    CHECK(host.count == all); // nothing is later
+    host.truncate_after(50);  // what its own tick did is in the checkpoint
+    CHECK(host.count == at_checkpoint);
+    CHECK(host.append(make(77, 1, 60)) && host.take(0, 256, client.words) == host.count);
+    host.truncate_after(-1);
+    CHECK(host.count == 0);
+    host.truncate_after(5);
+    CHECK(host.count == 0);
+
+    // Only objects are renamed, whatever else has the same value.
+    static command_log<64> log;
+    command entry = {};
+    entry.function = 5;
+    entry.count = 4;
+    entry.set(0, _argument_entity, 9);
+    entry.set(1, _argument_plain, 9);
+    entry.set(2, _argument_name, 9);
+    entry.set(3, _argument_entity, 10);
+    CHECK(log.append(make(6, 0, 1)) && log.append(entry) && log.append(entry));
+    translate_entities(log.words, log.count, [](int value) { return value == 9 ? -1 : value + 100; });
+    int cursor = k_header_words;
+    for (int i = 0; i < 2; ++i) {
+        command got;
+        cursor += decode_command(log.words + cursor, log.count - cursor, got);
+        CHECK(got.arguments[0] == -1 && got.arguments[1] == 9 && got.arguments[2] == 9 && got.arguments[3] == 110);
+        CHECK(got.kinds == entry.kinds);
+    }
+    CHECK(cursor == log.count);
+    return 0;
+}
+
 static int catching_up()
 {
     CHECK(!command_is_history(100, 100, 180) && !command_is_history(100, 280, 180) && command_is_history(100, 281, 180));
@@ -155,7 +197,7 @@ static int catching_up()
 
 int main()
 {
-    int (*const tests[])() = { selection, log_travels, refuses_bad_input, catching_up };
+    int (*const tests[])() = { selection, log_travels, refuses_bad_input, goes_back_to_a_checkpoint, catching_up };
     for (auto test : tests)
         if (const int line = test())
             return line & 255 ? line : 255;

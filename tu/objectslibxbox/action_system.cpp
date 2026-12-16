@@ -39,6 +39,7 @@
 #include "tag_files/tag_groups.h"
 #include "memory/datum_index.h"
 #include "units/unit_messages.h"
+#include "networking/simulation_campaign_state.h"
 
 // @address 0x75cda0 ?g_action_usage_definitions@@3PAUs_action_usage@@A
 s_action_usage g_action_usage_definitions[k_action_count] =
@@ -184,6 +185,10 @@ bool action_submit(long index, const action_request *request)
     if (handler && handler->submit) {
         object_wake(index);
         result = handler->submit(index, request);
+#if !defined(_XBOX) || defined(__clang__)
+        if (result)
+            simulation_campaign_state_send_action(index, request);
+#endif
         s_object_header *entry = object_header_get(index);
         if (((1 << entry->object_type) & _object_mask_unit) != 0) {
             int owner = ((unit_datum *)entry->object)->unit.player_index;

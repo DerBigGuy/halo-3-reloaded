@@ -166,14 +166,6 @@ bool c_generic_network_session_parameter<unsigned __int64>::set(const unsigned _
 // Reset on every start, including rematches.
 static unsigned long s_campaign_start_time;
 
-// Iron sends everyone back to the checkpoint when one player dies, which a predicted game does not do
-// (networking/simulation_campaign_state.h): a game with it stays lockstep.
-static bool campaign_iron_skull(const c_network_session_parameters::s_network_session_parameters_internal &parameters)
-{
-    const long *skulls = parameters.campaign_active_primary_skulls.get();
-    return skulls && (*skulls & 1) != 0;
-}
-
 const char *campaign_netcode_status_hint()
 {
     c_network_session *session = 0;
@@ -195,8 +187,6 @@ const char *campaign_netcode_status_hint()
         return "The host chooses the netcode for this lobby. Your setting applies when you host.";
     if (!campaign_netcode_setting_predicted())
         return "This lobby will use Lockstep (Original). Select Predicted for immediate local movement.";
-    if (campaign_iron_skull(params))
-        return "This lobby will use Lockstep (Original): the Iron skull needs checkpoint reloads.";
     if (campaign_missing_support(&session->m_session_membership))
         return "Waiting for players to confirm Predicted support. If any remain unconfirmed at launch, the game will use Lockstep.";
     return "Predicted is ready. All players in this lobby support it.";
@@ -282,8 +272,7 @@ static void life_cycle_handler_start_game_choose_campaign_netcode(c_network_sess
     const e_network_game_simulation_protocol *current = parameters->simulation_protocol.get();
     if (!current || *current == _network_game_simulation_protocol_local)
         return;
-    const bool iron = campaign_iron_skull(*parameters);
-    const bool requested = campaign_netcode_setting_predicted() && !iron;
+    const bool requested = campaign_netcode_setting_predicted();
     const unsigned long missing = requested ? campaign_missing_support(life_cycle_handler_start_game_membership(session)) : 0;
     const e_network_game_simulation_protocol before = *current;
     const e_network_game_simulation_protocol protocol = campaign_simulation_protocol(requested, missing);
@@ -298,7 +287,7 @@ static void life_cycle_handler_start_game_choose_campaign_netcode(c_network_sess
     csnzprintf(text, sizeof(text), "campaign netcode selection: requested=%s protocol=%d->%d missing-peer-mask=0x%lx reason=%s",
         requested ? "predicted" : "original", (int)before, after ? (int)*after : -1, missing,
         !applied || !after || *after != protocol ? "protocol change failed" :
-        missing ? "remote support unconfirmed" : requested ? "supported" : iron ? "iron skull" : "host setting");
+        missing ? "remote support unconfirmed" : requested ? "supported" : "host setting");
     port_net_note(text);
 }
 #endif

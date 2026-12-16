@@ -14,8 +14,10 @@
 #if !defined(_XBOX) || defined(__clang__)
 
 class c_network_channel;
+class c_simulation_view;
 struct hs_function_definition;
 struct unit_speech_item;
+struct action_request;
 
 enum { k_simulation_campaign_state_message_size_max = 1024 };
 
@@ -57,6 +59,9 @@ void simulation_campaign_state_record_line(long unit_index, long sound_index, lo
 // The host, from ai_dialogue_queue_update: an actor speaks for itself. Sent as it happens and not logged: there are
 // many, and a machine that catches up has missed them.
 void simulation_campaign_state_send_speech(long unit_index, const unit_speech_item *speech);
+// The host, from action_submit: an actor's unit starts an animation that nothing else replicates (a script's, a melee, a
+// gesture, a posture). Sent as it happens too. Only the animation: where the unit is and whom it hits stay the host's.
+void simulation_campaign_state_send_action(long unit_index, const action_request *request);
 
 // A client, at its script update (hs_runtime_update): makes the calls that have arrived.
 void simulation_campaign_state_apply();
@@ -64,21 +69,34 @@ void simulation_campaign_state_apply();
 bool simulation_campaign_state_applying();
 long *simulation_campaign_state_applying_arguments();
 
-// Whether this is a predicted campaign game at all. Nothing in one loads a checkpoint: the replicated objects would
-// not go back with it. main.cpp drops the requests, players.cpp starts no cutscene skip (retail's is such a load), and
-// when everyone is dead the players come back where the last checkpoint was (players_predicted_campaign_respawn).
-bool simulation_campaign_state_active();
+// Whether this machine is a client in a predicted campaign game. Its zone set is the one the host sends, not the one its
+// own player walked into (players.cpp), and it loads no checkpoint of its own (main.cpp).
+bool simulation_campaign_state_is_client();
 // The host, from game_save_update: a checkpoint is done, for the clients' message.
 void simulation_campaign_state_record_checkpoint();
-// players.cpp, for game.cpp and simulation_campaign_state.cpp; the host only.
-void players_predicted_campaign_initialize_for_new_map();
-void players_predicted_campaign_update();
-void players_predicted_campaign_respawn();
 
-// players.cpp: true on a client, whose zone set is the one the host sends, not the one its own player walked into.
-bool simulation_campaign_state_follows_host_zone_set();
+// The host goes back to a checkpoint (everyone died, a script or the pause menu asked, a cutscene was skipped) or starts
+// its map again, main.cpp. Retail never loads one in a distributed game: the replicated entities are not in the game
+// state. So around the load the host
+// - forgets every entity and reopens its clients' views (begin), as if they had just connected;
+// - once the checkpoint is in memory, and before anything uses it, forgets the entities it names (loaded, simulation.cpp);
+// - gives each object that had one a new entity, and takes its scripts' log back to the checkpoint (end).
+// Each client sees its view reopened (follow, simulation_view.cpp), and from there does what retail's does when it is
+// given a new host: it resets its map and gets every object again, and then the log.
+void simulation_campaign_state_host_reload_begin();
+void simulation_campaign_state_host_reload_loaded();
+void simulation_campaign_state_host_reload_end();
+bool simulation_campaign_state_follow_host_reload(c_simulation_view *view);
+
+// players.cpp: a cutscene skip is such a load, so the host's. True on a client, which asks the host for it.
+bool simulation_campaign_state_send_cutscene_skip();
+bool simulation_campaign_state_take_cutscene_skip();
+void simulation_campaign_state_record_cutscene_skip();
 // objects.cpp: while a client makes the host's call, a replicated object is not its to delete.
 bool simulation_campaign_state_protects_object(long object_index);
+// objects.cpp: a client gives up its copy of the host's object, which is about to be deleted here alone. The host's own
+// deletion of it still comes, and finds no object.
+void simulation_campaign_state_release_object(long object_index);
 
 // hs_runtime.cpp: gives an engine global the value the host's script gave it.
 void hs_global_set_from_host(short global_index, long value);

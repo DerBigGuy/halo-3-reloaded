@@ -863,6 +863,9 @@ void simulation_initialize_for_saved_game(long flags)
     // match: 0x3b5628: unreachable hint omits dead branch check
     __assume(0);
   }
+#if !defined(_XBOX) || defined(__clang__)
+  simulation_campaign_state_host_reload_loaded();
+#endif
   ((c_simulation_world *)g_simulation_globals.world)->delete_all_players();
   ((c_simulation_watcher *)g_simulation_globals.watcher)->handle_new_gamestate(flags);
   ((c_simulation_world *)g_simulation_globals.world)->recreate_players((e_game_simulation_type)simulation_game_simulation_type_get());

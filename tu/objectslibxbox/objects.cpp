@@ -4469,6 +4469,12 @@ void objects_purge_deleted_objects(void)
 // @address 0x120900 objects_purge_deleted_object
 extern "C" void objects_purge_deleted_object(long object_index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // A client's copy of the host's object has no parent to be detached from, and the loop below would never end. A
+    // campaign mission that ends (or a zone that goes) takes such objects' tags with it, so the copy goes too.
+    if (simulation_query_object_is_predicted(object_index))
+        simulation_campaign_state_release_object(object_index);
+#endif
     long child_index = object_find_predicted_object(object_index);
     if (child_index != -1) {
         do {
@@ -7079,7 +7085,14 @@ void object_create_children(long object_index)
                 long child_definition_index = child->child_object.index;
                 if (child_definition_index != -1) {
                     bool create = true;
+#if !defined(_XBOX) || defined(__clang__)
+                    // A predicted campaign's too: a dropship's turrets come from the host. Not those of an object the
+                    // host's cutscene made, which each machine has to itself.
+                    const bool cutscene_object = simulation_campaign_state_applying() && object->name_index == -1;
+                    if ((game_globals->options.game_mode == 2 || (simulation_campaign_state_is_client() && !cutscene_object))
+#else
                     if (game_globals->options.game_mode == 2
+#endif
                         && game_is_predicted()
                         && (long)simulation_entity_type_from_object_creation(child_definition_index, object_index, false) != -1)
                         create = false;
