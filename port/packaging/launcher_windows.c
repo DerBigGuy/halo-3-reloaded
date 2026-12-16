@@ -183,7 +183,7 @@ typedef struct {
 } UiState;
 
 static LauncherConfig g_cfg;
-static int prepare_only, direct_play, repair_mode, reloaded_play;
+static int prepare_only, direct_play, repair_mode, reloaded_play, explicit_dlc;
 static UiState        g_ui;
 
 static void trim_ws(wchar_t *s) {
@@ -1390,7 +1390,11 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
                           L"Choose the extracted retail Halo 3 game disc with maps/005_intro.map.");
             goto finish;
         }
-        if (!prepare_dlc_selection(dlc_root, publish_dir, staged_dir, backup_dir)) goto staging_failed;
+        // --prepare --dlc reads an existing map pack in place. Never stage,
+        // rename or remove the user's DLC folder during shader preparation.
+        if (explicit_dlc && !g_cfg.odst_dlc_src[0]) {
+            if (!check_odst_dlc_installed()) goto staging_failed;
+        } else if (!prepare_dlc_selection(dlc_root, publish_dir, staged_dir, backup_dir)) goto staging_failed;
         if (prepared_version_current() && !g_cfg.odst_dlc_src[0] && check_setup_ready(NULL, 0)) {
             ui_set_status(100, 0, L"Already built", NULL);
             ok = 1;
@@ -2313,6 +2317,7 @@ static int parse_args(int argc, wchar_t **argv) {
 #endif
         } else if (_wcsicmp(a, L"--dlc") == 0 && v) {
             if (!SetEnvironmentVariableW(L"HALO3_DLC", v)) goto path_error;
+            explicit_dlc = 1;
             i++;
         } else if (_wcsicmp(a, L"--config") == 0 && v) {
             if (!SetEnvironmentVariableW(L"HALO3_CONFIG", v)) goto path_error;

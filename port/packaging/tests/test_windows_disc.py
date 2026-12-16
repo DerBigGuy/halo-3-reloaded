@@ -54,6 +54,21 @@ class DiscLocation(unittest.TestCase):
             self.assertIn(message, result.stdout)
             self.assertEqual(saved.read_text(), f"fixture graphics result {code or 6}")
 
+    def test_prepare_reuses_existing_dlc(self):
+        disc = self.user / "disc"
+        (disc / "maps").mkdir(parents=True)
+        for name in ("default.xex", "maps/mainmenu.map", "maps/005_intro.map"):
+            (disc / name).write_bytes(b"disc")
+        dlc = self.base / "Old DLC"
+        maps = dlc / "odst_mythic"
+        maps.mkdir(parents=True)
+        for name in ("midship.map", "armory.map", "sandbox.map"):
+            (maps / name).write_bytes(b"keep")
+        self.check(disc, "--prepare", "--disc", str(disc), "--dlc", str(dlc), TEST_SETUP="1")
+        self.assertEqual((self.user / "shaders/dlc.txt").read_text().strip(), "1")
+        self.assertEqual((maps / "midship.map").read_bytes(), b"keep")
+        self.assertFalse((self.user / "launcher-dlc").exists())
+
     def test_partial_helper_diagnostic(self):
         self.extract(self.disc, TEST_PARTIAL="1")
 

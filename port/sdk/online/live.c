@@ -2748,11 +2748,29 @@ static PORT_MS_ABI void achievements_upload_job(const void *data)
     sb_str(&b, "]}");
     static char response[64 + 48 * PORT_LIVE_ACHIEVEMENTS_MAX]; // the Live worker is one thread
     // an older server has no such route (404): nothing is lost, the next sign-in sends them all again
-    if (live_http_request_auth("POST", "/xlive/v1/achievements", body, account.token, response, sizeof(response)) != 200)
+    const int status = live_http_request_auth("POST", "/xlive/v1/achievements", body, account.token, response, sizeof(response));
+    if (status != 200) {
+        // Keep the account, request and response out of support logs.
+        char line[128];
+        sbuf message;
+        sb_init(&message, line, sizeof(line));
+        sb_str(&message, "live: achievement sync failed");
+        if (status > 0) {
+            sb_str(&message, " HTTP ");
+            sb_u64(&message, (unsigned int)status);
+        } else {
+            sb_str(&message, " (no HTTP response)");
+        }
+        sb_str(&message, ". Will retry at next sign-in.");
+        lan_host_log(line);
         return;
+    }
     const char *list = json_find_key(response, "achievements");
-    if (list == 0 || *(list = skip_ws(list)) != '[')
+    if (list == 0 || *(list = skip_ws(list)) != '[') {
+        lan_host_log("live: achievement sync received an invalid reply. Will retry at next sign-in.");
         return;
+    }
+    live_log("live: achievement sync received a server reply");
     u32 ids[PORT_LIVE_ACHIEVEMENTS_MAX];
     unsigned long long earned[PORT_LIVE_ACHIEVEMENTS_MAX];
     u32 count = 0;

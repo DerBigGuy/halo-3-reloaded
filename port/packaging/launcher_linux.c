@@ -117,7 +117,7 @@ typedef struct {
 enum { CHANNEL_UNSET, CHANNEL_RELEASE, CHANNEL_BETA };
 
 static LauncherConfig g_cfg;
-static int prepare_only, direct_play, repair_mode, reloaded_play;
+static int prepare_only, direct_play, repair_mode, reloaded_play, explicit_dlc;
 static int g_main_argc;
 static char **g_main_argv;
 
@@ -1157,7 +1157,11 @@ static void *setup_worker_proc(void *arg) {
                           "Choose the extracted retail Halo 3 game disc with maps/005_intro.map.");
             goto finish;
         }
-        if (!prepare_dlc_selection(dlc_root, publish_dir, staged_dir, backup_dir)) goto staging_failed;
+        // --prepare --dlc reads an existing map pack in place. Never stage,
+        // rename or remove the user's DLC folder during shader preparation.
+        if (explicit_dlc && !g_cfg.odst_dlc_src[0]) {
+            if (!check_odst_dlc_installed()) goto staging_failed;
+        } else if (!prepare_dlc_selection(dlc_root, publish_dir, staged_dir, backup_dir)) goto staging_failed;
         if (prepared_version_current() && !g_cfg.odst_dlc_src[0] && check_setup_ready(NULL, 0)) {
             ui_set_status(100, 0, "Already built", NULL);
             ok = 1;
@@ -3432,7 +3436,10 @@ static int parse_args(int argc, char **argv) {
             if (strlen(v) >= sizeof(g_cfg.shader_pack)) goto path_error;
             strcpy(g_cfg.shader_pack, v); g_cfg.custom_shader_pack = 1; i++;
 #endif
-        } else if (strcmp(a, "--dlc") == 0 && v) { setenv("HALO3_DLC", v, 1); i++;
+        } else if (strcmp(a, "--dlc") == 0 && v) {
+            if (setenv("HALO3_DLC", v, 1)) return 1;
+            explicit_dlc = 1;
+            i++;
         } else if (strcmp(a, "--config") == 0 && v) { setenv("HALO3_CONFIG", v, 1); i++;
         } else if (strcmp(a, "--res") == 0 && v) { setenv("HALO3_RES", v, 1); i++;
         } else if (strcmp(a, "--window-mode") == 0 && v) { setenv("HALO3_WINDOW_MODE", v, 1); i++;
