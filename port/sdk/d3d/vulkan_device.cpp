@@ -475,7 +475,9 @@ struct s_ring {
     s_vertex_upload_cache *vertices;
 };
 
-const uint32_t k_ring_size = 64u << 20;
+// The frame ring's size: 64 MiB, or the backend's s_gpu_caps::upload_ring_bytes (a non-ReBAR card's BAR heap).
+uint32_t g_ring_size = 64u << 20;
+uint32_t g_ring_peak; // the highest cursor of a frame since the last frame stats line (HALO3_FRAME_STATS)
 const uint32_t k_unknown_cbuffer_size = 16384;
 
 s_gpu_backend *g_gpu;
@@ -570,7 +572,8 @@ void xenos_shutdown();
 void prewarm_start();
 void prewarm_stop();
 void prewarm_frame();
-void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames);
+void xe_memory_trim();
+uint32_t xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames);
 void xe_prewarm_shader(uint32_t xenos);
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
                 uint32_t indexed, s_shader_entry *vs_entry);
@@ -2219,11 +2222,13 @@ void frame_stats_present_begin(long long now)
              (double)(g_converted_bytes[3] - s.converted_base[3]) / 1024.0 / s.count);
     port_write_error(text);
     snprintf(text, sizeof(text),
-             "frame stats: GPU %.2f ms/frame (timestamps); %u memory allocations (%.1f/frame), %u buffers reused\n",
+             "frame stats: GPU %.2f ms/frame (timestamps); %u memory allocations (%.1f/frame), %u buffers reused; "
+             "upload ring peak %.1f of %u MiB\n",
              s.gpu_frames != 0 ? s.gpu_ms / (double)s.gpu_frames : 0.0,
              stats.memory_allocations - s.allocation_base,
              (double)(stats.memory_allocations - s.allocation_base) / (double)s.count,
-             stats.buffers_reused - s.reuse_base);
+             stats.buffers_reused - s.reuse_base, (double)g_ring_peak / 1048576.0, g_ring_size >> 20);
+    g_ring_peak = 0;
     port_write_error(text);
     s_pipeline_stats &p = g_pipeline_stats;
     snprintf(text, sizeof(text),
@@ -2281,6 +2286,7 @@ s_map g_query_index;
 t_list<s_buffer_entry> g_buffers;
 uint32_t g_tex_evict_cursor;
 uint32_t g_buf_evict_cursor;
+uint32_t g_evict_armed; // g_presented when the touch epoch was last bumped for evict_stale_gpu_resources (0: never)
 s_map g_buffer_index;
 s_map g_index_buffer_index; // D3DIndexBuffer -> g_buffers index (upload_indices; its own map: keys never meet vertex keys)
 t_list<s_declaration_entry> g_declarations;
@@ -2579,11 +2585,13 @@ void *ring_alloc(uint32_t size, uint32_t alignment, uint32_t *out_offset)
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
     const uint32_t top = ring.cursor + alignment - 1u;
     const uint32_t offset = (alignment & (alignment - 1u)) == 0 ? top & -alignment : top / alignment * alignment;
-    if (ring.buffer == 0 || (uint64_t)offset + size > k_ring_size) {
+    if (ring.buffer == 0 || (uint64_t)offset + size > g_ring_size) {
         report(0x72696e67u, "the frame's upload ring is full (draw skipped)");
         return 0;
     }
     ring.cursor = offset + size;
+    if (ring.cursor > g_ring_peak)
+        g_ring_peak = ring.cursor;
     *out_offset = offset;
     return ring.mapped + offset;
 }
@@ -2593,7 +2601,7 @@ void *ring_alloc_after(uint32_t size, uint32_t alignment, uint32_t minimum, uint
 {
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
     if (ring.cursor < minimum) {
-        if (minimum > k_ring_size) {
+        if (minimum > g_ring_size) {
             report(0x72696e67u, "the frame's upload ring is full (draw skipped)");
             return 0;
         }
@@ -2639,10 +2647,10 @@ inline void copy_upload_bytes(uint8_t *dst, const uint8_t *src, uint32_t bytes)
 // with its own ring and descriptor sets, as after any mid-frame sync (finish_frame) but without waiting. Called at a
 // draw's start, before it allocates or records anything, so each draw stays in one command buffer; not while an
 // occlusion query is open (its count must come from one frame).
-const uint32_t k_ring_headroom = 16u << 20;
 void ring_ensure_headroom()
 {
-    if (!g_frame_open || g_rings[gpu_frame_index(g_gpu)].cursor <= k_ring_size - k_ring_headroom ||
+    const uint32_t headroom = g_ring_size / 4u; // 16 MiB of the default ring
+    if (!g_frame_open || g_rings[gpu_frame_index(g_gpu)].cursor <= g_ring_size - headroom ||
         gpu_occlusion_active(g_gpu))
         return;
     end_pass();
@@ -3068,6 +3076,7 @@ void logical_apply_clear(s_target_entry *entry);
 uint32_t depth_sample0(uint32_t c) { return ((c & ~1u) << 1) | (c & 1u); }
 
 s_gpu_image *g_gather_scratch; // gather_depth_samples' columns, grown as needed
+s_gpu_image *g_crop_scratch;   // copy_cropped_depth's gathered columns, grown as needed
 
 // A 4x multisampled view over a logical depth target drawn by a surface of fewer samples (Halo 3 resolves scene depth
 // for the sniper rifle's scope screen and the Ghost's display through surface 5 or 6 over surface 3, and distortion
@@ -3198,10 +3207,88 @@ bool dispatch_cropped_depth(s_target_entry *owner, s_gpu_image *destination,
                                          params.width, params.height, dest_x, dest_y);
 }
 
+// dispatch_cropped_depth without the Vulkan fast path's compute shader (Direct3D 12): the same samples by depth
+// rectangle copies. Sample 0 of view column x is owner column depth_sample0(x), so the view's columns come in runs of
+// two consecutive owner columns, and over a 1x owner its rows likewise: the columns are gathered into a scratch image
+// (the owner's rows the view's rows come from), then its rows into the destination.
+bool copy_cropped_depth(s_target_entry *owner, s_gpu_image *destination, const int rect[4], uint32_t w, uint32_t h,
+                        uint32_t dest_x, uint32_t dest_y)
+{
+    const bool rows_too = owner->msaa == 0;
+    const uint32_t x0 = (uint32_t)rect[0], y0 = (uint32_t)rect[1];
+    const uint32_t row_first = rows_too ? depth_sample0(y0) : y0;
+    const uint32_t row_span = rows_too ? depth_sample0(y0 + h - 1u) + 1u - row_first : h;
+    s_gpu_image *columns_into = destination;
+    if (rows_too) {
+        s_gpu_image_desc have = {};
+        if (g_crop_scratch != 0)
+            gpu_image_get_desc(g_gpu, g_crop_scratch, &have);
+        if (g_crop_scratch == 0 || have.format != owner->host_format || have.width < w || have.height < row_span) {
+            if (g_crop_scratch != 0)
+                gpu_image_retire(g_gpu, g_crop_scratch); // copies recorded this frame may still use it
+            const bool grow = have.format == owner->host_format;
+            s_gpu_image_desc desc = {};
+            desc.view_type = k_gpu_view_2d;
+            desc.format = owner->host_format;
+            desc.width = grow && have.width > w ? have.width : w;
+            desc.height = grow && have.height > row_span ? have.height : row_span;
+            desc.depth = 1;
+            desc.mip_levels = 1;
+            desc.array_layers = 1;
+            desc.usage = k_gpu_image_transfer_src | k_gpu_image_transfer_dst;
+            g_crop_scratch = gpu_image_create(g_gpu, &desc);
+            if (g_crop_scratch == 0)
+                return false;
+        }
+        columns_into = g_crop_scratch;
+    }
+    const uint32_t most = (w > h ? w : h) + 1u;
+    s_gpu_copy_rect *rects = (s_gpu_copy_rect *)calloc(most, sizeof(s_gpu_copy_rect));
+    if (rects == 0)
+        return false;
+    end_pass();
+    uint32_t count = 0;
+    for (uint32_t x = 0; x < w;) {
+        const uint32_t column = depth_sample0(x0 + x);
+        uint32_t run = 1;
+        while (x + run < w && depth_sample0(x0 + x + run) == column + run)
+            run++;
+        s_gpu_copy_rect &r = rects[count++];
+        r.source_x = (int32_t)column;
+        r.source_y = (int32_t)row_first;
+        r.destination_x = (int32_t)(rows_too ? x : dest_x + x);
+        r.destination_y = (int32_t)(rows_too ? 0u : dest_y);
+        r.width = run;
+        r.height = row_span;
+        x += run;
+    }
+    gpu_cmd_copy_rects(g_gpu, owner->image, columns_into, rects, count);
+    if (rows_too) {
+        count = 0;
+        for (uint32_t y = 0; y < h;) {
+            const uint32_t row = depth_sample0(y0 + y) - row_first;
+            uint32_t run = 1;
+            while (y + run < h && depth_sample0(y0 + y + run) - row_first == row + run)
+                run++;
+            s_gpu_copy_rect &r = rects[count++];
+            r.source_x = 0;
+            r.source_y = (int32_t)row;
+            r.destination_x = (int32_t)dest_x;
+            r.destination_y = (int32_t)(dest_y + y);
+            r.width = w;
+            r.height = run;
+            y += run;
+        }
+        gpu_cmd_copy_rects(g_gpu, g_crop_scratch, destination, rects, count);
+    }
+    free(rects);
+    return true;
+}
+
 bool resolve_cropped_depth(s_target_entry *source, s_gpu_image *destination, const int rect[4], uint32_t dest_x,
                            uint32_t dest_y, uint32_t w, uint32_t h)
 {
-    if (g_gpu->caps.kind != k_gpu_backend_vulkan || source->msaa != 2u ||
+    if (source->msaa != 2u ||
         source->host_format != k_gpu_format_d32_sfloat_s8_uint || source->pending_clear_flags != 0 ||
         source->image == destination || rect[0] < 0 || rect[1] < 0 ||
         (uint64_t)(uint32_t)rect[0] + w != (uint32_t)rect[2] ||
@@ -3217,8 +3304,10 @@ bool resolve_cropped_depth(s_target_entry *source, s_gpu_image *destination, con
     for (const s_logical_clear &pending : g_logical_clears)
         if (pending.logical_target == source->logical_target && pending.depth && pending.serial > source->content)
             return false;
-    const s_cropped_depth_parameters params = { w, h, (uint32_t)rect[0], (uint32_t)rect[1], owner->msaa == 0 };
     // The original view still needs a full gather if it is later used as an attachment.
+    if (g_gpu->caps.kind != k_gpu_backend_vulkan) // Vulkan as before: its compute shader, or the caller's copy
+        return copy_cropped_depth(owner, destination, rect, w, h, dest_x, dest_y);
+    const s_cropped_depth_parameters params = { w, h, (uint32_t)rect[0], (uint32_t)rect[1], owner->msaa == 0 };
     return dispatch_cropped_depth(owner, destination, params, dest_x, dest_y);
 }
 #endif
@@ -6322,6 +6411,7 @@ void pipeline_cache_present()
 const char *module_format_name(uint32_t format)
 {
     return format == SHADER_PACK_MODULE_FORMAT_DXIL ? "DXIL"
+         : format == SHADER_PACK_MODULE_FORMAT_DXBC ? "DXBC"
          : format == SHADER_PACK_MODULE_FORMAT_SPIRV ? "SPIR-V" : "unknown";
 }
 
@@ -6664,7 +6754,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     // the renderer first (HALO3_RENDERER, halo3.ini [display] renderer), before a window opens: the backend asked
     // for, else (unless HALO3_RENDERER_FALLBACK=0) the next that starts and takes the pack's module format. The log
     // lines until one is up carry the first one's name.
-    uint32_t kinds[2];
+    uint32_t kinds[3];
     const uint32_t kind_count = gpu_backend_candidates(gpu_renderer_requested(), kinds);
     if (kind_count == 0) {
         g_log_name = "renderer";
@@ -6835,7 +6925,10 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
             g_xenos = shader_pack_is_xenos(g_pack) != 0;
             const uint32_t abi = shader_pack_xenos_abi_version(g_pack);
             const bool abi6 = abi == XE_ABI_VERSION_BINDLESS;
-            create.xenos_features = g_xenos ? 1u : 0u;
+            // ABI 7 (Vulkan 1.2 devices without bufferDeviceAddress): vertex streams and memexport through views
+            const bool memory_views = abi == XE_ABI_VERSION_VIEWS;
+            create.xenos_features = !g_xenos ? 0u : memory_views ? GPU_XENOS_FEATURES | GPU_XENOS_MEMORY_VIEWS
+                                                                 : GPU_XENOS_FEATURES;
             const char *cache_file = gpu_backend_pipeline_cache_file(kind);
             char xenos_cache_file[64];
             if (kind == k_gpu_backend_vulkan && g_xenos) {
@@ -6884,7 +6977,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 port_write_error(module_format_name(shader_pack_module_format(g_pack)));
                 port_write_error(" modules, this renderer takes ");
                 port_write_error(module_format_name(g_gpu->caps.shader_module_format));
-                port_write_error(" (HALO3_SHADER_PACK or HALO3_SHADER_PACK_DXIL)\n");
+                port_write_error(" (HALO3_SHADER_PACK, HALO3_SHADER_PACK_DXIL or HALO3_SHADER_PACK_DXBC)\n");
                 why = "the shader pack is for another renderer";
             } else if (const char *rect_error = xe_rectangle_pack_error(g_pack, g_gpu->caps, rect_tess)) {
                 why = rect_error;
@@ -6899,7 +6992,9 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 s_gpu_xenos_layout layout;
                 if (!abi6 || (g_gpu->caps.clip_distance && gpu_xenos_layout(g_gpu, g_pack, &layout) &&
                               xe_v6_allocate_arenas(vk))) {
-                    g_vk = vk;
+                    // memory views: the generic gpu_backend.h path, as Direct3D 12 (the native fast path's memexport
+                    // ordering works on device address ranges)
+                    g_vk = memory_views ? 0 : vk;
                     g_xe_abi6 = abi6;
                     g_xe_rect_tess = rect_tess;
                     break;
@@ -6953,16 +7048,18 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     const uint32_t alignment = g_gpu->caps.uniform_offset_alignment;
     if (alignment > g_uniform_alignment && alignment <= 4096u)
         g_uniform_alignment = alignment;
+    if (g_gpu->caps.upload_ring_bytes >= (4u << 20))
+        g_ring_size = g_gpu->caps.upload_ring_bytes;
     for (uint32_t i = 0; i < g_gpu->caps.frames_in_flight; i++) {
         const uint32_t usage = k_gpu_buffer_vertex | k_gpu_buffer_index | k_gpu_buffer_uniform | k_gpu_buffer_storage |
                                k_gpu_buffer_transfer_src;
         if (g_xenos) {
-            g_rings[i].buffer = gpu_buffer_create(g_gpu, k_ring_size + k_vertex_cache_bytes, usage, k_gpu_memory_upload);
+            g_rings[i].buffer = gpu_buffer_create(g_gpu, g_ring_size + k_vertex_cache_bytes, usage, k_gpu_memory_upload);
             if (g_rings[i].buffer)
                 g_rings[i].vertices = (s_vertex_upload_cache *)calloc(1, sizeof(s_vertex_upload_cache));
         }
         if (!g_rings[i].buffer)
-            g_rings[i].buffer = gpu_buffer_create(g_gpu, k_ring_size, usage, k_gpu_memory_upload);
+            g_rings[i].buffer = gpu_buffer_create(g_gpu, g_ring_size, usage, k_gpu_memory_upload);
         if (g_rings[i].buffer == 0)
             return fail("frame ring", "buffer creation failed");
         g_rings[i].mapped = (uint8_t *)gpu_buffer_mapped(g_gpu, g_rings[i].buffer);
@@ -7149,6 +7246,8 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     g_identity_lut = 0;
     gpu_image_destroy(g_gpu, g_gather_scratch);
     g_gather_scratch = 0;
+    gpu_image_destroy(g_gpu, g_crop_scratch);
+    g_crop_scratch = 0;
     if (g_lut_sampler != GPU_NULL_HANDLE)
         gpu_sampler_destroy(g_gpu, g_lut_sampler);
     g_lut_sampler = GPU_NULL_HANDLE;
@@ -7649,6 +7748,10 @@ void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int hei
     if (g_gather_scratch != 0) {
         gpu_image_destroy(g_gpu, g_gather_scratch);
         g_gather_scratch = 0;
+    }
+    if (g_crop_scratch != 0) {
+        gpu_image_destroy(g_gpu, g_crop_scratch);
+        g_crop_scratch = 0;
     }
     for (uint32_t i = 0; i < g_targets.count; i++) {
         if (g_targets.items[i].shell_image)
@@ -10155,9 +10258,22 @@ static void evict_stale_gpu_resources()
     const uint32_t now = g_presented;
     if (now < idle_frames)
         return;
+    // Cached draw state (the vertex fetch templates, the texture slot caches) reuses buffers and images without
+    // noting their use, so idle time alone also finds resources every frame still draws. Every half idle period the
+    // touch epoch is bumped: each cached draw is rebuilt once, which notes what it uses, and only once that has settled
+    // (about two seconds) is anything evicted, until the next bump. What a draw still uses is then never idle.
+    const uint32_t settle = (rate != 0u ? rate : 120u) * 2u;
+    if (g_evict_armed == 0u || now - g_evict_armed >= idle_frames / 2u) {
+        resource_touch_changed();
+        g_evict_armed = now;
+        return;
+    }
+    if (now - g_evict_armed < settle)
+        return;
 
     constexpr uint32_t k_scan_budget = 64u;
     constexpr uint32_t k_evict_cap = 8u;
+    uint32_t buffers_evicted = 0u;
 
     if (g_textures.count != 0u) {
         if (g_tex_evict_cursor >= g_textures.count)
@@ -10192,10 +10308,14 @@ static void evict_stale_gpu_resources()
                 evicted++;
             }
         }
+        buffers_evicted += evicted;
     }
 
     if (g_xenos)
-        xenos_evict_stale_buffers(now, idle_frames);
+        buffers_evicted += xenos_evict_stale_buffers(now, idle_frames);
+    // cached draw state may still name an evicted buffer (a draw not seen since): rebuilt before its next use
+    if (buffers_evicted != 0u)
+        resource_touch_changed();
 }
 
 #ifdef __APPLE__
@@ -10505,8 +10625,10 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     g_resolve_dump_index = 0;
     g_resolve_sequence = 0;
     __atomic_add_fetch(&g_presented, 1u, __ATOMIC_RELEASE);
-    if (g_xenos)
+    if (g_xenos) {
         prewarm_frame(); // optimized pipelines from the workers swapped in
+        xe_memory_trim(); // driver memory ran out: pipelines nothing draws with given back
+    }
     pipeline_cache_present();
     evict_stale_gpu_resources();
     g_frame_resolve_count = 0;
@@ -11915,7 +12037,10 @@ struct s_xe_pipeline_entry {
     s_xe_pipeline_key key;
     uint32_t hash;
     uint32_t next; // hash collision chain, index + 1 (0: end)
-    s_gpu_pipeline *pipeline; // NULL: creation failed (not retried)
+    s_gpu_pipeline *pipeline; // NULL: creation failed (tried again once xe_memory_trim gave memory back)
+    uint32_t used_frame;      // g_presented when a draw last used it
+    uint32_t trims;           // g_xe_trims when it was made or last tried again
+    uint32_t released;        // its handle was given back (xe_memory_trim): linked again before it is bound
 };
 
 // A vertex buffer's raw guest bytes in a device buffer (by its D3DVertexBuffer, as long as the game does not rewrite
@@ -11989,6 +12114,12 @@ s_map g_xe_pipeline_index;
 // The entry of the last pipeline xe_pipeline returned (index + 1, 0: none): consecutive draws of one material ask for
 // the same pipeline, which a compare with its key finds without hashing the key again.
 uint32_t g_xe_last_entry;
+// xe_memory_trim: how often it gave driver memory back, the memory failures it has seen, the frame it last ran, how
+// far it goes (0: pipelines idle for a minute, 1: ten seconds, 2: two), and the frame until which no pipeline is
+// optimized (an optimized link is a second copy of the pipeline's code while it is made)
+uint32_t g_xe_trims, g_xe_memory_failures_seen, g_xe_last_trim_frame, g_xe_trim_level, g_xe_optimize_hold;
+// failed pipelines tried again in the frame g_xe_retry_frame (a few a frame: a retry may compile)
+uint32_t g_xe_retry_frame, g_xe_retries;
 
 // FNV-1a over 32-bit words (from `seed`), each step mixed down and the result finalized (murmur3's fmix32), so that
 // fields differing only in their high bits (floats) still spread over the map's slots: per draw, a quarter of the
@@ -12143,6 +12274,7 @@ struct s_xe_pipeline_fast_cache {
     uint32_t dynamic_gen, scale, pass_epoch;
     s_xe_static_state static_state;
     s_gpu_pipeline *pipeline;
+    uint32_t entry; // its g_xe_pipelines entry, index + 1 (0: none): marked used on every draw (xe_memory_trim)
     s_gpu_graphics_state state;
     s_gpu_fp_dynamic_state dynamic_state;
 };
@@ -12821,10 +12953,10 @@ void xenos_shutdown()
     g_xenos = false;
 }
 
-void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
+uint32_t xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
 {
     if (g_xe_buffers.count == 0u)
-        return;
+        return 0u;
     constexpr uint32_t k_scan_budget = 64u;
     constexpr uint32_t k_evict_cap = 8u;
     if (g_xe_buf_evict_cursor >= g_xe_buffers.count)
@@ -12843,6 +12975,7 @@ void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
             evicted++;
         }
     }
+    return evicted;
 }
 
 // The next run of rows at or after *row and before `end`: its first row in *row, its length returned (0: none).
@@ -14078,7 +14211,7 @@ void xe_memexport_streams(const s_shader_pack_xenos &meta, const float *floats, 
 static bool xe_cached_vertex_upload(const uint8_t *src, uint32_t size, uint32_t lead, uint32_t *offset)
 {
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
-    if (!ring.vertices || size < 32 || size > k_large_vertex_bytes || lead > k_ring_size)
+    if (!ring.vertices || size < 32 || size > k_large_vertex_bytes || lead > g_ring_size)
         return false;
     uint64_t first, last;
     memcpy(&first, src, sizeof(first));
@@ -14096,12 +14229,12 @@ static bool xe_cached_vertex_upload(const uint8_t *src, uint32_t size, uint32_t 
         if (entry.used_frame == g_frame_serial)
             return false;
         memcpy(shadow, src, size);
-        copy_upload_bytes(ring.mapped + k_ring_size + at, src, size);
+        copy_upload_bytes(ring.mapped + g_ring_size + at, src, size);
         entry.size = size;
         g_converted_bytes[k_converted_user_pointer] += size;
     }
     entry.used_frame = g_frame_serial;
-    *offset = k_ring_size + at;
+    *offset = g_ring_size + at;
     return true;
 }
 
@@ -15509,8 +15642,10 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const x
 // once on the draw thread; one being compiled is waited for. HALO3_PIPELINE_ASYNC=1 skips such a draw instead (the
 // part goes to the front of the queue): no stall ever, but the first frames after a map loads miss what is not
 // compiled yet. Everything goes through the backend's pipeline cache, so pipeline_cache.bin keeps it all for the next
-// run. On Vulkan, workers replay the installed graphics keys followed by locally observed keys ahead of bulk
-// shader registration. A draw that arrives early can move its exact key to the front of the replay queue.
+// run. On Vulkan, the saved graphics keys (installed and locally observed) are built by the workers once the game has
+// registered both their shaders (xe_replay_promote): the loading map's own, not every key of every map ever played
+// (thousands of pipelines no draw of this map uses: on AMD without ReBAR their code filled the driver's CPU-visible
+// VRAM until descriptor pools and pipelines failed). A draw that arrives early moves its exact key to the front.
 enum e_xe_part {
     k_xe_part_vertex_input,
     k_xe_part_pre_rasterization,
@@ -15546,6 +15681,9 @@ struct s_xe_optimize {
     s_gpu_pipeline *pipeline;
     gpu_pipeline_handle result;
 };
+// links made while xe_memory_trim holds optimization back: queued a few a frame once the hold is over (the draw
+// thread's, under the prewarm monitor)
+t_list<s_xe_optimize> g_xe_optimize_later;
 
 enum e_xe_replay_status {
     k_xe_replay_queued,
@@ -15560,6 +15698,10 @@ struct s_xe_replay {
     s_gpu_pipeline *pipeline;
     uint32_t status; // e_xe_replay_status, under the monitor
     uint32_t next;   // hash collision chain, index + 1
+    // without pipeline libraries: the next job with the same vertex / pixel shader (index + 1), and whether the
+    // registration of both its shaders moved it to the front (s_prewarm::promoted)
+    uint32_t next_vs, next_ps;
+    uint32_t promoted;
 };
 
 struct s_xe_key_file_header {
@@ -15584,8 +15726,18 @@ t_list<s_xe_pipeline_key> g_xe_keys; // userdata keys and new observations, in f
 t_list<s_xe_replay> g_xe_replay;     // fixed after startup, until the workers are joined
 s_map g_xe_replay_index;
 uint32_t g_xe_key_pack;
+// Without pipeline libraries (Vulkan 1.2 devices) a shader's registration compiles nothing by itself; what the map
+// will draw is the saved keys made of its shaders. Per pack shader (xenos table index): the first replay job using
+// it as the vertex / pixel shader (index + 1, chained through next_vs / next_ps in file order), and whether the game
+// has registered it.
+uint32_t *g_xe_replay_vs_head, *g_xe_replay_ps_head;
+uint8_t *g_xe_shader_registered;
+uint32_t g_xe_shader_count;
+t_list<s_xe_replay *> g_xe_async_jobs; // the draw thread's: monolithic pipelines given to the workers (xe_pipeline_async)
+s_map g_xe_async_index;                // hash -> head of collision chain (g_xe_async_jobs index + 1)
 
 void xe_key_cache_load();
+void xe_replay_promote(uint32_t xenos);
 void xe_key_cache_write(s_xe_key_file_header *file);
 s_gpu_pipeline *xe_replay_build(const s_xe_replay &job);
 
@@ -15604,6 +15756,11 @@ struct s_prewarm {
     t_list<s_xe_library *> queue;
     t_list<s_xe_library *> urgent; // HALO3_PIPELINE_ASYNC: libraries a skipped draw needs, before the queue
     uint32_t queue_head;
+    t_list<s_xe_replay *> async; // HALO3_PIPELINE_ASYNC without libraries: monolithic pipelines a skipped draw needs
+    uint32_t async_head;
+    // without pipeline libraries: saved keys whose shaders the loading map has registered, ahead of the others
+    t_list<s_xe_replay *> promoted;
+    uint32_t promoted_head, promoted_pending;
     t_list<s_xe_optimize> optimize, optimized;
     uint32_t optimize_head;
     // statistics (under monitor)
@@ -15613,6 +15770,7 @@ struct s_prewarm {
 };
 s_prewarm g_prewarm;
 bool g_xe_libraries_on;    // the backend has pipeline libraries and the device uses them
+bool g_xe_dynamic_state;   // pipelines take cull / depth / stencil state when bound (libraries, or dynamic monolithic)
 bool g_xe_fast_link;       // graphicsPipelineLibraryFastLinking: link fast, optimize on a worker
 bool g_xe_optimize = true; // HALO3_PIPELINE_OPTIMIZE
 bool g_xe_async;          // HALO3_PIPELINE_ASYNC=1: a draw whose shader parts are not compiled yet is skipped
@@ -15736,10 +15894,23 @@ void prewarm_worker(void *)
     for (;;) {
         while (!p.quit && p.urgent.count == 0 && p.queue_head == p.queue.count && !p.save_requested &&
                p.replay_urgent == 0 && p.replay_head == g_xe_replay.count && p.key_save == 0 &&
-               p.optimize_head == p.optimize.count)
+               p.promoted_head == p.promoted.count &&
+               p.optimize_head == p.optimize.count && p.async_head == p.async.count)
             port_gpu_monitor_wait(p.monitor);
         if (p.quit)
             break;
+        if (p.replay_urgent == 0 && p.async_head < p.async.count) { // a skipped draw's pipeline, before the prewarm
+            s_xe_replay &job = *p.async.items[p.async_head++];
+            if (p.async_head == p.async.count)
+                p.async_head = p.async.count = 0;
+            job.status = k_xe_replay_building;
+            port_gpu_monitor_unlock(p.monitor);
+            s_gpu_pipeline *pipeline = xe_replay_build(job);
+            port_gpu_monitor_lock(p.monitor);
+            job.pipeline = pipeline;
+            job.status = k_xe_replay_done;
+            continue;
+        }
         if (p.key_save != 0 && p.replay_urgent == 0) {
             s_xe_key_file_header *file = p.key_save;
             p.key_save = 0;
@@ -15749,8 +15920,12 @@ void prewarm_worker(void *)
             port_gpu_monitor_lock(p.monitor);
             continue;
         }
-        if (p.replay_urgent != 0 || (p.urgent.count == 0 && p.replay_head < g_xe_replay.count)) {
-            s_xe_replay &job = p.replay_urgent != 0 ? *p.replay_urgent : g_xe_replay.items[p.replay_head++];
+        if (p.replay_urgent != 0 ||
+            (p.urgent.count == 0 && (p.promoted_head < p.promoted.count || p.replay_head < g_xe_replay.count))) {
+            // a draw's key, then the loading map's keys, then the rest in file order
+            s_xe_replay &job = p.replay_urgent != 0                 ? *p.replay_urgent
+                               : p.promoted_head < p.promoted.count ? *p.promoted.items[p.promoted_head++]
+                                                                    : g_xe_replay.items[p.replay_head++];
             p.replay_urgent = 0;
             if (job.status != k_xe_replay_queued)
                 continue;
@@ -15761,6 +15936,8 @@ void prewarm_worker(void *)
             job.pipeline = pipeline;
             job.status = k_xe_replay_done;
             p.replay_built += pipeline != 0 ? 1u : 0u;
+            if (job.promoted)
+                p.promoted_pending--;
             port_gpu_monitor_broadcast(p.monitor);
             continue;
         }
@@ -15810,6 +15987,7 @@ void prewarm_worker(void *)
 void prewarm_start()
 {
     g_xe_libraries_on = g_gpu->caps.pipeline_library != 0;
+    g_xe_dynamic_state = g_xe_libraries_on || g_gpu->caps.dynamic_draw_state != 0;
     g_xe_fast_link = g_gpu->caps.pipeline_library_fast_link != 0;
     const char *optimize = getenv("HALO3_PIPELINE_OPTIMIZE");
     g_xe_optimize = optimize == 0 || strcmp(optimize, "0") != 0;
@@ -15822,6 +16000,10 @@ void prewarm_start()
         return;
     const uint32_t cpus = port_gpu_cpu_count();
     uint32_t threads = cpus <= 4u ? 1u : cpus / 2u;
+    // Without pipeline libraries every pipeline is a whole compile (no shared parts): a 3-4 core CPU gets a second
+    // low-priority worker so a map's saved pipelines are ready sooner.
+    if (!g_xe_libraries_on && cpus >= 3u && cpus <= 4u)
+        threads = 2u;
     if (const char *setting = getenv("HALO3_PIPELINE_THREADS")) {
         threads = 0;
         for (const char *c = setting; *c >= '0' && *c <= '9' && threads < 100u; c++)
@@ -15837,7 +16019,10 @@ void prewarm_start()
     g_prewarm.monitor = port_gpu_monitor_create();
     if (g_prewarm.monitor == 0)
         return;
-    if (g_gpu->caps.kind == k_gpu_backend_vulkan) {
+    // Saved pipeline keys (observed, replayed per map by the workers): Vulkan, and Direct3D 12, whose pipeline state
+    // objects are whole compiles a first draw would otherwise wait for (pso_get may run on any thread).
+    if (g_gpu->caps.kind == k_gpu_backend_vulkan || g_gpu->caps.kind == k_gpu_backend_d3d12 ||
+        g_gpu->caps.kind == k_gpu_backend_d3d11) {
         g_xe_link_layout_monitor = port_gpu_monitor_create();
         if (g_xe_link_layout_monitor != 0)
             xe_key_cache_load();
@@ -15875,6 +16060,21 @@ void prewarm_stop()
     g_xe_replay.release();
     g_xe_keys.release();
     map_free(&g_xe_replay_index);
+    for (uint32_t i = 0; i < g_xe_async_jobs.count; i++) {
+        if (g_xe_async_jobs.items[i]->pipeline != 0)
+            gpu_pipeline_destroy(g_gpu, g_xe_async_jobs.items[i]->pipeline);
+        free(g_xe_async_jobs.items[i]);
+    }
+    g_xe_async_jobs.release();
+    map_free(&g_xe_async_index);
+    p.async.release();
+    p.promoted.release();
+    free(g_xe_replay_vs_head);
+    free(g_xe_replay_ps_head);
+    free(g_xe_shader_registered);
+    g_xe_replay_vs_head = g_xe_replay_ps_head = 0;
+    g_xe_shader_registered = 0;
+    g_xe_shader_count = 0;
     free(p.key_save);
     if (g_xe_link_layout_monitor != 0)
         port_gpu_monitor_destroy(g_xe_link_layout_monitor);
@@ -15882,6 +16082,7 @@ void prewarm_stop()
     p.queue.release();
     p.urgent.release();
     p.optimize.release();
+    g_xe_optimize_later.release();
     p.optimized.release();
     for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
         gpu_pipeline_library_destroy(g_gpu, g_xe_libraries.items[i]->handle);
@@ -15891,6 +16092,7 @@ void prewarm_stop()
     map_free(&g_xe_library_index);
     memset(&p, 0, sizeof(p));
     g_xe_libraries_on = false;
+    g_xe_dynamic_state = false;
 }
 
 // pipeline_cache_save's write for a worker (true), or (wait, or no pool: false) any write in progress finished so the
@@ -16064,6 +16266,7 @@ void xe_prewarm_shader(uint32_t xenos)
     s_shader_pack_xenos meta;
     if (g_prewarm.monitor == 0 || !shader_pack_get_xenos(g_pack, xenos, &meta))
         return;
+    xe_replay_promote(xenos);
     if (meta.model == 5) // compute: few, slow to compile, and never deferred (they export memory): first
         xe_library_prewarm(xe_library(k_xe_part_compute, meta.module_index, 0, 0, 0), true);
     else if (meta.model == 4 && g_xe_libraries_on) // fragment
@@ -16094,11 +16297,15 @@ void xe_optimize_link(s_gpu_pipeline *pipeline, s_xe_library *const parts[4])
 {
     if (!g_xe_fast_link || !g_xe_optimize)
         return;
-    if (s_xe_optimize *job = g_prewarm.optimize.push()) {
+    // driver memory ran out lately (xe_memory_trim): the fast link is used meanwhile, optimized once the hold is over
+    const bool later = g_xe_optimize_hold != 0 && (int32_t)(g_xe_optimize_hold - g_presented) > 0;
+    if (s_xe_optimize *job = later ? g_xe_optimize_later.push() : g_prewarm.optimize.push()) {
         for (uint32_t i = 0; i < 4; i++)
             job->libraries[i] = parts[i]->handle;
         job->pipeline = pipeline;
-        port_gpu_monitor_broadcast(g_prewarm.monitor);
+        job->result = GPU_NULL_HANDLE;
+        if (!later)
+            port_gpu_monitor_broadcast(g_prewarm.monitor);
     }
 }
 
@@ -16291,7 +16498,7 @@ void xe_queue_replay(s_xe_pipeline_key key, bool monolithic)
 {
     if ((!g_xe_libraries_on && !monolithic) || !xe_key_resolve_formats(key.state))
         return;
-    if (g_xe_libraries_on && monolithic)
+    if (g_xe_dynamic_state && monolithic)
         gpu_graphics_state_static_key(g_gpu, &key.state, &key.state);
     s_shader_pack_xenos vs, ps;
     if (!xe_replay_shaders(key, &vs, &ps))
@@ -16394,14 +16601,85 @@ void xe_queue_portable_seed()
     }
 }
 
+// Chains the replay jobs by vertex and pixel shader (xe_replay_promote). Built in reverse so each chain runs in file
+// order (saved keys are in first-use order).
+void xe_replay_index_shaders()
+{
+    const uint32_t count = shader_pack_xenos_count(g_pack);
+    if (g_xe_replay.count == 0 || count == 0)
+        return;
+    g_xe_replay_vs_head = (uint32_t *)calloc(count, sizeof(uint32_t));
+    g_xe_replay_ps_head = (uint32_t *)calloc(count, sizeof(uint32_t));
+    g_xe_shader_registered = (uint8_t *)calloc(count, 1);
+    if (g_xe_replay_vs_head == 0 || g_xe_replay_ps_head == 0 || g_xe_shader_registered == 0) {
+        free(g_xe_replay_vs_head);
+        free(g_xe_replay_ps_head);
+        free(g_xe_shader_registered);
+        g_xe_replay_vs_head = g_xe_replay_ps_head = 0;
+        g_xe_shader_registered = 0;
+        return;
+    }
+    g_xe_shader_count = count;
+    for (uint32_t i = g_xe_replay.count; i-- != 0;) {
+        s_xe_replay &job = g_xe_replay.items[i];
+        if (job.key.vertex < count) {
+            job.next_vs = g_xe_replay_vs_head[job.key.vertex];
+            g_xe_replay_vs_head[job.key.vertex] = i + 1u;
+        }
+        if (job.key.pixel < count) {
+            job.next_ps = g_xe_replay_ps_head[job.key.pixel];
+            g_xe_replay_ps_head[job.key.pixel] = i + 1u;
+        }
+    }
+}
+
+// Called with the monitor held: queues the job ahead of the file-order walk once both its shaders are registered.
+uint32_t xe_replay_promote_job(s_xe_replay &job)
+{
+    if (job.promoted || job.status != k_xe_replay_queued || !g_xe_shader_registered[job.key.vertex] ||
+        (job.key.pixel != SHADER_PACK_NOT_FOUND && !g_xe_shader_registered[job.key.pixel]))
+        return 0;
+    s_xe_replay **slot = g_prewarm.promoted.push();
+    if (slot == 0)
+        return 0;
+    *slot = &job;
+    job.promoted = 1;
+    g_prewarm.promoted_pending++;
+    return 1;
+}
+
+// A shader the game created (a map loading its shaders): the saved pipelines made of it and of shaders already
+// registered go to the workers first, so the map's own pipelines are compiled while it loads instead of when its
+// first frames draw them.
+void xe_replay_promote(uint32_t xenos)
+{
+    if (g_xe_shader_registered == 0 || xenos >= g_xe_shader_count || g_prewarm.monitor == 0)
+        return;
+    prewarm_lock();
+    if (!g_xe_shader_registered[xenos]) {
+        g_xe_shader_registered[xenos] = 1;
+        uint32_t added = 0;
+        for (uint32_t i = g_xe_replay_vs_head[xenos]; i != 0; i = g_xe_replay.items[i - 1u].next_vs)
+            added += xe_replay_promote_job(g_xe_replay.items[i - 1u]);
+        for (uint32_t i = g_xe_replay_ps_head[xenos]; i != 0; i = g_xe_replay.items[i - 1u].next_ps)
+            added += xe_replay_promote_job(g_xe_replay.items[i - 1u]);
+        if (added != 0)
+            port_gpu_monitor_broadcast(g_prewarm.monitor);
+    }
+    prewarm_unlock();
+}
+
 void xe_key_cache_load()
 {
     g_xe_key_pack = xe_key_pack_signature();
-    snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.abi%u.%08x.bin",
+    const char *api = g_gpu->caps.kind == k_gpu_backend_d3d12 ? ".d3d12" :
+                      g_gpu->caps.kind == k_gpu_backend_d3d11 ? ".d3d11" : "";
+    const bool legacy_keys = !*api && shader_pack_xenos_abi_version(g_pack) == XE_ABI_VERSION;
+    snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys%s.abi%u.%08x.bin", api,
              shader_pack_xenos_abi_version(g_pack), shader_pack_table_crc(g_pack));
     // Keep looking for the original shipped filename. Store learned ABI 5 keys
     // separately for each pack so changing DLC cannot overwrite prior observations.
-    const char *shipped = g_xe_abi6 ? g_xe_key_file : k_xe_legacy_key_file;
+    const char *shipped = legacy_keys ? k_xe_legacy_key_file : g_xe_key_file;
     const size_t key_name_bytes = strlen(shipped) + 1u;
     const uint32_t capacity = sizeof(s_xe_key_file_header) + k_xe_key_capacity * sizeof(s_xe_pipeline_key);
     auto *file = (s_xe_key_file_header *)malloc(capacity);
@@ -16431,8 +16709,8 @@ void xe_key_cache_load()
             snprintf(bundle_resources, sizeof(bundle_resources), "%s%s%s", exe, bundle_suffix, shipped);
 #endif
     }
-    const char *paths[] = { beside_pack, beside_exe, bundle_resources, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
-                            g_xe_abi6 ? "" : "shaders/pipeline_keys.bin", g_xe_abi6 ? "" : "port/data/pipeline_keys.bin" };
+    const char *paths[] = { beside_pack, beside_exe, bundle_resources, !legacy_keys ? "" : "play/pipeline_keys.bin",
+                            !legacy_keys ? "" : "shaders/pipeline_keys.bin", !legacy_keys ? "" : "port/data/pipeline_keys.bin" };
     for (const char *path : paths) {
         uint32_t size = 0;
         if (*path != '\0' && port_host_read_file(path, file, capacity, &size) == 0 &&
@@ -16448,7 +16726,7 @@ void xe_key_cache_load()
     uint32_t size = 0;
     bool loaded = port_storage_data_read(g_xe_key_file, file, capacity, &size) == 0 &&
                   xe_key_cache_add(*file, size, false);
-    if (!loaded && !g_xe_abi6 && port_storage_data_read(k_xe_legacy_key_file, file, capacity, &size) == 0)
+    if (!loaded && legacy_keys && port_storage_data_read(k_xe_legacy_key_file, file, capacity, &size) == 0)
         xe_key_cache_add(*file, size, false);
     // A matching legacy file will migrate on the next cache save. Queue local
     // observations first, then fill gaps without extending the startup wait.
@@ -16468,6 +16746,11 @@ void xe_key_cache_load()
             xe_prewarm_shader(i);
     }
     free(file);
+    xe_replay_index_shaders();
+    // Keep Vulkan's background seed walk. Registered map shaders take priority.
+    // Direct3D builds only promoted or requested keys when the index is available.
+    if (g_gpu->caps.kind != k_gpu_backend_vulkan && g_xe_shader_registered)
+        g_prewarm.replay_head = g_xe_replay.count;
 }
 
 void xe_key_cache_write(s_xe_key_file_header *file)
@@ -16581,6 +16864,57 @@ s_gpu_pipeline *xe_replay_take(s_xe_replay *job, bool allow_defer, bool *pending
     return pipeline;
 }
 
+// HALO3_PIPELINE_ASYNC without pipeline libraries: a pipeline not seen before is compiled whole on a worker and the
+// draws that need it are skipped until it is done (on the draw thread one took up to a second on a slow driver).
+// 0 and not pending: build it here (out of memory, or the worker's build failed).
+s_gpu_pipeline *xe_pipeline_async(const s_xe_pipeline_key &key, uint32_t hash, uint32_t vertex_module,
+                                  uint32_t pixel_module, bool *pending)
+{
+    s_prewarm &p = g_prewarm;
+    s_xe_replay *job = 0;
+    uint32_t head;
+    if (map_find(&g_xe_async_index, hash, &head)) {
+        for (uint32_t i = head; i != 0 && job == 0; i = g_xe_async_jobs.items[i - 1u]->next)
+            if (memcmp(&g_xe_async_jobs.items[i - 1u]->key, &key, sizeof(key)) == 0)
+                job = g_xe_async_jobs.items[i - 1u];
+    }
+    prewarm_lock();
+    if (job == 0) {
+        s_xe_replay **slot = g_xe_async_jobs.push();
+        s_xe_replay **queued = slot != 0 ? p.async.push() : 0;
+        job = queued != 0 ? (s_xe_replay *)calloc(1, sizeof(s_xe_replay)) : 0;
+        uint32_t *chain = job != 0 ? map_slot(&g_xe_async_index, hash, true) : 0;
+        if (chain == 0) {
+            if (queued != 0)
+                p.async.count--;
+            if (slot != 0)
+                g_xe_async_jobs.count--;
+            free(job);
+            prewarm_unlock();
+            return 0;
+        }
+        job->key = key;
+        job->vertex_module = vertex_module;
+        job->pixel_module = pixel_module;
+        job->status = k_xe_replay_queued;
+        job->next = *chain;
+        *chain = g_xe_async_jobs.count;
+        *slot = job;
+        *queued = job;
+        port_gpu_monitor_broadcast(p.monitor);
+    }
+    s_gpu_pipeline *pipeline = 0;
+    if (job->status != k_xe_replay_done) {
+        p.deferred++;
+        *pending = true;
+    } else {
+        pipeline = job->pipeline;
+        job->pipeline = 0; // the runtime pipeline table now owns it
+    }
+    prewarm_unlock();
+    return pipeline;
+}
+
 void xe_key_observe(s_xe_pipeline_key key)
 {
     if (g_xe_keys.count >= k_xe_key_capacity)
@@ -16606,7 +16940,7 @@ void xe_key_observe(s_xe_pipeline_key key)
 
 const char *pipeline_prewarm_status()
 {
-    static char text[384];
+    static char text[512];
     if (!g_xe_libraries_on && g_prewarm.monitor == 0)
         return "";
     prewarm_lock();
@@ -16619,8 +16953,10 @@ const char *pipeline_prewarm_status()
              p.deferred);
     if (g_xe_link_layout_monitor != 0) {
         const size_t length = strlen(text);
-        snprintf(text + length, sizeof(text) - length, "; observed links %u queued, %u built, %u used; %u keys saved",
-                 g_xe_replay.count - p.replay_head, p.replay_built, p.replay_used, p.key_saved);
+        snprintf(text + length, sizeof(text) - length,
+                 "; observed links %u queued, %u built, %u used; %u map keys promoted (%u pending); %u keys saved",
+                 g_xe_replay.count - p.replay_head, p.replay_built, p.replay_used, p.promoted.count,
+                 p.promoted_pending, p.key_saved);
     }
     prewarm_unlock();
     return text;
@@ -16633,6 +16969,86 @@ s_gpu_pipeline *xe_pipeline_remember(uint32_t index)
 {
     g_xe_last_entry = index + 1u;
     return g_xe_pipelines.items[index].pipeline;
+}
+
+// A linked pipeline whose handle xe_memory_trim gave back: linked again from its parts (fast; the parts stay compiled),
+// and optimized again on a worker like any new link.
+bool xe_pipeline_relink(s_xe_pipeline_entry &e, uint32_t kind, const s_shader_pack_xenos *vs,
+                        const s_shader_pack_xenos *ps, uint32_t extra, const s_gpu_graphics_state &state)
+{
+    s_xe_library *parts[4];
+    xe_pipeline_parts(kind, vs->module_index, ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND, extra, state, parts);
+    gpu_pipeline_handle libraries[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        libraries[i] = xe_library_get(parts[i]);
+        if (libraries[i] == GPU_NULL_HANDLE)
+            return false;
+    }
+    gpu_pipeline_handle handle;
+    {
+        s_xe_layout_lock lock(true);
+        handle = gpu_pipeline_link_handle(g_gpu, libraries, g_xe_layout, 0u);
+    }
+    if (handle == GPU_NULL_HANDLE)
+        return false;
+    gpu_pipeline_replace(g_gpu, e.pipeline, handle);
+    if (g_prewarm.monitor != 0) {
+        prewarm_lock();
+        xe_optimize_link(e.pipeline, parts);
+        prewarm_unlock();
+    }
+    return true;
+}
+
+// An entry of the pipeline table a draw asks for again. One whose handle was given back is linked again; one whose
+// creation failed is tried again once xe_memory_trim has given memory back since (else the draw is skipped, as before).
+s_gpu_pipeline *xe_pipeline_found(uint32_t index, uint32_t kind, const s_shader_pack_xenos *vs,
+                                  const s_shader_pack_xenos *ps, uint32_t extra, const s_gpu_graphics_state &state)
+{
+    s_xe_pipeline_entry &e = g_xe_pipelines.items[index];
+    e.used_frame = g_presented;
+    if (__builtin_expect(e.pipeline != 0 && !e.released, 1))
+        return xe_pipeline_remember(index);
+    if (e.trims == g_xe_trims) { // failed again since memory was last given back: skipped until the next time
+        g_xe_last_entry = 0;
+        return 0;
+    }
+    if (e.pipeline == 0) {
+        // a failed pipeline is made from scratch (its parts may compile; without pipeline libraries the whole
+        // pipeline does): a few a frame, the rest stay skipped (as they were) until the next frames
+        if (g_xe_retry_frame != g_presented) {
+            g_xe_retry_frame = g_presented;
+            g_xe_retries = 0;
+        }
+        if (g_xe_retries >= (g_xe_libraries_on ? 8u : 1u)) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+        g_xe_retries++;
+    }
+    const uint32_t trims = e.trims;
+    e.trims = g_xe_trims;
+    const long long started = pipeline_stats_begin();
+    if (e.pipeline != 0) {
+        if (!xe_pipeline_relink(e, kind, vs, ps, extra, state)) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+        e.released = 0;
+    } else {
+        bool pending = false;
+        e.pipeline = g_xe_libraries_on ? xe_pipeline_link(kind, vs, ps, extra, state, &pending)
+                                       : xe_pipeline_monolithic(kind, vs->module_index,
+                                             ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND, extra, state);
+        if (pending)
+            e.trims = trims; // HALO3_PIPELINE_ASYNC: its parts are not compiled yet; asked again by the next draw
+        if (e.pipeline == 0) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+    }
+    pipeline_stats_end(started);
+    return xe_pipeline_remember(index);
 }
 
 s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps,
@@ -16648,7 +17064,7 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     // (s_gpu_graphics_state's run from cull_mode up to sample_count) and is bound with the draw's own
     // (gpu_cmd_bind_pipeline_state): one link serves them all. Keyed with them, each new cull mode, depth bias or
     // stencil reference linked another pipeline, and consecutive draws that differed only there bound a new one.
-    if (g_xe_libraries_on)
+    if (g_xe_dynamic_state)
         gpu_graphics_state_static_key(g_gpu, &state, &key.state);
     else
         key.state = state;
@@ -16656,7 +17072,7 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         const auto &last = g_xe_pipelines.items[g_xe_last_entry - 1u];
         if (last.key.vertex == key.vertex && last.key.pixel == key.pixel && last.key.kind == kind &&
             last.key.extra == extra && !memcmp(&last.key.state, &key.state, sizeof(key.state)))
-            return last.pipeline;
+            return xe_pipeline_found(g_xe_last_entry - 1u, kind, vs, ps, extra, state);
     }
     uint32_t hash = xe_hash_words(&key, sizeof(key));
     hash = hash != 0 ? hash : 1u;
@@ -16665,19 +17081,27 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         for (uint32_t i = head; i != 0; i = g_xe_pipelines.items[i - 1u].next) {
             const s_xe_pipeline_entry &e = g_xe_pipelines.items[i - 1u];
             if (memcmp(&e.key, &key, sizeof(key)) == 0)
-                return xe_pipeline_remember(i - 1u);
+                return xe_pipeline_found(i - 1u, kind, vs, ps, extra, state);
         }
     }
     s_xe_replay *replay = g_prewarm.monitor != 0 ? xe_replay_find(key, hash) : 0;
     const long long started = pipeline_stats_begin();
     bool pending = false;
     s_gpu_pipeline *pipeline = 0;
-    if (replay != 0) {
-        bool exports = ((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0;
+    bool exports = ((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0;
 #ifdef HALO3_64BIT
-        exports |= g_export.base != 0;
+    exports |= g_export.base != 0;
 #endif
-        pipeline = xe_replay_take(replay, g_xe_libraries_on && g_xe_async && !exports, &pending, started);
+    // never a draw that exports memory: what it writes would be lost, not only late
+    const bool defer = g_xe_async && g_prewarm.monitor != 0 && !exports;
+    if (replay != 0) {
+        // a saved key the workers have not reached yet: they take it next either way
+        pipeline = xe_replay_take(replay, defer, &pending, started);
+        if (pending)
+            return 0;
+    } else if (defer && !g_xe_libraries_on) {
+        pipeline = xe_pipeline_async(key, hash, vs->module_index, ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND,
+                                     &pending);
         if (pending)
             return 0;
     }
@@ -16693,7 +17117,11 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     if (s_xe_pipeline_entry *entry = g_xe_pipelines.push()) {
         entry->key = key;
         entry->hash = hash;
+        entry->next = 0;
         entry->pipeline = pipeline;
+        entry->used_frame = g_presented;
+        entry->trims = g_xe_trims;
+        entry->released = 0;
         made = g_xe_pipelines.count - 1u;
         if (uint32_t *slot = map_slot(&g_xe_pipeline_index, hash, true)) {
             entry->next = *slot;
@@ -16711,6 +17139,117 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         return xe_pipeline_remember(made);
     g_xe_last_entry = 0;
     return pipeline;
+}
+
+// Driver memory ran out (s_gpu_stats::memory_failures went up: a descriptor pool, a pipeline or memory could not be
+// made). Pipelines are otherwise kept for the whole session, those of every map played so far, and a driver may keep
+// their code where it keeps descriptor pools (AMD without ReBAR: the 256 MiB CPU-visible window of VRAM). So what no
+// draw uses goes back: pipelines built from saved keys that nothing drew, and the handles of linked pipelines no draw
+// used for two seconds (linked again, fast, when one asks: xe_pipeline_found). Pipelines and parts that failed are
+// then tried again. Nothing happens while the driver has the memory it needs.
+void xe_memory_trim()
+{
+    s_gpu_stats stats;
+    gpu_get_stats(g_gpu, &stats);
+    const uint32_t now = g_presented;
+    if (g_xe_optimize_later.count != 0 && (int32_t)(g_xe_optimize_hold - now) <= 0 && g_prewarm.monitor != 0) {
+        // the hold is over: the links made meanwhile go to the workers, 16 a frame (their order kept)
+        prewarm_lock();
+        const uint32_t n = g_xe_optimize_later.count < 16u ? g_xe_optimize_later.count : 16u;
+        for (uint32_t i = 0; i < n; i++)
+            if (s_xe_optimize *job = g_prewarm.optimize.push())
+                *job = g_xe_optimize_later.items[i];
+        for (uint32_t i = n; i < g_xe_optimize_later.count; i++)
+            g_xe_optimize_later.items[i - n] = g_xe_optimize_later.items[i];
+        g_xe_optimize_later.count -= n;
+        port_gpu_monitor_broadcast(g_prewarm.monitor);
+        prewarm_unlock();
+    }
+    if (stats.memory_failures == g_xe_memory_failures_seen)
+        return;
+    const uint32_t rate = configured_frame_rate();
+    const uint32_t second = rate >= 30u && rate <= 1000u ? rate : 60u;
+    if (g_xe_trims != 0 && now - g_xe_last_trim_frame < second)
+        return; // one failure brings more in the same frames: once a second at most
+    // In steps: pipelines no draw used for a minute (an earlier map's) first; while failures keep coming (within ten
+    // seconds of the last time) ten seconds, then two. A quiet minute starts over from the first step. So the pipelines
+    // of what is on screen (or was a moment ago: a pause menu) stay unless nothing else is left to give back.
+    if (g_xe_trims != 0 && now - g_xe_last_trim_frame < 10u * second)
+        g_xe_trim_level = g_xe_trim_level < 2u ? g_xe_trim_level + 1u : 2u;
+    else if (g_xe_trims == 0 || now - g_xe_last_trim_frame >= 60u * second)
+        g_xe_trim_level = 0;
+    const uint32_t idle = (g_xe_trim_level == 0 ? 60u : g_xe_trim_level == 1 ? 10u : 2u) * second;
+    g_xe_memory_failures_seen = stats.memory_failures;
+    g_xe_last_trim_frame = now;
+    // no optimized links for half a minute: each is a second copy of a pipeline's code while it is made (they failed
+    // first: VK_ERROR_OUT_OF_HOST_MEMORY), and a failure would bring the next trim; the fast links stay in use
+    g_xe_optimize_hold = now + 30u * second;
+    if (g_xe_optimize_hold == 0)
+        g_xe_optimize_hold = 1;
+    uint32_t unused = 0, released = 0, parts = 0, optimizations = 0;
+    if (g_prewarm.monitor != 0) {
+        prewarm_lock();
+        for (uint32_t i = 0; i < g_xe_replay.count; i++) {
+            s_xe_replay &job = g_xe_replay.items[i];
+            // built by a worker, never taken by a draw: never bound, so destroyed at once; a draw that needs it
+            // later makes it as if the key was not saved (xe_replay_take returns none)
+            if (job.status == k_xe_replay_done && job.pipeline != 0) {
+                gpu_pipeline_destroy(g_gpu, job.pipeline);
+                job.pipeline = 0;
+                unused++;
+            }
+        }
+        // the queued optimized links wait for the end of the hold (a worker already linking one finishes it)
+        for (uint32_t i = g_prewarm.optimize_head; i < g_prewarm.optimize.count; i++)
+            if (s_xe_optimize *job = g_xe_optimize_later.push()) {
+                *job = g_prewarm.optimize.items[i];
+                optimizations++;
+            }
+        g_prewarm.optimize_head = g_prewarm.optimize.count = 0;
+        for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
+            s_xe_library *library = g_xe_libraries.items[i];
+            if (__atomic_load_n(&library->status, __ATOMIC_ACQUIRE) == k_xe_library_failed) {
+                library->handle = GPU_NULL_HANDLE;
+                __atomic_store_n(&library->status, (uint32_t)k_xe_library_new, __ATOMIC_RELEASE);
+                parts++;
+            }
+        }
+        prewarm_unlock();
+    }
+    if (g_xe_libraries_on && g_xe_fast_link) { // a released link comes back with a fast link
+        for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {
+            s_xe_pipeline_entry &e = g_xe_pipelines.items[i];
+            if (e.pipeline != 0 && !e.released && now - e.used_frame > idle) {
+                gpu_pipeline_replace(g_gpu, e.pipeline, GPU_NULL_HANDLE);
+                e.released = 1;
+                released++;
+            }
+        }
+    } else if (!g_xe_libraries_on &&
+               (g_gpu->caps.kind == k_gpu_backend_d3d12 || g_gpu->caps.kind == k_gpu_backend_d3d11)) {
+        // whole pipeline state objects (Direct3D 12): one no draw used for that long goes (once the frames that may
+        // use it are done); a draw that needs it again makes it anew, as a failed one (xe_pipeline_found)
+        for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {
+            s_xe_pipeline_entry &e = g_xe_pipelines.items[i];
+            if (e.pipeline != 0 && now - e.used_frame > idle) {
+                gpu_pipeline_destroy(g_gpu, e.pipeline);
+                e.pipeline = 0;
+                released++;
+            }
+        }
+    }
+    // the draws' pipeline caches may hold a released one: they ask xe_pipeline again
+    memset(g_xe_pipe_fast, 0, sizeof(g_xe_pipe_fast));
+    g_xe_last_entry = 0;
+    if (++g_xe_trims == 0)
+        g_xe_trims = 1;
+    char text[288];
+    snprintf(text, sizeof(text),
+             "driver memory ran out: gave back %u saved-key pipelines no draw used and %u pipelines idle for %u s (of "
+             "%u); %u queued optimizations wait 30 s; failed pipelines and %u failed parts are tried "
+             "again\n",
+             unused, released, idle / second, g_xe_pipelines.count, optimizations, parts);
+    device_log_text(text);
 }
 
 // The full shader-facing bounds only limit *where* a kernel may access memory. Track its actual addressing
@@ -16920,6 +17459,45 @@ void xe_memexport_sync_ranges(const s_shader_pack_xenos &cs, uint64_t hash, cons
     }
 }
 
+// Without device addresses (ABI 7) the shaders' addresses are offsets into the views xe_bind bound. The same spans as
+// the fast path's, with each buffer's tag in the high word so spans of different buffers never meet, go to the Vulkan
+// backend: the particle dispatches all export into one buffer, and by buffers each waited for the one before.
+uint32_t xe_buffer_tag(const s_gpu_buffer *buffer)
+{
+    return buffer != 0 ? ((uint32_t)mix64(key_of(buffer)) & 0x7fffffffu) | 1u : 0u;
+}
+
+void xe_memexport_views_ranges(const s_shader_pack_xenos &cs, const s_shader_entry *cs_entry, const xe_system &sys,
+                               const xe_vertex_fetch &fetch, uint32_t read_slots,
+                               s_gpu_buffer *const stream_views[XE_D3D12_VERTEX_STREAMS])
+{
+    [[clang::uninitialized]] xe_system tagged_sys;
+    memcpy(&tagged_sys, &sys, sizeof(sys));
+    for (auto &m : tagged_sys.memexport) {
+        if (m[1] == 0)
+            continue;
+        const s_gpu_buffer *buffer = 0;
+        // newest first, as xe_memexport_streams found it: an older export at the same address is not the one bound
+        for (uint32_t i = g_xe_exports.count; i-- > 0 && buffer == 0;)
+            if (g_xe_exports.items[i].gpu_dword == m[0])
+                buffer = g_xe_exports.items[i].buffer;
+        if (buffer == 0)
+            return; // not known: by buffers
+        m[3] = xe_buffer_tag(buffer);
+    }
+    [[clang::uninitialized]] xe_vertex_fetch tagged_fetch;
+    memcpy(&tagged_fetch, &fetch, sizeof(fetch));
+    for (uint32_t slots = read_slots; slots != 0; slots &= slots - 1u) {
+        const uint32_t slot = (uint32_t)__builtin_ctz(slots);
+        tagged_fetch.stream[slot].address_hi = xe_buffer_tag(stream_views[slot]);
+    }
+    [[clang::uninitialized]] s_xe_memexport_sync sync;
+    sync.count = 0;
+    xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, tagged_sys, tagged_fetch,
+                             read_slots, sync);
+    vulkan_gpu_memexport_ranges(g_gpu, sync.ranges, sync.count);
+}
+
 // A memexport vertex shader's compute pipeline (one per module: the same module makes the same pipeline). With the
 // pipeline prewarm, a worker compiled it when the shader was created (or is compiling it: waited for). Never deferred
 // (HALO3_PIPELINE_ASYNC): a skipped dispatch would lose the memory it exports.
@@ -17006,7 +17584,7 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     uint32_t export_slots = 0;
     s_gpu_buffer *stream_views[XE_D3D12_VERTEX_STREAMS];
     if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views,
-                              &vf_ptr, &vf_gen, g_vk ? &export_slots : 0))
+                              &vf_ptr, &vf_gen, &export_slots))
         return;
     if (!g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))
         return;
@@ -17014,7 +17592,7 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     if (!g_vk)
         gpu_cmd_memory_barrier(g_gpu);
     if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, g_vk ? 0 : stream_views, textures, *live, vf_gen, 0,
-                 linear_gamma_mask, nullptr, g_vk ? sys.memexport : 0))
+                 linear_gamma_mask, nullptr, sys.memexport))
         return;
     if (g_vk) {
         const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];
@@ -17023,6 +17601,9 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
         xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);
         gpu_fp_dispatch_memexport(g_vk, (count + 63u) / 64u, sync.ranges, sync.count);
     } else {
+        if (g_gpu->caps.kind == k_gpu_backend_vulkan)
+            xe_memexport_views_ranges(cs, cs_entry, sys, *vf_ptr, export_slots & live->rows[k_xe_block_vertex_fetch].bits[0],
+                                      stream_views);
         gpu_cmd_dispatch(g_gpu, (count + 63u) / 64u, 1, 1);
         gpu_cmd_memory_barrier(g_gpu);
     }
@@ -17083,13 +17664,16 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     const bool same_pass = cache.pass_epoch == g_pass_format_epoch;
     const bool same_identity = cache.pipeline && cache.live == &live && cache.topology == topology &&
                                cache.restart == (uint32_t)restart && cache.slots == slots;
-    if (same_identity && same_draw && same_pass && cache.scale == scale)
+    if (same_identity && same_draw && same_pass && cache.scale == scale) {
+        if (cache.entry - 1u < g_xe_pipelines.count)
+            g_xe_pipelines.items[cache.entry - 1u].used_frame = g_presented;
         return true;
+    }
 
     const s_xe_static_state key = xe_static_state(draw->state, ps, slots);
     if (same_identity && cache.static_state == key) {
         if (!same_draw || cache.scale != scale) {
-            if (g_vk && g_xe_libraries_on) {
+            if (g_vk && g_xe_dynamic_state) {
                 build_raster_depth_state(draw->state, scale, cache.state);
                 gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
             } else {
@@ -17101,12 +17685,14 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
                 if (__builtin_memcmp((const uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes) != 0) {
                     __builtin_memcpy((uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes);
                     cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
+                    cache.entry = cache.pipeline != 0 ? g_xe_last_entry : 0u;
                 }
             }
         }
     } else {
         xe_state(draw, topology, restart, ps, slots, &cache.state);
         cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
+        cache.entry = cache.pipeline != 0 ? g_xe_last_entry : 0u;
         if (cache.pipeline && g_vk && gpu_fp_pipeline_is_dynamic(cache.pipeline))
             gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
         cache.static_state = key;
@@ -17118,6 +17704,8 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     cache.dynamic_gen = draw->state_gen;
     cache.scale = scale;
     cache.pass_epoch = g_pass_format_epoch;
+    if (cache.entry - 1u < g_xe_pipelines.count)
+        g_xe_pipelines.items[cache.entry - 1u].used_frame = g_presented;
     return cache.pipeline != 0;
 }
 
@@ -17484,6 +18072,19 @@ void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t 
     [[clang::uninitialized]] xe_system sys; // written whole by xe_system_fill
     xe_system_fill(draw.packet, &sys);
     sys.vertex[0] = (uint32_t)base_patch; // the patch index the shader sees: gl_PrimitiveID + VGT_INDX_OFFSET
+    // HALO3_WATER_TESS_MAX=N (1..15): water tessellated to at most level N. Each tessellated vertex runs the whole
+    // translated water vertex shader; at the retail 15 one water draw took 39 ms on a GCN1 card.
+    static const float level_cap = []() {
+        uint32_t n = 0;
+        if (const char *setting = getenv("HALO3_WATER_TESS_MAX"))
+            for (const char *c = setting; *c >= '0' && *c <= '9' && n < 100u; c++)
+                n = n * 10u + (uint32_t)(*c - '0');
+        return n >= 1u && n < 15u ? (float)n : 0.0f;
+    }();
+    if (level_cap != 0.0f) {
+        maximum_level = maximum_level < level_cap ? maximum_level : level_cap;
+        minimum_level = minimum_level < maximum_level ? minimum_level : maximum_level;
+    }
     sys.tessellation[0] = minimum_level + 1.0f;
     sys.tessellation[1] = maximum_level + 1.0f;
     // the factor bytes' order: what the Xenos wrote into exported memory (the factor pass's stream constant: GPUENDIAN_8IN32,

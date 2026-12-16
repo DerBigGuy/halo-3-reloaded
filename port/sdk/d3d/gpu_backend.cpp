@@ -25,8 +25,10 @@ const s_backend_entry k_backends[] = {
     { k_gpu_backend_vulkan, "vulkan", "pipeline_cache.bin", 0, vulkan_gpu_backend_create },
 #if defined(_WIN32)
     { k_gpu_backend_d3d12, "d3d12", "pipeline_cache_d3d12.bin", "HALO3_SHADER_PACK_DXIL", d3d12_gpu_backend_create },
+    { k_gpu_backend_d3d11, "d3d11", "pipeline_cache_d3d11.bin", "HALO3_SHADER_PACK_DXBC", d3d11_gpu_backend_create },
 #else
     { k_gpu_backend_d3d12, "d3d12", "pipeline_cache_d3d12.bin", "HALO3_SHADER_PACK_DXIL", 0 },
+    { k_gpu_backend_d3d11, "d3d11", "pipeline_cache_d3d11.bin", "HALO3_SHADER_PACK_DXBC", 0 },
 #endif
 };
 
@@ -123,9 +125,18 @@ uint32_t gpu_renderer_requested(void)
         return k_gpu_renderer_auto;
     if (equals_ignoring_case(text, "vulkan"))
         return k_gpu_renderer_vulkan;
+#if defined(_WIN32)
     if (equals_ignoring_case(text, "d3d12"))
         return k_gpu_renderer_d3d12;
-    port_write_error("renderer: HALO3_RENDERER is not auto, vulkan or d3d12; using auto\n");
+    if (equals_ignoring_case(text, "d3d11"))
+        return k_gpu_renderer_d3d11;
+    port_write_error("renderer: HALO3_RENDERER is not auto, vulkan, d3d12 or d3d11; using auto\n");
+#else
+    if (equals_ignoring_case(text, "d3d12") || equals_ignoring_case(text, "d3d11"))
+        port_write_error("renderer: Direct3D is Windows only; using Vulkan\n");
+    else
+        port_write_error("renderer: HALO3_RENDERER is not auto or vulkan; using auto\n");
+#endif
     return k_gpu_renderer_auto;
 }
 
@@ -137,16 +148,39 @@ int gpu_renderer_fallback_allowed(void)
 
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
 {
-    // auto: the platform's default, Vulkan; on Windows Direct3D 12 when Vulkan cannot start (no driver, no device: the
-    // other renderer second, unless HALO3_RENDERER_FALLBACK=0)
+    // auto: the platform's default, Vulkan; on Windows Direct3D 12, then Direct3D 11, when Vulkan cannot start (no
+    // driver, no device: the other renderers after it, unless HALO3_RENDERER_FALLBACK=0)
     const s_backend_entry *d3d12 = backend_entry(k_gpu_backend_d3d12);
     const bool have_d3d12 = d3d12 != 0 && d3d12->create != 0;
+    const s_backend_entry *d3d11 = backend_entry(k_gpu_backend_d3d11);
+    const bool have_d3d11 = d3d11 != 0 && d3d11->create != 0;
     if (request == k_gpu_renderer_auto || request == k_gpu_renderer_vulkan) {
         out_kinds[0] = k_gpu_backend_vulkan;
-        if (!have_d3d12 || !gpu_renderer_fallback_allowed())
+        if (!gpu_renderer_fallback_allowed())
             return 1;
-        out_kinds[1] = k_gpu_backend_d3d12;
-        return 2;
+        uint32_t count = 1;
+        if (have_d3d12)
+            out_kinds[count++] = k_gpu_backend_d3d12;
+        if (have_d3d11)
+            out_kinds[count++] = k_gpu_backend_d3d11;
+        return count;
+    }
+    if (request == k_gpu_renderer_d3d11) {
+        if (have_d3d11) {
+            out_kinds[0] = k_gpu_backend_d3d11;
+            if (!gpu_renderer_fallback_allowed())
+                return 1;
+            out_kinds[1] = k_gpu_backend_vulkan;
+            return 2;
+        }
+        port_write_error("renderer: HALO3_RENDERER=d3d11 asked for, but Direct3D 11 is Windows only");
+        if (!gpu_renderer_fallback_allowed()) {
+            port_write_error(" (HALO3_RENDERER_FALLBACK=0: no renderer)\n");
+            return 0;
+        }
+        port_write_error("; using Vulkan\n");
+        out_kinds[0] = k_gpu_backend_vulkan;
+        return 1;
     }
 #if defined(_WIN32)
     const char *why = "the Direct3D 12 renderer is not in this build";

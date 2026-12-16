@@ -16,12 +16,15 @@
 //     --xenos          build the version 3 pack instead (xenos.odin): every retail shader translated from its Xenos
 //                      microcode to SPIR-V by port/tools/xenos_spirv, no HLSL or DXC (default --out
 //                      tmp/shaders-work/halo3_shaders_xenos.pack); takes --maps / --all, --maps-dir, --executable, -j
-//     --xenos-abi 5|6  select the Xenos SPIR-V ABI (default 5)
+//     --xenos-abi 5|6|7  select the Xenos SPIR-V ABI (default 5; 7: ABI 5 as Vulkan 1.2 SPIR-V 1.5 with storage
+//                      buffers instead of device addresses, for devices without bufferDeviceAddress)
 //     --xenos-modules DIR  with --xenos: also write every unique module as DIR/<module index>.spv (validation)
 //     --dxil           build the version 4 pack for Direct3D 12 instead (dxil.odin): every retail shader translated by
 //                      port/tools/xenos_spirv's HLSL backend (checked against its SPIR-V translation) and compiled to
 //                      DXIL by DXC ($DXC, default DXC_DEFAULT; default --out tmp/shaders-work/halo3_shaders_dxil.pack);
 //                      takes the --xenos options
+//     --dxbc           the same pack for Direct3D 11: the HLSL in shader model 5.0 form, compiled by d3dcompiler_47.dll
+//                      (Windows only; module format DXBC; dxbc.odin; default --out tmp/shaders-work/halo3_shaders_dxbc.pack)
 //     --dxil-work DIR  with --dxil: sources, containers, DXC logs and the compile cache (default tmp/shaders-work/dxil)
 //     --game F         with --xenos / --dxil: the PC game (default halo3.exe or halo3 next to shaderpack), for the
 //                      shared shaders Title Update 2 added (microcode_read_game_executable)
@@ -146,12 +149,13 @@ Options :: struct {
 	cache_dir: string,
 	only:      [dynamic]string,
 	xenos:     bool, // --xenos: the version 3 pack from the retail microcode (xenos.odin)
-	xenos_abi: u32, // --xenos-abi 5|6
+	xenos_abi: u32, // --xenos-abi 5|6|7
 	xenos_modules: string, // --xenos-modules DIR: also write each unique module as DIR/<index>.spv (spirv-val)
 	xenos_no_opt: bool, // --no-opt: skip spirv-opt -O on --xenos modules
 	xenos_rect_tess: bool, // --rect-tess: rectangle lists through tessellation (hosts without geometry shaders, MoltenVK)
 	dxil:      bool, // --dxil: the version 4 pack, the retail microcode translated to HLSL and compiled to DXIL (dxil.odin)
 	dxil_work: string, // --dxil-work DIR
+	dxbc:      bool, // --dxbc: the Direct3D 11 pack, as --dxil compiled to shader model 5.0 DXBC (dxbc.odin)
 	out_given: bool,
 	progress:  bool, // --progress: emit "PROGRESS <0..100> <message>" lines for GUI launchers
 }
@@ -188,13 +192,15 @@ main :: proc() {
 			switch value(args, &i) {
 			case "5": opts.xenos_abi = xenos.ABI_VERSION
 			case "6": opts.xenos_abi = xenos.ABI_VERSION_BINDLESS
-			case: fail("--xenos-abi must be 5 or 6")
+			case "7": opts.xenos_abi = xenos.ABI_VERSION_VIEWS
+			case: fail("--xenos-abi must be 5, 6 or 7")
 			}
 			opts.xenos = true
 		case "--xenos-modules": opts.xenos_modules = value(args, &i)
 		case "--no-opt": opts.xenos_no_opt = true
 		case "--rect-tess": opts.xenos_rect_tess = true
 		case "--dxil": opts.dxil = true
+		case "--dxbc": opts.dxil = true; opts.dxbc = true
 		case "--dxil-work": opts.dxil_work = value(args, &i)
 		case "--progress": opts.progress = true
 		case "-j":
@@ -257,8 +263,8 @@ main :: proc() {
 	if opts.xenos && opts.dxil {fail("give either --xenos or --dxil")}
 	mc.keep_code = opts.xenos || opts.dxil
 	if opts.xenos && !opts.out_given {opts.out = "tmp/shaders-work/halo3_shaders_xenos.pack"}
-	if opts.dxil && !opts.out_given {opts.out = "tmp/shaders-work/halo3_shaders_dxil.pack"}
-	if opts.dxil_work == "" {opts.dxil_work = "tmp/shaders-work/dxil"}
+	if opts.dxil && !opts.out_given {opts.out = opts.dxbc ? "tmp/shaders-work/halo3_shaders_dxbc.pack" : "tmp/shaders-work/halo3_shaders_dxil.pack"}
+	if opts.dxil_work == "" {opts.dxil_work = opts.dxbc ? "tmp/shaders-work/dxbc" : "tmp/shaders-work/dxil"}
 	start_maps := time.now()
 	for p, pi in paths {
 		if opts.progress && len(paths) > 0 {

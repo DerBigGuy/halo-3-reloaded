@@ -75,8 +75,8 @@ struct s_vulkan_occlusion_record {
     uint32_t slot_count;
 };
 
-#define VULKAN_GPU_PASS_TRACE_QUERIES 256u
-#define VULKAN_GPU_PASS_TRACE_MAX_SPANS 120u
+#define VULKAN_GPU_PASS_TRACE_QUERIES 1024u
+#define VULKAN_GPU_PASS_TRACE_MAX_SPANS 500u
 struct s_vulkan_gpu_pass_span {
     const char *kind;
     uint32_t w, h, fmt, draws;
@@ -317,6 +317,44 @@ struct s_vulkan_bindless {
     s_vulkan_bindless_binding bindings[5];
 };
 
+/* ABI 7's set 2 of the buffers a draw binds (vulkan_cmd_bind_xenos_memory): draws of a frame binding the same buffers
+ * share the frame's transient set. Direct-mapped by the buffers' hash. */
+#define VULKAN_MEMORY_SET_CACHE 64u
+#define VULKAN_MEMORY_SET_BUFFERS (XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS)
+struct s_vulkan_memory_set {
+    VkBuffer buffers[VULKAN_MEMORY_SET_BUFFERS]; /* streams, then exports */
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet set;
+    uint32_t frame_serial;   /* the recording its set was allocated in (0: none) */
+};
+
+/* The dynamic rendering fallback (vulkan_backend.cpp, begin_rendering_native): render passes by formats and load ops,
+ * imageless framebuffers by render pass, size and attachment descriptions; both kept for the device's life. */
+#define VULKAN_RENDER_PASS_ATTACHMENTS (VULKAN_MAX_COLOR_ATTACHMENTS + 1u) /* colors, then depth / stencil */
+struct s_vulkan_render_pass_entry {
+    uint32_t formats[VULKAN_RENDER_PASS_ATTACHMENTS]; /* VkFormat; VK_FORMAT_UNDEFINED: unused */
+    uint32_t color_count;
+    uint32_t samples;
+    uint32_t load_ops;       /* VkAttachmentLoadOp, 2 bits per attachment; the stencil's after the depth's */
+    VkRenderPass pass;       /* last: entries compare up to it */
+};
+struct s_vulkan_framebuffer_entry {
+    VkRenderPass pass;
+    uint32_t width, height;
+    uint32_t attachment_count;
+    uint32_t formats[VULKAN_RENDER_PASS_ATTACHMENTS], usage[VULKAN_RENDER_PASS_ATTACHMENTS],
+        flags[VULKAN_RENDER_PASS_ATTACHMENTS], image_width[VULKAN_RENDER_PASS_ATTACHMENTS],
+        image_height[VULKAN_RENDER_PASS_ATTACHMENTS], layers[VULKAN_RENDER_PASS_ATTACHMENTS];
+    VkFramebuffer framebuffer; /* last: entries compare up to it */
+};
+struct s_vulkan_render_passes {
+    s_vulkan_render_pass_entry *passes;
+    uint32_t pass_count, pass_capacity;
+    s_vulkan_framebuffer_entry *framebuffers;
+    uint32_t framebuffer_count, framebuffer_capacity;
+    uint32_t lock;           /* pipelines are made on worker threads (__atomic spin lock) */
+};
+
 struct s_vulkan_backend {
     struct s_vulkan_functions vk;
 
@@ -402,9 +440,30 @@ struct s_vulkan_backend {
     uint32_t full_draw_index;  /* fullDrawIndexUint32 is on (32-bit index values above 2^24 - 1) */
     uint32_t pipeline_library; /* VK_EXT_graphics_pipeline_library is on (vulkan_pipeline_library_*) */
     uint32_t pipeline_library_fast_link; /* graphicsPipelineLibraryFastLinking */
+    uint32_t dynamic_monolithic; /* without libraries: monolithic graphics pipelines take the cull / depth / stencil
+                                    state dynamically too (s_vulkan_pipeline::dynamic), so a change of it is no new
+                                    pipeline; $HALO3_DYNAMIC_PIPELINES=0: off */
+    uint32_t dynamic_depth_bias_enable; /* vkCmdSetDepthBiasEnable is usable (extended dynamic state 2); without it a
+                                           dynamic monolithic pipeline keeps depth bias on and sets 0 to disable it */
     struct s_vulkan_descriptor_pools texture_set_pools; /* vulkan_texture_set_allocate */
     struct s_vulkan_descriptor_pools free_texture_pools; /* reset and reused instead of vkDestroyDescriptorPool */
-    uint32_t rebar_upload;                        /* nonzero when a >=1 GiB DEVICE_LOCAL|HOST_VISIBLE|COHERENT heap exists */
+    uint32_t rebar_upload;                        /* shader-read upload rings in DEVICE_LOCAL|HOST_VISIBLE|COHERENT memory */
+    uint32_t upload_ring_bytes;                   /* s_gpu_caps::upload_ring_bytes: 0, or the size that fits the BAR heap */
+    uint32_t buffer_pool_limit;                   /* bytes the buffer pool keeps: VULKAN_BUFFER_POOL_BYTES, less on small VRAM */
+    uint32_t vram_overflow_logged;                /* nonzero once an allocation fell back to system memory */
+    uint32_t memory_budget;                       /* VK_EXT_memory_budget enabled (vram_over_budget) */
+    uint32_t vram_budget_percent;                 /* HALO3_VULKAN_VRAM_BUDGET: share of the budget VRAM takes (0 off) */
+    uint32_t vram_budget_logged;                  /* nonzero once the budget sent an allocation to system memory */
+    uint32_t descriptor_pool_failed_serial;       /* the frame_serial a vkCreateDescriptorPool failed in: no more tries
+                                                     in that recording */
+    uint32_t descriptor_pool_failures;            /* failures since the last log line */
+    uint32_t memory_failures;                     /* s_gpu_stats::memory_failures (atomic: workers make pipelines) */
+    uint32_t submit_failures;                     /* consecutive failed frame submissions */
+    /* vram_over_budget's copy of the driver's budget, queried again each frame or after 64 device-local allocations
+     * (on Windows each query goes to the kernel driver); budget_added: what this backend allocated since */
+    VkDeviceSize budget_heap[VK_MAX_MEMORY_HEAPS], budget_usage[VK_MAX_MEMORY_HEAPS];
+    VkDeviceSize budget_added[VK_MAX_MEMORY_HEAPS];
+    uint32_t budget_serial, budget_queries_left;
     struct s_vulkan_image_pass image_passes[k_vulkan_image_pass_count]; /* the backend's own compute passes */
 #ifdef HALO3_64BIT
     struct s_vulkan_buffer *depth_gather_buffer;
@@ -463,6 +522,14 @@ struct s_vulkan_backend {
     uint32_t pack_module_count;
 
     s_vulkan_buffer *null_vertex_buffer;  /* k_xenos_vertex_null_buffer_data, created on first use */
+
+    /* Vulkan 1.2 devices and ABI 7 packs. */
+    uint32_t api_version;       /* the version the device runs at: 1.3, or 1.2 with the promoted extensions it has */
+    uint32_t dynamic_rendering; /* vkCmdBeginRendering; 0: render passes into imageless framebuffers instead */
+    uint32_t memory_views;      /* the creator's pack is ABI 7: guest memory through set 2, no device addresses */
+    s_vulkan_buffer *null_storage_buffer; /* set 2's unbound entries (vulkan_cmd_bind_xenos_memory), on first use */
+    struct s_vulkan_memory_set memory_sets[VULKAN_MEMORY_SET_CACHE];
+    struct s_vulkan_render_passes render_passes;
 
     /* Presentation. */
     VkSurfaceKHR surface;

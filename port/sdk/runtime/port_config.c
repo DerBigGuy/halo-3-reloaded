@@ -58,7 +58,14 @@ enum { k_section_display, k_section_audio, k_section_network, k_section_paths, k
 static const char *const k_sections[k_section_count] = { "display", "audio", "network", "paths", "input", "engine", "bindings" };
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
-static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", 0 };
+#if defined(_WIN32)
+static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", "d3d11", 0 };
+#define PORT_RENDERER_COMMENT "the graphics API: auto (Vulkan), vulkan, d3d12 (Direct3D 12) or d3d11 (Direct3D 11);\n" \
+                              "the game uses Vulkan when Direct3D cannot start"
+#else
+static const char *const k_renderers[] = { "auto", "vulkan", 0 }; // Direct3D is Windows only
+#define PORT_RENDERER_COMMENT "the graphics API: auto or vulkan (both Vulkan)"
+#endif
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_antialiasings[] = { "off", "fxaa", "smaa", 0 };
@@ -103,7 +110,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
       "vertical sync: auto (on only at 30 FPS), 1 (on) or 0 (off). On Windows, use 1 with a matching fps_cap for display pacing" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
-      "the graphics API: auto (Vulkan), vulkan, or d3d12 (Direct3D 12, Windows; Vulkan when it cannot start)" },
+      PORT_RENDERER_COMMENT },
     { k_section_display, "draw_distance", "HALO3_DRAW_DISTANCE", k_kind_choice, 1, 0, 0, k_draw_distances, "2",
       "object and decorator draw distance: 1 (original), 2 (high), or 4 (ultra)" },
     { k_section_display, "anisotropy", "HALO3_ANISOTROPY", k_kind_choice, 1, 0, 0, k_anisotropies, "16",
@@ -1097,8 +1104,12 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
     int dxil = 0;
 #if defined(_WIN32)
     static const char *const k_dxil_names[] = { "halo3_shaders_dxil.pack" };
+    static const char *const k_dxbc_names[] = { "halo3_shaders_dxbc.pack" };
     dxil = find_pack_file("HALO3_SHADER_PACK_DXIL", k_dxil_names, 1, exe_directory, data_directory,
                           "Direct3D 12 shader pack");
+    // the Direct3D 11 renderer's DXBC pack (shaderpack --dxbc): no [paths] setting, HALO3_SHADER_PACK_DXBC or found
+    dxil |= find_pack_file("HALO3_SHADER_PACK_DXBC", k_dxbc_names, 1, exe_directory, data_directory,
+                           "Direct3D 11 shader pack");
 #endif
     // The renderer handles shaders/ in the effective data directory. Keep the Vulkan path automatic here
     // so it can try halo3_shaders.abi6.pack before falling back to the managed ABI 5 pack.
@@ -1112,7 +1123,7 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
                        data_directory, "shader pack"))
         return;
     if (dxil) {
-        port_write_error("port: config: no Vulkan shader pack found (halo3_shaders_xenos.pack): Direct3D 12 only\n");
+        port_write_error("port: config: no Vulkan shader pack found (halo3_shaders_xenos.pack): Direct3D only\n");
         return;
     }
     port_write_error("port: config: no shader pack found (halo3_shaders_xenos.pack beside the executable");

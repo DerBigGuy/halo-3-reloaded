@@ -660,6 +660,8 @@ enum e_shader_pack_rect_stages shader_pack_xenos_rect_stages(s_shader_pack *pack
 #define SHADER_PACK_VERSION_XENOS_DXIL 4u
 #define SHADER_PACK_MODULE_FORMAT_DXIL 0x4c495844u  /* "DXIL": DXBC containers (version 4) */
 #define SHADER_PACK_MODULE_FORMAT_SPIRV 0x56525053u /* "SPRV": SPIR-V modules (versions 2 and 3) */
+#define SHADER_PACK_MODULE_FORMAT_DXBC 0x43425844u  /* "DXBC": shader model 5.0 containers for Direct3D 11 (version 4
+                                                       * layout, shaderpack --dxbc; no root signature module) */
 
 struct s_shader_pack_file_header_v4 {
     struct s_shader_pack_file_header_v3 v3; /* version SHADER_PACK_VERSION_XENOS_DXIL, header_size 116 */

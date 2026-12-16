@@ -4,21 +4,139 @@
 #include "vulkan_internal.h"
 #include "../../shaders/shader_pack.h"
 #include "../../shaders/xenos_spirv_abi.h"
+#include "gpu_fastpath.h"
 
 namespace {
 
 using vulkan_gpu_detail::handle_cast;
+
+struct s_memexport_span {
+    uint64_t base, end; // a buffer's tag in the high word, the byte offset in it below
+    uint32_t write;
+};
 
 struct s_vulkan_gpu {
     s_gpu_backend base;               // first: the seam's s_gpu_backend * is this object
     s_vulkan_backend *vk;
     const s_shader_pack *xenos_pack;
     s_gpu_xenos_layout xenos;
+    VkDescriptorSetLayout xenos_memory; /* ABI 7: set 2 (xenos_spirv_abi.h), VK_NULL_HANDLE otherwise */
     uint32_t memory_views_reported;
+    // Memexport batching (ABI 7): the frontend puts a memory barrier after every memexport dispatch and before the next.
+    // Particle updates are dozens of one-workgroup dispatches in a row, and a barrier between each runs them one at a
+    // time (about 0.5 ms each on an HD 7750). A barrier right after such a dispatch is put off instead: recorded before
+    // the next command that does work, or before a dispatch that reads what the batch wrote or writes what it used.
+    uint32_t barrier_pending;          // a barrier asked for and not recorded yet
+    uint32_t last_work_xenos_dispatch; // the last command that did work was a dispatch with set 2 bound
+    uint32_t xenos_bound;              // set 2 bound since the last pipeline bind
+    s_vulkan_buffer *bound_streams[XE_D3D12_VERTEX_STREAMS], *bound_exports[XE_D3D12_MEMEXPORT_BUFFERS];
+    uint32_t batch_reads, batch_writes; // the buffers the dispatches since the last recorded barrier read and wrote
+    s_vulkan_buffer *batch_read[64], *batch_write[32];
+    uint32_t batch_overflow; // a buffer did not fit those lists: no dispatch joins the batch by buffers
+    // Exact spans (vulkan_gpu_memexport_ranges): the particle systems all export into one buffer, so by buffers every
+    // dispatch conflicts with the one before; by the records they touch, most do not.
+    uint32_t next_ranged, next_range_count; // the next dispatch's spans, given by the frontend
+    s_memexport_span next_range[64];
+    uint32_t batch_unranged, batch_range_count; // a dispatch in the batch came without spans; the batch's spans
+    s_memexport_span batch_range[256];
+    // HALO3_GPU_PASS_TRACE: per period (op_frame_end)
+    uint32_t stats_frames, stats_dispatches, stats_by_spans, stats_by_buffers, stats_conflicts, stats_unranged;
 };
+
+static_assert(GPU_XENOS_MEMORY_VIEWS == VULKAN_XENOS_MEMORY_VIEWS, "the seam's xenos_features go to the backend as they are");
 
 s_vulkan_backend *vk(s_gpu_backend *gpu) { return ((s_vulkan_gpu *)gpu)->vk; }
 const s_vulkan_backend *vk(const s_gpu_backend *gpu) { return ((const s_vulkan_gpu *)gpu)->vk; }
+
+// The barrier the memexport batching put off, now; the batch starts again.
+void record_barrier(s_vulkan_gpu *self)
+{
+    self->barrier_pending = 0;
+    self->batch_reads = self->batch_writes = 0;
+    self->batch_overflow = self->batch_unranged = self->batch_range_count = 0;
+    vulkan_cmd_memory_barrier(self->vk);
+}
+
+// Before a command that does work (not one that binds state): the barrier put off, if any.
+void work(s_gpu_backend *gpu)
+{
+    s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
+    if (self->barrier_pending)
+        record_barrier(self);
+    self->last_work_xenos_dispatch = 0;
+}
+
+bool batch_has(s_vulkan_buffer *const *list, uint32_t count, const s_vulkan_buffer *buffer)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (list[i] == buffer)
+            return true;
+    return false;
+}
+
+// Whether a dispatch with set 2 as bound can run in the batch: it reads nothing the batch wrote and writes nothing the
+// batch read or wrote (and the lists have room for its buffers).
+bool batch_admits(const s_vulkan_gpu *self)
+{
+    if (self->batch_overflow)
+        return false;
+    uint32_t reads = 0, writes = 0;
+    for (s_vulkan_buffer *b : self->bound_streams)
+        if (b != 0) {
+            if (batch_has(self->batch_write, self->batch_writes, b))
+                return false;
+            reads++;
+        }
+    for (s_vulkan_buffer *b : self->bound_exports)
+        if (b != 0) {
+            if (batch_has(self->batch_write, self->batch_writes, b) || batch_has(self->batch_read, self->batch_reads, b))
+                return false;
+            writes++;
+        }
+    return self->batch_reads + reads <= 64u && self->batch_writes + writes <= 32u;
+}
+
+// Whether the next dispatch's spans miss what the batch wrote, and its writes miss what the batch read (every dispatch
+// in the batch came with spans).
+bool batch_spans_admit(const s_vulkan_gpu *self)
+{
+    if (!self->next_ranged || self->batch_unranged || self->batch_range_count + self->next_range_count > 256u)
+        return false;
+    for (uint32_t i = 0; i < self->next_range_count; i++) {
+        const s_memexport_span &a = self->next_range[i];
+        for (uint32_t j = 0; j < self->batch_range_count; j++) {
+            const s_memexport_span &b = self->batch_range[j];
+            if ((a.write | b.write) && a.base < b.end && b.base < a.end)
+                return false;
+        }
+    }
+    return true;
+}
+
+void batch_add(s_vulkan_gpu *self)
+{
+    for (s_vulkan_buffer *b : self->bound_streams)
+        if (b != 0 && !batch_has(self->batch_read, self->batch_reads, b)) {
+            if (self->batch_reads < 64u)
+                self->batch_read[self->batch_reads++] = b;
+            else
+                self->batch_overflow = 1;
+        }
+    for (s_vulkan_buffer *b : self->bound_exports)
+        if (b != 0 && !batch_has(self->batch_write, self->batch_writes, b)) {
+            if (self->batch_writes < 32u)
+                self->batch_write[self->batch_writes++] = b;
+            else
+                self->batch_overflow = 1;
+        }
+    if (self->next_ranged && self->batch_range_count + self->next_range_count <= 256u) {
+        memcpy(self->batch_range + self->batch_range_count, self->next_range,
+               self->next_range_count * sizeof(self->next_range[0]));
+        self->batch_range_count += self->next_range_count;
+    } else {
+        self->batch_unranged = 1;
+    }
+}
 
 // The seam's opaque objects are the backend's own.
 s_vulkan_image *vk_image(s_gpu_image *image) { return (s_vulkan_image *)image; }
@@ -383,6 +501,7 @@ void op_get_stats(const s_gpu_backend *gpu, s_gpu_stats *out)
     out->index_buffers_skipped = b.index_buffers_skipped;
     out->barriers = b.barriers;
     out->transitions_skipped = b.transitions_skipped;
+    out->memory_failures = __atomic_load_n(&v->memory_failures, __ATOMIC_RELAXED);
 }
 
 int op_rendering(const s_gpu_backend *gpu, uint32_t *out_width, uint32_t *out_height)
@@ -565,7 +684,8 @@ s_gpu_pipeline *op_pack_compute_pipeline(s_gpu_backend *gpu, s_shader_pack *pack
 }
 
 // The universal Xenos layout (xenos_spirv_abi.h): set 0 the six blocks as dynamic uniform buffers, set 1 the 128
-// images and 192 samplers, every stage. The translated SPIR-V reads vertices and writes memexport by device address.
+// images and 192 samplers, every stage. The translated SPIR-V reads vertices and writes memexport by device address;
+// an ABI 7 pack through set 2's storage buffers instead (op_cmd_xenos_bind_memory).
 int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout *out)
 {
     s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
@@ -576,8 +696,21 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
         return 1;
     }
     s_vulkan_backend *v = self->vk;
-    if (!v->device_address) {
-        vulkan_log(v, "vulkan: the device has no bufferDeviceAddress: the Xenos shader pack cannot be used");
+    const bool views = shader_pack_xenos_abi_version(pack) == XE_ABI_VERSION_VIEWS;
+    if (views != (v->memory_views != 0)) {
+        vulkan_log(v, "vulkan: the backend was made for another Xenos shader pack ABI");
+        return 0;
+    }
+    if (!views && !v->device_address) {
+        vulkan_log(v, "vulkan: the device has no bufferDeviceAddress: the Xenos shader pack cannot be used (an ABI 7 "
+                      "pack can: shaderpack --xenos-abi 7)");
+        return 0;
+    }
+    const uint32_t storage = XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS;
+    if (views && (v->properties.limits.maxPerStageDescriptorStorageBuffers < storage ||
+                  v->properties.limits.maxDescriptorSetStorageBuffers < storage ||
+                  v->properties.limits.maxBoundDescriptorSets < 3)) {
+        vulkan_log(v, "vulkan: the device's descriptor limits are below the ABI 7 layout's (20 storage buffers, 3 sets)");
         return 0;
     }
     const bool abi6 = shader_pack_xenos_abi_version(pack) == XE_ABI_VERSION_BINDLESS;
@@ -601,7 +734,7 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
         if (!abi6 || (b != XE_BINDING_FLOAT_VS && b != XE_BINDING_FLOAT_PS))
             constants[constant_count++] = { b, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, all };
     }
-    VkDescriptorSetLayout set_layouts[2];
+    VkDescriptorSetLayout set_layouts[3];
     set_layouts[XE_SET_CONSTANTS] = vulkan_descriptor_set_layout_get(v, constants, constant_count);
     if (abi6) {
         if (!vulkan_bindless_create(v))
@@ -617,11 +750,21 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
     }
     if (set_layouts[0] == VK_NULL_HANDLE || set_layouts[1] == VK_NULL_HANDLE)
         return 0;
+    if (views) {
+        const s_vulkan_layout_binding memory[2] = {
+            { XE_BINDING_STREAMS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, XE_D3D12_VERTEX_STREAMS, all },
+            { XE_BINDING_EXPORTS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, XE_D3D12_MEMEXPORT_BUFFERS, all },
+        };
+        set_layouts[XE_SET_MEMORY] = vulkan_descriptor_set_layout_get(v, memory, 2);
+        if (set_layouts[XE_SET_MEMORY] == VK_NULL_HANDLE)
+            return 0;
+    }
     const VkPipelineLayout layout = abi6 ? vulkan_pipeline_layout_with_push(v, set_layouts, 2,
                                                  { k_vulkan_xenos_push_stages, 0, sizeof(xe_push_v6) })
-                                         : vulkan_pipeline_layout_get(v, set_layouts, 2);
+                                         : vulkan_pipeline_layout_get(v, set_layouts, views ? 3u : 2u);
     if (layout == VK_NULL_HANDLE)
         return 0;
+    self->xenos_memory = views ? set_layouts[XE_SET_MEMORY] : VK_NULL_HANDLE;
     self->xenos.layout = handle_cast<gpu_pipeline_layout>(layout);
     self->xenos.constants = handle_cast<gpu_bind_layout>(set_layouts[XE_SET_CONSTANTS]);
     self->xenos.textures = handle_cast<gpu_bind_layout>(set_layouts[XE_SET_TEXTURES]);
@@ -787,8 +930,22 @@ void op_bind_write_textures(s_gpu_backend *gpu, gpu_bind_group group, uint32_t c
 // frames
 
 gpu_result op_frame_begin(s_gpu_backend *gpu) { return gpu_result_of(vulkan_frame_begin(vk(gpu))); }
-gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait) { return gpu_result_of(vulkan_frame_end(vk(gpu), wait)); }
-gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot) { return gpu_result_of(vulkan_frame_wait(vk(gpu), slot)); }
+gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
+{
+    work(gpu);
+    // HALO3_GPU_PASS_TRACE: how the memexport dispatches batched, once a period
+    s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
+    if (self->vk->pass_trace_period != 0 && ++self->stats_frames >= self->vk->pass_trace_period) {
+        // (vulkan_log formats integers and strings only)
+        vulkan_log(self->vk, "memexport batching over %u frames: %u dispatches, %u joined by ranges, %u by buffers, "
+                   "%u barriers on a range conflict, %u with no ranges", self->stats_frames, self->stats_dispatches,
+                   self->stats_by_spans, self->stats_by_buffers, self->stats_conflicts, self->stats_unranged);
+        self->stats_frames = self->stats_dispatches = self->stats_by_spans = self->stats_by_buffers = 0;
+        self->stats_conflicts = self->stats_unranged = 0;
+    }
+    return gpu_result_of(vulkan_frame_end(vk(gpu), wait));
+}
+gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot) { work(gpu); return gpu_result_of(vulkan_frame_wait(vk(gpu), slot)); }
 
 // offscreen render targets
 
@@ -820,6 +977,7 @@ s_gpu_image *op_render_target_color_image(s_gpu_backend *, s_gpu_render_target *
 }
 const void *op_render_target_read(s_gpu_backend *gpu, s_gpu_render_target *target)
 {
+    work(gpu);
     return vulkan_render_target_read(vk(gpu), vk_target(target));
 }
 
@@ -841,6 +999,7 @@ void vk_clear(const s_gpu_clear &in, s_vulkan_clear *out)
 void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count, s_gpu_image *depth,
                             const s_gpu_clear *clear)
 {
+    work(gpu);
     [[clang::uninitialized]] s_vulkan_clear c;
     if (clear != 0)
         vk_clear(*clear, &c);
@@ -850,6 +1009,7 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
 void op_cmd_end_rendering(s_gpu_backend *gpu) { vulkan_cmd_end_rendering(vk(gpu)); }
 void op_cmd_clear_attachments(s_gpu_backend *gpu, const s_gpu_clear *clear, const int32_t *rects, uint32_t rect_count)
 {
+    work(gpu);
     [[clang::uninitialized]] s_vulkan_clear c;
     vk_clear(*clear, &c);
     vulkan_cmd_clear_attachments(vk(gpu), &c, rects, rect_count);
@@ -859,6 +1019,7 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x
                        int32_t destination_x, int32_t destination_y, uint32_t destination_width,
                        uint32_t destination_height)
 {
+    work(gpu);
     vulkan_cmd_copy_image(vk(gpu), vk_image(source), source_x, source_y, width, height, vk_image(destination),
                           destination_level, destination_layer, destination_x, destination_y, destination_width,
                           destination_height);
@@ -866,12 +1027,14 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x
 void op_cmd_copy_depth(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x, int32_t source_y, uint32_t width,
                        uint32_t height, s_gpu_image *destination, int32_t destination_x, int32_t destination_y)
 {
+    work(gpu);
     vulkan_cmd_copy_depth(vk(gpu), vk_image(source), source_x, source_y, width, height, vk_image(destination),
                           destination_x, destination_y);
 }
 void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, const s_gpu_copy_rect *rects,
                        uint32_t count)
 {
+    work(gpu);
     [[clang::uninitialized]] s_vulkan_copy_rect local[64];
     s_vulkan_copy_rect *r = count <= 64 ? local : (s_vulkan_copy_rect *)malloc(count * sizeof(*r));
     if (r == 0)
@@ -893,6 +1056,7 @@ void op_cmd_set_scissor(s_gpu_backend *gpu, int32_t x, int32_t y, uint32_t width
 }
 void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, const s_gpu_graphics_state *state)
 {
+    ((s_vulkan_gpu *)gpu)->xenos_bound = 0;
     const s_vulkan_pipeline *p = vulkan_gpu_native_pipeline(pipeline);
     if (state != 0 && p->dynamic) {
         [[clang::uninitialized]] s_vulkan_dynamic_state translated;
@@ -927,71 +1091,123 @@ void op_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, ui
     const VkIndexType type = index_type <= k_gpu_index_uint32 ? (VkIndexType)index_type : VK_INDEX_TYPE_UINT16;
     vulkan_cmd_bind_index_buffer_native(vk(gpu), vulkan_gpu_native_buffer(buffer), offset, type);
 }
-// The translated SPIR-V reads and writes guest memory by device address (caps.buffer_device_address): views are never
-// bound on Vulkan, and a call is the frontend's mistake.
-void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *, s_gpu_buffer *const *, s_gpu_buffer *const *)
+// An ABI 7 pack reaches guest memory through set 2 (caps.buffer_device_address 0); the other packs read and write it by
+// device address, where views are never bound and a call is the frontend's mistake.
+void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, s_gpu_buffer *const *streams,
+                              s_gpu_buffer *const *exports)
 {
     s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
-    if (self->memory_views_reported++ == 0)
-        vulkan_log(self->vk, "vulkan: memory views bound for Xenos shaders that read by device address (ignored)");
+    if (self->xenos_memory == VK_NULL_HANDLE) {
+        if (self->memory_views_reported++ == 0)
+            vulkan_log(self->vk, "vulkan: memory views bound for Xenos shaders that read by device address (ignored)");
+        return;
+    }
+    s_vulkan_buffer *buffers[XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS];
+    for (uint32_t i = 0; i < XE_D3D12_VERTEX_STREAMS; i++)
+        buffers[i] = streams[i] != 0 ? vulkan_gpu_native_buffer(streams[i]) : 0;
+    for (uint32_t i = 0; i < XE_D3D12_MEMEXPORT_BUFFERS; i++)
+        buffers[XE_D3D12_VERTEX_STREAMS + i] = exports[i] != 0 ? vulkan_gpu_native_buffer(exports[i]) : 0;
+    vulkan_cmd_bind_xenos_memory(self->vk, vulkan_gpu_native_pipeline(pipeline), self->xenos_memory, buffers,
+                                 buffers + XE_D3D12_VERTEX_STREAMS);
+    memcpy(self->bound_streams, buffers, sizeof(self->bound_streams));
+    memcpy(self->bound_exports, buffers + XE_D3D12_VERTEX_STREAMS, sizeof(self->bound_exports));
+    self->xenos_bound = 1;
 }
 void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                  uint32_t first_instance)
 {
+    work(gpu);
     vulkan_cmd_draw_inline(vk(gpu), vertex_count, instance_count, first_vertex, first_instance);
 }
 void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                          int32_t vertex_offset, uint32_t first_instance)
 {
+    work(gpu);
     vulkan_cmd_draw_indexed_inline(vk(gpu), index_count, instance_count, first_index, vertex_offset, first_instance);
 }
 void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
 {
-    vulkan_cmd_dispatch_inline(vk(gpu), groups_x, groups_y, groups_z);
+    s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
+    if (self->xenos_bound) {
+        self->stats_dispatches++;
+        if (self->barrier_pending) {
+            if (batch_spans_admit(self))
+                self->stats_by_spans++;
+            else if (batch_admits(self))
+                self->stats_by_buffers++;
+            else {
+                (self->next_ranged && !self->batch_unranged ? self->stats_conflicts : self->stats_unranged)++;
+                record_barrier(self);
+            }
+        }
+    } else if (self->barrier_pending) {
+        record_barrier(self);
+    }
+    vulkan_cmd_dispatch_inline(self->vk, groups_x, groups_y, groups_z);
+    self->last_work_xenos_dispatch = self->xenos_bound;
+    if (self->xenos_bound)
+        batch_add(self);
+    self->next_ranged = 0;
 }
-void op_cmd_memory_barrier(s_gpu_backend *gpu) { vulkan_cmd_memory_barrier(vk(gpu)); }
+// After a memexport dispatch (and before the next one) the barrier waits: see s_vulkan_gpu::barrier_pending.
+void op_cmd_memory_barrier(s_gpu_backend *gpu)
+{
+    s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
+    if (self->last_work_xenos_dispatch && !self->vk->checkpoints)
+        self->barrier_pending = 1;
+    else
+        record_barrier(self);
+}
 void op_cmd_copy_buffer(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t source_offset, s_gpu_buffer *destination,
                         uint32_t destination_offset, uint32_t size)
 {
+    work(gpu);
     vulkan_cmd_copy_buffer(vk(gpu), vulkan_gpu_native_buffer(source), source_offset, vulkan_gpu_native_buffer(destination),
                            destination_offset, size);
 }
 void op_cmd_copy_buffer_to_image(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t offset, uint32_t row_length,
                                  s_gpu_image *image, uint32_t width, uint32_t height, uint32_t x, uint32_t y)
 {
+    work(gpu);
     vulkan_cmd_copy_buffer_to_image(vk(gpu), vulkan_gpu_native_buffer(buffer), offset, row_length, vk_image(image), width,
                                     height, x, y);
 }
 void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image, uint32_t level, uint32_t layer, int32_t x,
                                  int32_t y, uint32_t width, uint32_t height, s_gpu_buffer *buffer, uint32_t offset)
 {
+    work(gpu);
     vulkan_cmd_copy_image_to_buffer(vk(gpu), vk_image(image), level, layer, x, y, width, height,
                                     vulkan_gpu_native_buffer(buffer), offset);
 }
-void op_cmd_readback(s_gpu_backend *gpu, s_gpu_render_target *target) { vulkan_cmd_readback(vk(gpu), vk_target(target)); }
+void op_cmd_readback(s_gpu_backend *gpu, s_gpu_render_target *target) { work(gpu); vulkan_cmd_readback(vk(gpu), vk_target(target)); }
 void op_cmd_checkpoint(s_gpu_backend *gpu, const void *marker) { vulkan_cmd_checkpoint(vk(gpu), marker); }
 
 // helper passes
 
 void op_cmd_reinterpret_7e3(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
 {
+    work(gpu);
     vulkan_cmd_reinterpret_7e3(vk(gpu), vk_image(source), vk_image(destination));
 }
 uint32_t op_cmd_convert_pwl(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t encode)
 {
+    work(gpu);
     return vulkan_cmd_convert_pwl(vk(gpu), vk_image(source), vk_image(destination), encode);
 }
 uint32_t op_cmd_downscale_image(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
 {
+    work(gpu);
     return vulkan_cmd_downscale_image(vk(gpu), vk_image(source), vk_image(destination));
 }
 uint32_t op_cmd_pack_depth_stencil(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t float_depth)
 {
+    work(gpu);
     return vulkan_cmd_pack_depth_stencil(vk(gpu), vk_image(source), vk_image(destination), float_depth);
 }
 void op_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, s_gpu_buffer *ramp,
                                 uint32_t ramp_offset)
 {
+    work(gpu);
     static_assert(GPU_DISPLAY_GAMMA_RAMP_SIZE == k_vulkan_display_gamma_ramp_size, "display_gamma.hlsl's ramp");
     vulkan_cmd_apply_display_gamma(vk(gpu), vk_image(source), vk_image(destination), vulkan_gpu_native_buffer(ramp),
                                     ramp_offset);
@@ -999,6 +1215,7 @@ void op_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_i
 uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                  s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
 {
+    work(gpu);
     static_assert(GPU_SCALE_IMAGE_PARAMETERS_SIZE == k_vulkan_scale_image_parameters_size, "resolve_scale.hlsl's");
     return vulkan_cmd_scale_image_rect(vk(gpu), vk_image(source), vk_image(destination), vulkan_gpu_native_buffer(parameters),
                                        parameters_offset, width, height);
@@ -1008,9 +1225,10 @@ uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_
 
 int op_occlusion_begin(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record)
 {
+    work(gpu);
     return vulkan_occlusion_begin(vk(gpu), out_serial, out_record);
 }
-void op_occlusion_end(s_gpu_backend *gpu) { vulkan_occlusion_end(vk(gpu)); }
+void op_occlusion_end(s_gpu_backend *gpu) { work(gpu); vulkan_occlusion_end(vk(gpu)); }
 int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, uint64_t *out_samples)
 {
     return vulkan_occlusion_result(vk(gpu), serial, record, out_samples);
@@ -1049,9 +1267,10 @@ gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
 }
 void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 {
+    work(gpu);
     vulkan_cmd_blit_to_swapchain(vk(gpu), vk_target(target));
 }
-gpu_result op_swapchain_present(s_gpu_backend *gpu) { return gpu_result_of(vulkan_swapchain_present(vk(gpu))); }
+gpu_result op_swapchain_present(s_gpu_backend *gpu) { work(gpu); return gpu_result_of(vulkan_swapchain_present(vk(gpu))); }
 
 const s_gpu_backend_ops k_ops = {
     op_destroy,
@@ -1175,6 +1394,18 @@ gpu_result gpu_frame_end_deferred(s_gpu_backend *gpu, uint32_t *out_wait_ns, int
     return gpu_result_of(vulkan_frame_end_internal(vk(gpu), 0, 1, out_wait_ns, out_deferred));
 }
 #endif
+// The memory the next dispatch reads and writes (xenos_memexport_draw without device addresses: each address is a
+// buffer's tag in the high word and the offset into it below). More than 64 spans: by buffers, as without.
+extern "C" void vulkan_gpu_memexport_ranges(s_gpu_backend *gpu, const s_gpu_fp_memexport_range *ranges, uint32_t count)
+{
+    if (gpu == 0 || gpu->ops != &k_ops)
+        return;
+    s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
+    self->next_ranged = count <= 64u ? 1u : 0u;
+    self->next_range_count = count <= 64u ? count : 0u;
+    for (uint32_t i = 0; i < self->next_range_count; i++)
+        self->next_range[i] = { ranges[i].base, ranges[i].end, ranges[i].write ? 1u : 0u };
+}
 
 void vulkan_gpu_translate_dynamic_state(const s_gpu_graphics_state *state, s_vulkan_dynamic_state *out)
 {
@@ -1188,6 +1419,7 @@ extern "C" uint32_t vulkan_gpu_gather_depth(s_gpu_backend *gpu, s_gpu_image *sou
     s_vulkan_backend *backend = vulkan_gpu_native_backend(gpu);
     if (backend == 0)
         return 0;
+    work(gpu);
     return vulkan_cmd_gather_depth(backend, vk_image(source), vk_image(destination), vulkan_gpu_native_buffer(parameters),
                                    offset, width, height);
 }
@@ -1250,6 +1482,7 @@ extern "C" gpu_result vulkan_gpu_backend_create(const s_gpu_backend_create_info 
     caps.shader_module_format = SHADER_PACK_MODULE_FORMAT_SPIRV;
     caps.pipeline_cache_file = gpu_backend_pipeline_cache_file(k_gpu_backend_vulkan);
     caps.frames_in_flight = self->vk->frame_count;
+    caps.upload_ring_bytes = self->vk->upload_ring_bytes;
     caps.uniform_offset_alignment = limits.minUniformBufferOffsetAlignment <= 0xffffffffu
                                         ? (uint32_t)limits.minUniformBufferOffsetAlignment : 0xffffffffu;
     caps.depth_stencil_format = gpu_format_from_vulkan(device.depth_format);
@@ -1266,6 +1499,7 @@ extern "C" gpu_result vulkan_gpu_backend_create(const s_gpu_backend_create_info 
     caps.sampler_mirror_clamp_to_edge = self->vk->sampler_mirror_clamp_to_edge;
     caps.pipeline_library = device.pipeline_library;
     caps.pipeline_library_fast_link = device.pipeline_library_fast_link;
+    caps.dynamic_draw_state = device.dynamic_draw_state;
     caps.max_stage_samplers = limits.maxPerStageDescriptorSamplers < limits.maxDescriptorSetSamplers
                                   ? limits.maxPerStageDescriptorSamplers : limits.maxDescriptorSetSamplers;
     caps.max_stage_sampled_images = limits.maxPerStageDescriptorSampledImages < limits.maxDescriptorSetSampledImages
