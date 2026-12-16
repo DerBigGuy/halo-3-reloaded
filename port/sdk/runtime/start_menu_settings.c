@@ -114,6 +114,9 @@ static const port_setting_descriptor k_network_rows[] = {
     { PORT_SETTING_LOBBY_FRIENDS, "Friends in Lobbies",
       "Lists your friends online under the players in a lobby, with what they are doing and an Invite.",
       { "0", "1" }, { "Off", "On" } },
+    { PORT_SETTING_CAMPAIGN_PREDICTED, "Campaign Netcode (Beta)",
+      "Predicted: in campaign co-op you host, each player's moves and shots happen at once, as in multiplayer. For testing. Every player needs a build with it, or the game stays Lockstep.",
+      { "0", "1" }, { "Lockstep (Original)", "Predicted" } },
     { PORT_SETTING_MODDED_MAPS, "Modded Maps",
       "Load unsigned maps from trusted sources. Disables Halo 3 Online and System Link until turned off and restarted.",
       { "0", "1" }, { "Off", "On" } },
@@ -162,7 +165,7 @@ static const port_settings_category k_categories[] = {
     { "Graphics", "Image quality, draw distance and split-screen detail.", k_graphics_rows, ROW_COUNT(k_graphics_rows), 0 },
     { "Gameplay / HUD", "Field of view, crosshair position, extended colors and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio", "Stereo or 5.1 speakers, the volume of music, dialogue, sound effects, menus and voice chat, the microphone and bot voice commands.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
-    { "Network", "System Link, port forwarding, lobby friends and modded maps.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
+    { "Network", "System Link, port forwarding, lobby friends, campaign netcode and modded maps.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
     { "Privacy", "Choose whether to share gameplay data for bot training.", k_privacy_rows, ROW_COUNT(k_privacy_rows), 0 },
     // Not in the Settings list: Game Controls' Keyboard & Mouse view (LB / RB, or Q / E, switch the views).
     { "Game Controls", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },

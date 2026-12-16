@@ -98,6 +98,10 @@ PORT_MS_ABI int port_lan_poll(unsigned int handle, int *readable, int *writable)
 PORT_MS_ABI unsigned int port_lan_activity(void);
 PORT_MS_ABI void port_lan_wait(unsigned int activity, unsigned int timeout_ms);
 PORT_MS_ABI unsigned int port_lan_milliseconds(void);
+// HALO3_NET_TRACE=1 (test only): a timestamped line in the log (include/networking/network_trace.h).
+PORT_MS_ABI int port_net_trace_enabled(void);
+PORT_MS_ABI void port_net_trace(const char *text);
+PORT_MS_ABI void port_net_note(const char *text); // one line in the log, always
 
 // ---- XNet (xnet.c) ----
 

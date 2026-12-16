@@ -1157,6 +1157,34 @@ static void trace_datagram(const char *what, int vdp, u16 source_port, u16 desti
     lan_log(&t);
 }
 
+// HALO3_NET_TRACE: test only. Timestamped lines from the simulation (inputs sent and received, updates simulated, the
+// joined player's playback and the host's run-ahead), on the clock every process on a PC shares, to measure the delay
+// from a player's input to its result across two copies of the game on one PC.
+PORT_MS_ABI int port_net_trace_enabled(void)
+{
+    static int mode; // 0 not read yet, 1 off, 2 on
+    if (mode == 0)
+        mode = env_flag("HALO3_NET_TRACE") ? 2 : 1;
+    return mode == 2;
+}
+
+PORT_MS_ABI void port_net_trace(const char *text)
+{
+    if (!port_net_trace_enabled())
+        return;
+    lan_text t = { { 0 }, 0 };
+    text_add(&t, "net ");
+    text_u64(&t, now_us());
+    text_add(&t, " ");
+    text_add(&t, text);
+    lan_log(&t);
+}
+
+PORT_MS_ABI void port_net_note(const char *text)
+{
+    lan_host_log(text); // not a lan_text: the game's network report lines are longer than one
+}
+
 static void peer_set_status(lan_peer *peer, u8 status)
 {
     static const char *const k_status[] = { "idle", "connecting", "connected", "lost" };

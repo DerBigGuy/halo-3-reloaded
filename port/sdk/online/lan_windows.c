@@ -175,11 +175,109 @@ void lan_host_close(lan_host_socket socket)
         g_host.closesocket((w_socket)socket);
 }
 
+// ---- test only: a far-away peer ----
+// HALO3_NET_TEST_DELAY_MS=<n> holds every outgoing datagram n milliseconds before it is sent, HALO3_NET_TEST_JITTER_MS=<n>
+// up to n more (in order, as a congested link delays a burst), and HALO3_NET_TEST_LOSS=<n> drops n in every 1000. Two
+// copies of the game on one PC, each with a delay of 50, play as two players 100 ms apart (a 100 ms ping). Off unless
+// set: nothing here runs in a player's game.
+PORT_HOST_IMPORT(void, Sleep, 4, (unsigned long milliseconds));
+
+#define DELAY_SLOTS 8192u
+#define DELAY_BYTES 1600u
+typedef struct delay_slot {
+    unsigned long long due_us;
+    w_socket socket;
+    w_sockaddr_in to;
+    unsigned int size;
+    unsigned char data[DELAY_BYTES];
+} delay_slot;
+static struct {
+    int mode; // 0 not read yet, 1 off, 2 on
+    unsigned long long delay_us, jitter_us, last_due_us;
+    unsigned int loss, random, head, tail;
+    delay_slot *slots;
+    void *lock;
+} g_delay;
+
+unsigned long long lan_host_microseconds(void);
+
+static unsigned long __stdcall delay_thread(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        host_AcquireSRWLockExclusive(&g_delay.lock);
+        unsigned long long now = lan_host_microseconds();
+        while (g_delay.head != g_delay.tail && g_delay.slots[g_delay.head % DELAY_SLOTS].due_us <= now) {
+            delay_slot *slot = &g_delay.slots[g_delay.head % DELAY_SLOTS];
+            g_host.sendto(slot->socket, (const char *)slot->data, (int)slot->size, 0, &slot->to, sizeof(slot->to));
+            g_delay.head++;
+        }
+        host_ReleaseSRWLockExclusive(&g_delay.lock);
+        host_Sleep(1);
+    }
+    return 0;
+}
+
+static unsigned int delay_number(const char *name)
+{
+    const char *v = getenv(name);
+    unsigned int n = 0;
+    for (; v != 0 && *v >= '0' && *v <= '9'; v++)
+        n = n * 10 + (unsigned int)(*v - '0');
+    return n;
+}
+
+// 1 when the datagram was taken (queued or dropped), 0 when it is to be sent now.
+static int delay_take(w_socket socket, const void *data, unsigned int size, const w_sockaddr_in *to)
+{
+    if (g_delay.mode == 0) {
+        g_delay.delay_us = delay_number("HALO3_NET_TEST_DELAY_MS") * 1000ull;
+        g_delay.jitter_us = delay_number("HALO3_NET_TEST_JITTER_MS") * 1000ull;
+        g_delay.loss = delay_number("HALO3_NET_TEST_LOSS");
+        g_delay.random = 0x9e3779b9u ^ (unsigned int)lan_host_microseconds();
+        g_delay.mode = 1;
+        if (g_delay.delay_us != 0 || g_delay.jitter_us != 0 || g_delay.loss != 0) {
+            g_delay.slots = (delay_slot *)host_VirtualAlloc(0, sizeof(delay_slot) * DELAY_SLOTS, 0x3000, 0x04);
+            if (g_delay.slots != 0 && host_CreateThread(0, 0, delay_thread, 0, 0, 0) != 0)
+                g_delay.mode = 2;
+        }
+    }
+    // (Not the PC's own loopback wake-up datagram, one byte long.)
+    if (g_delay.mode != 2 || size > DELAY_BYTES || size <= 1)
+        return 0;
+    host_AcquireSRWLockExclusive(&g_delay.lock);
+    g_delay.random = g_delay.random * 1664525u + 1013904223u;
+    int taken = 1;
+    if (g_delay.loss != 0 && (g_delay.random >> 8) % 1000u < g_delay.loss) {
+        // dropped
+    } else if (g_delay.tail - g_delay.head < DELAY_SLOTS) {
+        delay_slot *slot = &g_delay.slots[g_delay.tail % DELAY_SLOTS];
+        g_delay.random = g_delay.random * 1664525u + 1013904223u;
+        unsigned long long due = lan_host_microseconds() + g_delay.delay_us +
+            (g_delay.jitter_us ? (g_delay.random >> 8) % g_delay.jitter_us : 0);
+        if (due < g_delay.last_due_us)
+            due = g_delay.last_due_us;
+        g_delay.last_due_us = due;
+        slot->due_us = due;
+        slot->socket = socket;
+        slot->to = *to;
+        slot->size = size;
+        __builtin_memcpy(slot->data, data, size);
+        g_delay.tail++;
+    } else {
+        taken = 0;
+    }
+    host_ReleaseSRWLockExclusive(&g_delay.lock);
+    return taken;
+}
+
 int lan_host_send(lan_host_socket socket, const void *data, unsigned int size, unsigned int address,
     unsigned short port)
 {
     w_sockaddr_in to;
     socket_address(&to, address, port);
+    if (delay_take((w_socket)socket, data, size, &to))
+        return LAN_HOST_OK;
     int error;
     do {
         int sent = g_host.sendto((w_socket)socket, (const char *)data, (int)size, 0, &to, sizeof(to));

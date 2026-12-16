@@ -14,7 +14,7 @@ jobs:
       - name: Check player colours, Guide layout, controls and graphics exits
         shell: pwsh
         run: |
-          foreach ($test in 'extended_player_colors', 'player_color_wire', 'beta6_desktop') {
+          foreach ($test in 'extended_player_colors', 'player_color_wire', 'beta6_desktop', 'campaign_netcode', 'simulation_netstats') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Iinclude "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             & ".\$test.exe"

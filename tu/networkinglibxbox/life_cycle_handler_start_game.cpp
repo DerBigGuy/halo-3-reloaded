@@ -1,6 +1,14 @@
 // networkinglibxbox/life_cycle_handler_start_game.obj: from the records 0x3b5d90 0x3e0c90 0x3e0d80 0x3e0e28 0x3e0f18 0x3e1048 0x3e1140
 // @compiler xdk6130
 // @flags /TP /O2 /Oc
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_netcode_setting.h"
+#include "interface/gui_game_mode_types.h"
+#include "networking/session/network_game_simulation_protocol_types.h"
+#include "networking/network_time_access.h"
+#include "networking/network_trace.h"
+#include "networking/logic/network_life_cycle_session_helpers.h"
+#endif
 #include "game/game_types.h"
 #include "networking/session/network_game_countdown_delayed_reason_types.h"
 // @address 0x3cc1a8 ?set@c_peer_request_parameter@@QAA_NPBUs_peer_request@@@Z
@@ -154,11 +162,63 @@ bool c_generic_network_session_parameter<unsigned __int64>::set(const unsigned _
     }
     return result;
 }
+#if !defined(_XBOX) || defined(__clang__)
+// Reset on every start, including rematches.
+static unsigned long s_campaign_start_time;
+
+// Iron sends everyone back to the checkpoint when one player dies, which a predicted game does not do
+// (networking/simulation_campaign_state.h): a game with it stays lockstep.
+static bool campaign_iron_skull(const c_network_session_parameters::s_network_session_parameters_internal &parameters)
+{
+    const long *skulls = parameters.campaign_active_primary_skulls.get();
+    return skulls && (*skulls & 1) != 0;
+}
+
+const char *campaign_netcode_status_hint()
+{
+    c_network_session *session = 0;
+    if (!network_life_cycle_in_squad_session(&session) || !session->established())
+        return 0;
+    const auto &params = session->get_session_parameters()->m_parameters;
+    const e_gui_game_mode *mode = params.ui_game_mode.get();
+    if (!mode || *mode != _gui_game_mode_campaign)
+        return 0;
+    const e_network_game_simulation_protocol *protocol = params.simulation_protocol.get();
+    if (params.session_mode.get() == _network_session_mode_in_game && protocol) {
+        if (*protocol == _network_game_simulation_protocol_distributed)
+            return "Active game: Predicted. This setting applies the next time you host.";
+        if (*protocol == _network_game_simulation_protocol_synchronous)
+            return "Active game: Lockstep (Original). This setting applies the next time you host.";
+        return 0;
+    }
+    if (!session->is_host())
+        return "The host chooses the netcode for this lobby. Your setting applies when you host.";
+    if (!campaign_netcode_setting_predicted())
+        return "This lobby will use Lockstep (Original). Select Predicted for immediate local movement.";
+    if (campaign_iron_skull(params))
+        return "This lobby will use Lockstep (Original): the Iron skull needs checkpoint reloads.";
+    if (campaign_missing_support(&session->m_session_membership))
+        return "Waiting for players to confirm Predicted support. If any remain unconfirmed at launch, the game will use Lockstep.";
+    return "Predicted is ready. All players in this lobby support it.";
+}
+#endif
 void c_life_cycle_state_handler_start_game::update()
 {
     c_network_session *session = m_manager->m_active_squad_session;
     bool ready = true;
     ready = ready && session->is_host();
+#if !defined(_XBOX) || defined(__clang__)
+    if (ready) {
+        const auto &params = session->get_session_parameters()->m_parameters;
+        const e_gui_game_mode *mode = params.ui_game_mode.get();
+        const e_network_game_simulation_protocol *protocol = params.simulation_protocol.get();
+        // Keep pumping the lobby while waiting. Do not generate participants or a seed until ready.
+        if (mode && *mode == _gui_game_mode_campaign && protocol && *protocol != _network_game_simulation_protocol_local &&
+            campaign_wait_for_support(campaign_netcode_setting_predicted(), campaign_missing_support(&session->m_session_membership),
+                network_time_get() - s_campaign_start_time))
+            return;
+    }
+#endif
     ready = ready && setup_initial_participants(session);
     ready = ready && c_life_cycle_state_handler_start_game::check_host(session, m_allow_delegation, &m_require_random_delegation, &m_attempted_delegation);
     if (ready)
@@ -195,6 +255,9 @@ void c_life_cycle_state_handler_start_game::enter(c_life_cycle_state_handler *pr
 {
     c_network_session *session = m_manager->m_active_squad_session;
     c_life_cycle_state_handler::enter(previous, 0, 0);
+#if !defined(_XBOX) || defined(__clang__)
+    s_campaign_start_time = network_time_get();
+#endif
     c_network_session_parameters::s_network_session_parameters_internal *parameters = life_cycle_handler_start_game_parameters(session);
     m_attempted_delegation = false;
     m_allow_delegation = true;
@@ -207,6 +270,39 @@ void c_life_cycle_state_handler_start_game::enter(c_life_cycle_state_handler *pr
     network_group_session_set_disable_host_election(0);
     life_cycle_handler_start_game_set_join_queue_mode(_network_join_open_to_join_squad);
 }
+#if !defined(_XBOX) || defined(__clang__)
+// The Campaign Netcode setting (networking/campaign_netcode_setting.h): a campaign co-op game this machine hosts is
+// distributed when the setting is on and every peer's build can play it; synchronous, as retail has it, otherwise.
+// Recomputed on each start: the lobby keeps its parameters from one game to the next.
+static void life_cycle_handler_start_game_choose_campaign_netcode(c_network_session *session,
+    c_network_session_parameters::s_network_session_parameters_internal *parameters, const e_gui_game_mode *game_mode)
+{
+    if (!game_mode || *game_mode != _gui_game_mode_campaign)
+        return;
+    const e_network_game_simulation_protocol *current = parameters->simulation_protocol.get();
+    if (!current || *current == _network_game_simulation_protocol_local)
+        return;
+    const bool iron = campaign_iron_skull(*parameters);
+    const bool requested = campaign_netcode_setting_predicted() && !iron;
+    const unsigned long missing = requested ? campaign_missing_support(life_cycle_handler_start_game_membership(session)) : 0;
+    const e_network_game_simulation_protocol before = *current;
+    const e_network_game_simulation_protocol protocol = campaign_simulation_protocol(requested, missing);
+    bool applied = true;
+    if (protocol != before)
+        // (the campaign-difficulty setter is the one instantiated for these enum parameters, as in
+        // life_cycle_handler_matchmaking_start.cpp)
+        applied = ((c_generic_network_session_parameter<e_campaign_difficulty_level> *)&parameters->simulation_protocol)
+            ->set((const e_campaign_difficulty_level *)&protocol);
+    char text[192];
+    const e_network_game_simulation_protocol *after = parameters->simulation_protocol.get();
+    csnzprintf(text, sizeof(text), "campaign netcode selection: requested=%s protocol=%d->%d missing-peer-mask=0x%lx reason=%s",
+        requested ? "predicted" : "original", (int)before, after ? (int)*after : -1, missing,
+        !applied || !after || *after != protocol ? "protocol change failed" :
+        missing ? "remote support unconfirmed" : requested ? "supported" : iron ? "iron skull" : "host setting");
+    port_net_note(text);
+}
+#endif
+
 void c_life_cycle_state_handler_start_game::set_unique_game_parameters()
 {
     c_network_session *session = m_manager->m_active_squad_session;
@@ -244,6 +340,9 @@ void c_life_cycle_state_handler_start_game::set_unique_game_parameters()
             parameters->language.set(&parameter_value.language);
             parameter_value.determinism_version = network_session_membership_get_common_determinism_version(life_cycle_handler_start_game_membership(session));
             parameters->determinism_version.set(&parameter_value.determinism_version);
+#if !defined(_XBOX) || defined(__clang__)
+            life_cycle_handler_start_game_choose_campaign_netcode(session, parameters, game_mode);
+#endif
         }
         bool search = false;
         parameters->end_game.set(&search);

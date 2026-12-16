@@ -13,6 +13,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include "interface/user_interface_memory.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "interface/user_interface_session.h"
 #include "networking/logic/network_session_interface.h"
 #include "text/unicode.h"
@@ -389,6 +392,13 @@ bool c_start_menu_game_campaign::handle_list_item_chosen(const c_controller_inpu
         long choice = -1;
         if (data->get_string_id_value(item->get_element_handle(), _start_menu_string_name, &choice))
         {
+#if !defined(_XBOX) || defined(__clang__)
+            // A predicted campaign game (networking/campaign_netcode_setting.h) can't restart or reload its map in
+            // place: the replicated objects would outlive it. Its players leave and start another instead.
+            if ((choice == _start_menu_string_restart_level || choice == _start_menu_string_revert_to_last_save) &&
+                simulation_campaign_state_active())
+                choice = _start_menu_string_leave_game;
+#endif
             switch (choice)
             {
             case _start_menu_string_restart_level:

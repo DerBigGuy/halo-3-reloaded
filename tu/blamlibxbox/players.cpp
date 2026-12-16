@@ -1,5 +1,8 @@
 // blamlibxbox/players.obj: from the records 0x8b370 0x8b418 0x98870 0x993f0 0xa06a0 0xa06d0 0xa0738 0xa08c0 0xa0a58 0xa1970 0xa33d8 0xa3830 0xa70c0 0xa7970 0xa79f8 0xa8208 0xa82b8 0xa8458 0xa86b0 0xd5478 0xd5bc8 0xf68c0 0xfc278 0x111498 0x117850 0x117ff8 0x131c80 0x1d7568 0x1d7578 0x1d7628 0x1d7670 0x1d7760 0x1d77c8 0x1d7868 0x1d7ae0 0x1d7c38 0x1d7cc0 0x1d7fd8 0x1d8130 0x1d8198 0x1d82b8 0x1d87d8 0x1d8af0 0x1d8bc0 0x1d8e38 0x1d91d0 0x1d9370 0x1d9478 0x1d9960 0x1d9aa0 0x1d9b70 0x1d9bd8 0x1d9c98 0x1d9df8 0x1d9ec8 0x1da0b8 0x1da3e0 0x1da4a0 0x1da9a0 0x1dab48 0x1dabd0 0x1dad90 0x1dae10 0x1db0e0 0x1dc288 0x1dc410 0x1dc448 0x1dc610 0x1dc728 0x1dc878 0x1dcd40 0x1dd280 0x1dd388 0x1dd460 0x1dd5e0 0x1dd7d8 0x1dd8d8 0x1dd9d0 0x1ddbd8 0x1ddd78 0x1dddf8 0x1de068 0x1de180 0x1de270 0x1de3a0 0x1de918 0x1dead0 0x1debe8 0x1dee60 0x1def00 0x1df078 0x1df158 0x1df410 0x1df5d8 0x1df760 0x1df898 0x1dfaf0 0x1e0460 0x1e0650 0x1e0738 0x1e0818 0x1e08b8 0x1e0958 0x1e0978 0x1e0a18 0x1e0a30 0x1f71c8 0x1f71d8 0x1f7290 0x1f7370 0x1f7410 0x1f7478 0x1f74f0 0x1f7568 0x1f7648 0x1f7700 0x1f7750 0x1f7890 0x1f7930 0x1f7948 0x201440 0x282418 0x2824a0 0x2e11e0 0x380c30 0x380da8 0x3811e8 0x381688 0x381788 0x491908 0x50ab20
 // @flags /TP /O2 /Oc
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "game/extended_player_colors.h"
 #include "networking/network_utilities.h"
 #include "game/player_control_types.h"
@@ -519,9 +522,23 @@ void player_force_spawn(long player_index)
     player->respawn_seconds = 0;
     ::simulation_action_game_engine_player_update((short)player_index, 0x800);
 }
+#if !defined(_XBOX) || defined(__clang__)
+// Where a predicted campaign's players were standing, on its host: see players_predicted_campaign_respawn below.
+struct s_predicted_campaign_place
+{
+    bool valid;
+    real_point3d position;
+    real_vector3d facing;
+};
+static s_predicted_campaign_place s_predicted_campaign_last_place, s_predicted_campaign_checkpoint_place;
+#endif
 // @address 0xb8490 ?players_update_for_checkpoint@@YAXXZ
 void players_update_for_checkpoint(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (s_predicted_campaign_last_place.valid)
+        s_predicted_campaign_checkpoint_place = s_predicted_campaign_last_place;
+#endif
     c_player_in_game_iterator iterator;
     iterator.m_iterator.m_iterator.absolute_index = NONE;
     iterator.m_iterator.m_iterator.index = NONE;
@@ -3090,6 +3107,12 @@ extern "C" void player_handle_death(long player_index)
     const c_game_variant *variant = 0;
     if (options->game_mode == 2)
         variant = &options->game_variant;
+#if !defined(_XBOX) || defined(__clang__)
+    // A predicted campaign game (networking/campaign_netcode_setting.h) has no multiplayer variant,
+    // and its respawns are the authority's (campaign co-op respawn).
+    if (variant == 0)
+        return;
+#endif
     player->respawn_seconds = variant->respawn_time_seconds;
 }
 // @address 0x121360 players_handle_object_deletion
@@ -5014,7 +5037,11 @@ void players_update_before_game(const simulation_update *update)
             if (TEST_BIT(unit->unit.unit_flags, 0)) {
                 if (TEST_BIT(action->action_flags, 12) && (cinematic_can_skip() || players_update_bink_playing())) {
                     s_cinematic_globals_definition *cinematic_globals = (s_cinematic_globals_definition *)::cinematic_globals;
-                    if (!cinematic_globals->skip) {
+                    if (!cinematic_globals->skip
+#if !defined(_XBOX) || defined(__clang__)
+                        && !simulation_campaign_state_active()
+#endif
+                        ) {
                         cinematic_globals->skip = true;
                         cinematic_globals->start_time = game_time_globals->time;
                         cinematic_globals->skip_end_time = game_time_globals->time + 10;
@@ -5192,6 +5219,10 @@ void players_update_after_game(const struct simulation_update *)
             long parent_index = object_get_topmost_parent(player->unit_index);
             if ((bool)((object_get(parent_index)->flags >> 18) & 1))
                 no_flag = false;
+#if !defined(_XBOX) || defined(__clang__)
+            if (simulation_campaign_state_follows_host_zone_set())
+                no_flag = false;
+#endif
             if (!players_is_zone_transition_active() && no_flag) {
                 long new_transition_index = NONE;
                 long new_destination_index = NONE;
@@ -7355,6 +7386,79 @@ extern "C" void player_update_coop_respawn(long player_index)
     } else if (game_globals->options.game_mode == 1 && players_joined_in_progress_and_waiting_to_respawn())
         players_coop_globals_get()->respawn_failure = 10;
 }
+#if !defined(_XBOX) || defined(__clang__)
+// A predicted campaign game's host (networking/simulation_campaign_state.h). Retail loads the last checkpoint when
+// every player is dead. Here the host's world goes on, and the players come back where one of them stood at that
+// checkpoint, or where one last stood when the checkpoint's part of the map is no longer loaded.
+void players_predicted_campaign_initialize_for_new_map()
+{
+    s_predicted_campaign_last_place.valid = false;
+    s_predicted_campaign_checkpoint_place.valid = false;
+}
+
+static bool players_predicted_campaign_place_loaded(const s_predicted_campaign_place *place)
+{
+    if (!place->valid)
+        return false;
+    s_location location;
+    scenario_location_from_point(&location, &place->position);
+    return scenario_cluster_reference_valid(&location.cluster_reference);
+}
+
+void players_predicted_campaign_update()
+{
+    if (!simulation_campaign_state_active() || players_coop_cinematic_in_progress())
+        return;
+    c_player_data_iterator<player_datum> iterator;
+    iterator.begin(player_data);
+    while (iterator.next()) {
+        const long unit_index = iterator.get_datum()->unit_index;
+        if (unit_index == NONE)
+            continue;
+        const object_datum *unit = object_get(unit_index);
+        if (unit->parent_object_index != NONE || object_get_type(unit_index) != _object_type_biped ||
+            motor_system_in_airborne_state(unit_index))
+            continue;
+        object_get_origin(unit_index, &s_predicted_campaign_last_place.position);
+        s_predicted_campaign_last_place.facing = unit->forward;
+        s_predicted_campaign_last_place.valid = true;
+        return;
+    }
+}
+
+void players_predicted_campaign_respawn()
+{
+    const s_predicted_campaign_place *place =
+        players_predicted_campaign_place_loaded(&s_predicted_campaign_checkpoint_place) ? &s_predicted_campaign_checkpoint_place :
+        players_predicted_campaign_place_loaded(&s_predicted_campaign_last_place) ? &s_predicted_campaign_last_place : 0;
+    long first_unit_index = NONE;
+    c_player_data_iterator<player_datum> iterator;
+    iterator.begin(player_data);
+    while (iterator.next()) {
+        player_datum *player = iterator.get_datum();
+        const long player_index = iterator.iterator.index;
+        if (TEST_BIT(player->flags, 1) || !TEST_BIT(player->flags, 0) || player->unit_index != NONE)
+            continue;
+        if (first_unit_index != NONE) {
+            // The others join the first as a co-op respawn does, without its wait for a safe moment.
+            player->coop_respawn_delay_ticks = 0;
+            player->coop_respawn_pending = true;
+            player->coop_respawn_initial = true;
+            continue;
+        }
+        if (!player_spawn(player_index, place ? &place->position : 0, 0))
+            continue;
+        first_unit_index = player->unit_index;
+        if (place) {
+            player_move_unit_to_position(player_index, NONE, true, &place->position);
+            player_set_facing(player_index, &place->facing);
+        }
+        player->coop_respawn_delay_ticks = 0;
+        player->coop_respawn_pending = false;
+        player->flags |= 0x800;
+    }
+}
+#endif
 
 t_player_data_allocation g_player_data_allocator;
 t_players_globals_allocation g_players_globals_allocator;

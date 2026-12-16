@@ -1,5 +1,8 @@
 // ailibxbox/ai_atom_scripting.obj: from the records 0x512328 0x5123b8 0x512530 0x512650 0x512710 0x5127e8 0x512878 0x5129a0 0x512a70 0x512ba8 0x512ce0 0x512e60 0x512ee0 0x512f58 0x513008 0x513080 0x513100 0x513170 0x5131f0 0x513290 0x513330 0x513430 0x513508 0x5135b8 0x513820 0x513890 0x513968 0x513a30
 // @flags /TP /O2
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "units/action_request.h"
 #include "math/matrix_math_types.h"
 #include "game/game_time_types.h"
@@ -811,6 +814,9 @@ float ai_scripting_play_sound_internal(
         float playing_time = 0.0f;
         scripted_sound_new_internal(sound_index, actor->unit_index, sound_scale,
             k_scripted_sound_default_decibels, k_scripted_sound_default_decibels, playback_label, &playing_time);
+#if !defined(_XBOX) || defined(__clang__)
+        simulation_campaign_state_record_line(actor->unit_index, sound_index, playback_label, sound_scale);
+#endif
         duration = playing_time * duration_scale;
     }
     long ticks = (long)((float)tls_game_time_globals()->ticks_per_second * duration + 0.5f);

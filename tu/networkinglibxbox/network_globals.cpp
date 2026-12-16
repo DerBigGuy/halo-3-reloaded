@@ -2,6 +2,9 @@
 // networkinglibxbox/network_globals.obj: from the records 0x8efe8 0x8f2b8 0x8f578 0x94ac8 0x122e40 0x3a3cb8 0x3a46e8 0x3a4b10 0x3a4b38
 // @flags /TP /O2 /J /Oc
 #include <xtl.h>
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "networking/logic/logic_qos_reply_manager.h"
 #include "networking/session_tracker_globals_types.h"
 #include "networking/logic/logic_session_tracker.h"
@@ -914,8 +917,15 @@ void network_initialize()
             network_globals_register_message(message_types, static_cast<e_network_message_type>(43), "game-results", 0, 0x63e0,
                 0x63e0, reinterpret_cast<void (*)(c_bitstream *, long, const void *)>(network_message_synchronous_encode_game_results),
                     network_message_synchronous_decode_game_results, 0, 0);
+#if !defined(_XBOX) || defined(__clang__)
+            // Up to a predicted campaign's script commands (simulation_campaign_state.h); retail's 8-byte message is unchanged.
+            network_globals_register_message(message_types, static_cast<e_network_message_type>(45), "test", 0, 8,
+                k_simulation_campaign_state_message_size_max,
+                network_message_test_encode, c_network_message_test::decode, 0, 0);
+#else
             network_globals_register_message(message_types, static_cast<e_network_message_type>(45), "test", 0, 8, 8,
                 network_message_test_encode, c_network_message_test::decode, 0, 0);
+#endif
             success = success && network_globals_initialize_gateway(gateway, link, message_types);
             success = success && network_globals_initialize_handler(handler, link, message_types, gateway);
 #if defined(_XBOX) && !defined(__clang__)

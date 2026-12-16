@@ -166,6 +166,9 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_network, "lobby_friends", "HALO3_LOBBY_FRIENDS", k_kind_flag, 1, 0, 0, 0, "0",
       "the lobbies list your friends online under the players, with what they are doing and an Invite: 1 on, 0 off" },
+    { k_section_network, "campaign_predicted", "HALO3_CAMPAIGN_PREDICTED", k_kind_flag, 1, 0, 0, 0, "0",
+      "beta, for testing: campaign co-op games this PC hosts run each player's own moves at once (the multiplayer netcode)\n"
+      "instead of in lockstep, when every player has a build that supports it: 1 on, 0 off" },
     { k_section_network, "modded_maps", "HALO3_MODDED_MAPS", k_kind_flag, 0, 0, 0, 0, "0",
       "allow unsigned maps offline and disable Halo 3 Online and System Link for this launch" },
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
@@ -239,6 +242,7 @@ static int exported(int setting)
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
            setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS &&
+           setting != PORT_SETTING_CAMPAIGN_PREDICTED &&
            setting != PORT_SETTING_MODDED_MAPS;
 }
 
@@ -1584,6 +1588,8 @@ PORT_MS_ABI int port_config_centered_crosshair(void)
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }
 
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
+// Read when a game starts and by its Settings row: no cache needed.
+PORT_MS_ABI int port_config_campaign_predicted(void) { return flag_now(PORT_SETTING_CAMPAIGN_PREDICTED, 0) > 0; }
 PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
 PORT_MS_ABI int port_config_guide_shortcut(void) { return flag_now(PORT_SETTING_GUIDE_SHORTCUT, 0); }
 PORT_MS_ABI int port_config_bot_voice_feedback(void) { return flag_now(PORT_SETTING_BOT_VOICE_FEEDBACK, 0); }

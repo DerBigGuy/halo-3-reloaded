@@ -3,6 +3,7 @@
 #if !defined(_XBOX) || defined(__clang__)
 #include "input/input_abstraction_keyboard.h" // (port_input_mouse_aiming, the keyboard's game actions)
 #endif
+#include "networking/simulation_netstats.h"
 #include "memory/data_inline.h"
 #include "game/player_control_deterministic_globals.h"
 #include "game/player_control_globals.h"
@@ -843,7 +844,12 @@ static __forceinline long player_index_from_user_index_inline(long user_index)
 static __forceinline void player_control_simulation_process_input(unsigned long mask, const player_action *actions, unsigned long flags)
 {
     if (!g_simulation_globals.aborted && g_simulation_globals.world->exists())
+    {
+#if !defined(_XBOX) || defined(__clang__)
+        if (mask) simulation_netstats_input_submit();
+#endif
         g_simulation_globals.world->process_input(mask, actions, flags);
+    }
 }
 static __forceinline void player_control_main_time_mark_input_collection_time()
 {

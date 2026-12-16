@@ -34,6 +34,9 @@
 #include "cache/restricted_memory_registration.h"
 #include "main/main_flag_state.h"
 #include "main/main_runtime_globals.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 
 __declspec(thread) s_game_save_globals *g_game_save_globals;
 
@@ -272,6 +275,9 @@ void game_save_update(void)
         }
         main_save_map();
         chud_messaging_special_save(true);
+#if !defined(_XBOX) || defined(__clang__)
+        simulation_campaign_state_record_checkpoint();
+#endif
         g_game_save_globals->last_save_time = game_time_get();
     }
     else if (cancel)

@@ -657,6 +657,11 @@ extern "C" bool life_cycle_in_game_initialize_options_from_session(c_network_ses
                 }
             }
             options.record_saved_film = saved_film_can_record(&options);
+#if !defined(_XBOX) || defined(__clang__)
+            // A predicted campaign's scripts run on its host only: Theater could not play the film back.
+            if (options.game_mode == 1 && protocol >= 4)
+                options.record_saved_film = false;
+#endif
             options.machine_options = *machines;
             memcpy(options.players, players, sizeof(options.players));
             options.machine_options.local_machine_exists = true;

@@ -98,6 +98,8 @@
 #include "cseries/cseries.h"
 #include "game/game_simulation_predicates.h"
 #if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#include "networking/simulation_netstats.h"
 extern "C" void port_write_error(const char *text);
 #endif
 class c_async_double_buffer;
@@ -378,6 +380,11 @@ static __forceinline bool simulation_dispose_main_game_reset_in_progress()
 // @address 0x3b5430 ?simulation_dispose_from_old_map@@YAXXZ
 void simulation_dispose_from_old_map()
 {
+#if !defined(_XBOX) || defined(__clang__)
+    simulation_netstats_game_over();
+    if (!simulation_dispose_main_game_reset_in_progress())
+        simulation_campaign_state_dispose_from_old_map();
+#endif
     c_voice_observer *voice = &g_voice_observer;
     for (long i = 0; i < 16; ++i)
         voice->m_player_push_to_talk_sound_index[i] = -1;
@@ -574,6 +581,9 @@ static __forceinline void simulation_gamestate_entities_initialize_for_new_map()
 // @address 0x3b52d8 ?simulation_initialize_for_new_map@@YAXXZ
 void simulation_initialize_for_new_map(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    simulation_campaign_state_initialize_for_new_map(simulation_dispose_main_game_reset_in_progress());
+#endif
     if (!simulation_dispose_main_game_reset_in_progress()) {
         c_simulation_distributed_world *distributed_world = 0;
         simulation_gamestate_entities_initialize_for_new_map();
@@ -1369,6 +1379,10 @@ void simulation_update(void)
   }
   g_simulation_globals.in_online_networked_session = g_simulation_globals.initialized
       && ((c_simulation_watcher *)g_simulation_globals.watcher)->in_online_networked_session();
+#if !defined(_XBOX) || defined(__clang__)
+  simulation_campaign_state_update();
+  simulation_netstats_update();
+#endif
 }
 
 // @address 0xb6610 ?simulation_apply_before_game@@YAXPBUsimulation_update@@@Z

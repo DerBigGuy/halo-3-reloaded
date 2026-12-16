@@ -70,6 +70,10 @@
 #include "cache/cache_file_tag_resource_runtime_interface.h"
 #include "saved_games/game_state_procs.h"
 #include "networking/network_memory.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_netcode_setting.h"
+#include "networking/network_trace.h"
+#endif
 #include "interface/user_interface_memory.h"
 #include "cseries/async.h"
 #include "networking/online/online_files.h"
@@ -251,6 +255,16 @@ void main_game_set_map_memory_stage(long state)
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// A predicted campaign game (networking/campaign_netcode_setting.h) runs on the distributed
+// simulation: its map memory has the distributed world a campaign game's leaves out (network_memory_shared_initialize).
+static bool g_map_memory_distributed_campaign;
+bool main_game_map_memory_distributed_campaign()
+{
+    return g_map_memory_distributed_campaign;
+}
+#endif
+
 void main_game_configure_map_memory(const game_options *options)
 {
     long stage = 0;
@@ -280,7 +294,17 @@ void main_game_configure_map_memory(const game_options *options)
                 stage = 6;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    const bool distributed_campaign = stage == 4 && options &&
+        (options->simulation_type == 4 || options->simulation_type == 5);
+    const bool reconfigure = main_game_globals.state > 0 && distributed_campaign != g_map_memory_distributed_campaign;
+    g_map_memory_distributed_campaign = distributed_campaign;
+    if (stage == 4 && options && options->simulation_type >= 2)
+        port_net_note(distributed_campaign ? "campaign netcode: predicted" : "campaign netcode: lockstep");
+    if (main_game_globals.state != stage || reconfigure)
+#else
     if (main_game_globals.state != stage)
+#endif
     {
         if (main_game_globals.state > 0)
         {

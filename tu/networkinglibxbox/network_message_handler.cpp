@@ -26,6 +26,9 @@
 #include "networking/messages/network_messages_simulation.h"
 #ifdef HALO3_64BIT
 #include "networking/messages/network_messages_simulation_synchronous.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #endif
 #include "networking/transport/transport_security_types.h"
 #include "networking/network_utilities.h"
@@ -936,6 +939,10 @@ void c_network_message_handler::handle_channel_message(
         return;
     }
     case _network_message_type_test:
+#if !defined(_XBOX) || defined(__clang__)
+        if (network_channel->get_state() == _network_channel_state_connected)
+            simulation_campaign_state_receive(network_channel, message_storage_size, &g_network_message_decode_buffer);
+#endif
         break;
     default:
         return;

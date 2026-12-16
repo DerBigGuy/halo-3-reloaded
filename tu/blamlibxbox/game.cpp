@@ -4,6 +4,8 @@
 // @address 0x970410 g_saved_film_timer_globals
 #include "cache/restricted_memory.h"
 #include "rasterizer/rasterizer_hue_saturation.h"
+#include "networking/simulation_netstats.h"
+#include "networking/simulation_campaign_state.h"
 #include "simulation/simulation_watcher_types.h"
 #include "render/water_interaction_tls.h"
 // @flags /TP /O2
@@ -1764,6 +1766,9 @@ void game_loss_update()
             players_death_status_calculate((unsigned char *)&players_dead, (unsigned char *)&players_alive);
         else
             players_death_status_calculate((unsigned char *)&players_alive, (unsigned char *)&players_dead);
+#if !defined(_XBOX) || defined(__clang__)
+        players_predicted_campaign_update();
+#endif
         game_lost(players_dead);
         if (game_globals->lost)
         {
@@ -1771,6 +1776,13 @@ void game_loss_update()
                 game_globals->revert_ticks--;
             if (game_globals->revert_ticks == 0)
             {
+#if !defined(_XBOX) || defined(__clang__)
+                if (simulation_campaign_state_active())
+                {
+                    players_predicted_campaign_respawn();
+                    return;
+                }
+#endif
                 if (!game_survival_reset_inline())
                     game_main_revert_map();
                 else
@@ -2117,6 +2129,10 @@ static __forceinline s_campaign_metagame_player_globals *game_won_slot_globals_g
 // @address 0x1c8f70 ?game_won@@YAXXZ
 void game_won(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // A predicted campaign host's win (its script's) reaches its clients.
+    simulation_campaign_state_record_global_event(2);
+#endif
     if (simulation_starting_up())
     {
         long game_mode = game_globals->options.game_mode;
@@ -2240,7 +2256,13 @@ void game_tick()
             players_update_before_game(&update);
             refresh_listener(false);
             game_tick_pulse_random_seed_deterministic(&update);
+#if !defined(_XBOX) || defined(__clang__)
+            simulation_netstats_phase(_net_ai);
+#endif
             ai_update();
+#if !defined(_XBOX) || defined(__clang__)
+            simulation_netstats_phase(_net_ticks);
+#endif
             recorded_animations_update();
             game_engine_update();
             game_results_update();
@@ -2255,6 +2277,9 @@ void game_tick()
             *g_screenshot_hue_saturation = g_render_postprocess_color_tweaking;
             game_pvs_update();
             game_time_update_water_ripples();
+#if !defined(_XBOX) || defined(__clang__)
+            simulation_netstats_phase(_net_objects);
+#endif
             object_activation_regions_update();
             objects_update();
             objects_flush_tracked_accelerations();
@@ -2264,6 +2289,9 @@ void game_tick()
             objects_move();
             objects_post_update();
             havok_entity_post_update();
+#if !defined(_XBOX) || defined(__clang__)
+            simulation_netstats_phase(_net_ticks);
+#endif
             breakable_surfaces_update();
             effects_update();
             lights_update();

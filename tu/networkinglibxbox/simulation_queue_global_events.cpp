@@ -1,4 +1,8 @@
 // networkinglibxbox/simulation_queue_global_events.obj: from the records 0x3af2c0 0x3af420 0x3af6a8 0x3af800 0x3af9a8 0x3afb60 0x3afcc0 0x3afe30 0x3b01d0 0x3b0658 0x3b07d0
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/network_trace.h"
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "simulation/simulation_queue_global_events_services.h"
 #include "simulation/simulation_queue_player_event_data_types.h"
 #include "memory/tls_globals.h"
@@ -91,6 +95,10 @@ extern "C" void simulation_queue_game_global_event_apply(const s_simulation_queu
     bitstream_construct(&packet, (unsigned char *)element->data, element->data_size);
     packet.begin_reading();
     unsigned long event_type = packet.read_integer("game-global-event-type", 4);
+#if !defined(_XBOX) || defined(__clang__)
+    if (!packet.error_occurred() && event_type == 5)
+        simulation_campaign_state_record_global_event((long)event_type);
+#endif
     if (!packet.error_occurred())
     {
         switch (event_type)
@@ -137,6 +145,27 @@ extern "C" void simulation_queue_game_global_event_apply(const s_simulation_queu
         }
     }
 }
+#if !defined(_XBOX) || defined(__clang__)
+// A predicted campaign client (simulation_campaign_state.cpp): the host's events that end the game, which its
+// simulation queue applies only on the host, as apply above has them.
+void simulation_queue_game_global_event_apply_from_host(long event_type)
+{
+    NETWORK_TRACE("G host event=%ld", event_type);
+    switch (event_type)
+    {
+    case 2:
+        game_won();
+        break;
+    case 5:
+        if (!simulation_globals_get()->shutdown_requested)
+        {
+            simulation_globals_get()->shutdown_requested = true;
+            main_globals.shutdown_requested = true;
+        }
+        break;
+    }
+}
+#endif
 // @address 0x3c5ab8 simulation_queue_game_simulation_insert
 void simulation_queue_game_simulation_insert(void)
 {

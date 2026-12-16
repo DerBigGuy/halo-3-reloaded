@@ -222,6 +222,9 @@
 #include "objects/object_node_matrices_inline.h"
 #include "objects/object_region_information_inline.h"
 #include "objects/object_ai_properties.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 // @address 0x12020c0 g_cinematic_light_globals
 // @address 0x1202070 g_havok_memory_task_data
 // @address 0x815390 g_object_marker_globals
@@ -1627,6 +1630,10 @@ extern "C" {
 }
 void object_delete(long object_index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (simulation_campaign_state_applying() && simulation_campaign_state_protects_object(object_index))
+        return;
+#endif
     s_object_header *header = object_header_get(object_index);
     object_datum *object = header->datum;
     if (!object_is_hidden(object_index) && object_is_connected_to_map(object_index))

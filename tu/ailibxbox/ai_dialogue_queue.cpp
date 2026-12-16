@@ -1,6 +1,9 @@
 // ailibxbox/ai_dialogue_queue.obj: from the records 0xd2ff0 0x5233b0 0x523550 0x5238d8 0x523a68 0x523ce8 0x523d68 0x523dd8 0x524070 0x524288 0x524338 0x524418
 // @compiler xdk6130
 // @flags /TP /O2 /Oc
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_campaign_state.h"
+#endif
 #include "ai/ai_dialogue_queue_data.h"
 #include "ai/unit_dialogue_types.h"
 #include "ai/ai_dialogue_globals.h"
@@ -361,6 +364,9 @@ void ai_dialogue_queue_update(void)
                             memcpy(&item.information, &record->information, sizeof(item.information));
                             memcpy(&item.permutation, &record->permutation, sizeof(item.permutation));
                             ::unit_speak(record->unit_index, (unit_speech_item *)&item);
+#if !defined(_XBOX) || defined(__clang__)
+                            simulation_campaign_state_send_speech(record->unit_index, &item);
+#endif
                             record->spoken = true;
                         }
                     } else {

@@ -69,6 +69,11 @@ extern "C" {
 #include "hs/object_list_inlines.h"
 #include "objects/object_header_access.h"
 #include "cseries/pointer_utilities.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/player_data.h"
+#include "game/player_types.h"
+#include "networking/simulation_campaign_state.h"
+#endif
 
 namespace {
 template<typename datum_type>
@@ -448,6 +453,11 @@ void hs_thread_main(long thread_index)
             hs_runtime_main_frame_get(thread)->size = 0;
             thread->flags &= ~1;
             if (!(expression->flags & 2)) {
+#if !defined(_XBOX) || defined(__clang__)
+                // (a function with arguments is recorded when they are known, hs_arguments_evaluate)
+                if (hs_function_table[expression->constant_type]->formal_parameter_count == 0)
+                    simulation_campaign_state_record_call(expression->constant_type, 0, 0);
+#endif
                 hs_function_table[expression->constant_type]->evaluate(expression->constant_type, thread_index, initialize);
             } else {
                 hs_script_evaluate(expression->constant_type, thread_index, initialize);
@@ -555,6 +565,11 @@ void hs_evaluate_equality(short function_index, long thread_index, bool initiali
 // @address 0xbb680 ?hs_return@@YAXJJ@Z
 void hs_return(long thread_index, long value)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // A predicted campaign client makes the host's call: no script waits for what it returns.
+    if (simulation_campaign_state_applying())
+        return;
+#endif
     hs_thread *thread = hs_runtime_script_thread_get(thread_index);
     hs_stack_frame *frame = hs_runtime_script_frame(thread, thread->stack_offset);
     hs_syntax_node *expression = hs_runtime_syntax_get(frame->expression_index);
@@ -735,9 +750,40 @@ static __forceinline void hs_runtime_update_setup_script_context(long thread_ind
         }
     }
 }
+#if !defined(_XBOX) || defined(__clang__)
+// PC, a predicted campaign game (networking/campaign_netcode_setting.h): a campaign game spawns its players on the
+// first tick, before any script runs, and a map's start-up script looks for them once. The distributed simulation
+// activates a player only when its machine's connection is up, a few ticks in, so the authority holds its scripts until
+// a player has a unit (once a game).
+static bool hs_runtime_waiting_for_players(long time)
+{
+    static long s_last_time = -1;
+    static bool s_players_seen = false;
+    if (time < s_last_time)
+        s_players_seen = false;
+    s_last_time = time;
+    if (s_players_seen || tls_game_globals()->options.game_mode != 1 || !game_simulation::game_is_distributed() ||
+        game_simulation::game_is_predicted())
+        return false;
+    for (long player_index = data_next_index(player_data, -1); player_index != -1;
+         player_index = data_next_index(player_data, player_index)) {
+        if (((player_datum *)datum_get(player_data, player_index))->unit_index != -1) {
+            s_players_seen = true;
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 // @address 0xe4240 ?hs_runtime_update@@YAXXZ
 void hs_runtime_update(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (hs_runtime_waiting_for_players(tls_game_time_globals()->time))
+        return;
+    simulation_campaign_state_apply();
+#endif
     if (g_hs_runtime_globals->initialized) {
         long time = tls_game_time_globals()->time;
         bool has_runtime_evaluate_threads = false;
@@ -1325,6 +1371,10 @@ extern "C" void hs_wake(long thread_index, long waking_thread_index)
 // @address 0x25ef00 ?hs_arguments_evaluate@@YAPAJJFPBF_N@Z
 long *hs_arguments_evaluate(long thread_index, short formal_parameter_count, const short *formal_parameters, bool initialize)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (simulation_campaign_state_applying())
+        return simulation_campaign_state_applying_arguments();
+#endif
     hs_thread *thread = hs_runtime_script_thread_get(thread_index);
     short parameters_offset;
     long *actual_parameters;
@@ -1357,6 +1407,13 @@ long *hs_arguments_evaluate(long thread_index, short formal_parameter_count, con
                 actual_parameters = 0;
             }
         }
+#if !defined(_XBOX) || defined(__clang__)
+        else if (formal_parameter_count > 0) {
+            const hs_syntax_node *call = hs_runtime_syntax_get(hs_runtime_script_frame(thread, thread->stack_offset)->expression_index);
+            if (!(call->flags & 2))
+                simulation_campaign_state_record_call(call->constant_type, formal_parameter_count, actual_parameters);
+        }
+#endif
         return actual_parameters;
     }
     return actual_parameters;
@@ -2267,10 +2324,31 @@ void hs_evaluate_set(short function_index, long thread_index, bool initialize)
                     buffer[sizeof(buffer) - 1] = 0;
                 }
             }
+#if !defined(_XBOX) || defined(__clang__)
+            if (variable->value & 0x8000)
+                simulation_campaign_state_record_global((short)variable->value, hs_runtime_set_global_get(variable->value)->value.long_value);
+#endif
             hs_return(thread_index, hs_global_evaluate((unsigned long)variable->value));
         }
     }
 }
+#if !defined(_XBOX) || defined(__clang__)
+// The engine's globals a predicted campaign's host sends (simulation_campaign_state.cpp): the plain values.
+bool hs_global_is_relayed(short global_index)
+{
+    if (!(global_index & 0x8000) || (global_index & 0x7fff) >= 1261)
+        return false;
+    const hs_global_external *definition = hs_external_globals[global_index & 0x7fff];
+    const short type = (short)definition->type;
+    return definition->value && (type == _hs_type_boolean || type == _hs_type_real || type == _hs_type_short_integer ||
+        type == _hs_type_long_integer || type == _hs_type_string_id);
+}
+void hs_global_set_from_host(short global_index, long value)
+{
+    hs_runtime_set_global_get((unsigned short)global_index)->value.long_value = value;
+    hs_global_reconcile_write(global_index);
+}
+#endif
 
 static __forceinline bool hs_runtime_deleted_list_remove(long list_index, long object_index)
 {

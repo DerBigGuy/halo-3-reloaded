@@ -28,6 +28,8 @@
 #include "interface/user_interface_text_render.h"
 #include "interface/user_interface_window_manager.h"
 #include "port_start_menu_settings.h"
+#include "runtime/port_config.h"
+#include "networking/campaign_netcode_setting.h"
 #include "input/kbm_bindings.h"
 #include "xam/guide.h"
 #include "controls_map.h"
@@ -73,6 +75,8 @@ public:
         const char *text = column == k_label || column == _string_id_name ? row.text :
             column == k_value ? row.detail : column == k_hint ? row.hint : nullptr;
         if (!text) return false;
+        if (column == k_hint && row.id == PORT_ROW_SETTING && row.arg == PORT_SETTING_CAMPAIGN_PREDICTED && row.enabled)
+            if (const char *status = campaign_netcode_status_hint()) text = status;
         if (column == k_hint && notice && element == selected) text = notice;
         ascii_string_to_wchar_string(text, out->m_string, 1024, 0);
         return true;

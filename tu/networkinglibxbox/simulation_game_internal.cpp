@@ -59,6 +59,9 @@
 #include "physics/character_physics_capsule_types.h"
 #include "physics/character_physics_shape_types.h"
 #include "networking/replication/replication_event.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/simulation_netstats.h"
+#endif
 
 
 typedef struct __regfix_ret_simulation_game_internal_object_datum { unit_datum * v; } __regfix_ret_simulation_game_internal_object_datum;
@@ -426,6 +429,10 @@ static __forceinline real_vector3d simulation_game_internal_vector_from_points(c
 void simulation_apply_position_update(long object_index, long context, long result, const real_point3d *position,
     const real_vector3d *forward, const real_vector3d *up, const real_vector3d *linear_velocity, const real_vector3d *angular_velocity)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    simulation_netstats_position_update(object_index, context, result, position,
+        simulation_game_internal_object_datum(object_index)->object.parent_object_index != -1);
+#endif
     switch (result)
     {
     case 0:

@@ -1,0 +1,163 @@
+// The opt-in predicted campaign netcode: which games get it, and the script log the host sends. The exit code is the
+// first failed line.
+// clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Iinclude port/tools/tests/campaign_netcode.cpp
+#include "networking/campaign_netcode_setting.h"
+#include "networking/simulation_campaign_protocol.h"
+
+#define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
+
+extern "C" int __cdecl port_config_campaign_predicted(void) { return 0; }
+
+struct test_membership {
+    struct peer {
+        struct {
+            struct {
+                unsigned long bits;
+                unsigned long get_unsafe() const { return bits; }
+            } status_flags;
+        } properties;
+    } peers[4];
+    // Sparse membership with the host in slot 1.
+    long get_first_peer() const { return 1; }
+    long get_next_peer(long index) const { return index == 1 ? 3 : -1; }
+    long local_peer_index() const { return 1; }
+    const peer *get_peer(long index) const { return &peers[index]; }
+};
+
+static int selection()
+{
+    test_membership lobby = {};
+    unsigned long missing = campaign_missing_support(&lobby);
+    CHECK(missing == 8);
+    CHECK(campaign_wait_for_support(true, missing, 0));
+    CHECK(campaign_wait_for_support(true, missing, 1499));
+    CHECK(!campaign_wait_for_support(true, missing, 1500));
+    CHECK(campaign_simulation_protocol(true, missing) == _network_game_simulation_protocol_synchronous);
+
+    // A late remote update is enough even while the host's own status is still zero.
+    lobby.peers[3].properties.status_flags.bits = k_campaign_predicted_peer_flags;
+    missing = campaign_missing_support(&lobby);
+    CHECK(missing == 0);
+    CHECK(!campaign_wait_for_support(true, missing, 500));
+    CHECK(campaign_simulation_protocol(true, missing) == _network_game_simulation_protocol_distributed);
+
+    // Lockstep takes effect immediately even when every machine supports prediction.
+    CHECK(campaign_simulation_protocol(false, missing) == _network_game_simulation_protocol_synchronous);
+    test_membership fresh = {};
+    CHECK(!campaign_wait_for_support(false, campaign_missing_support(&fresh), 0));
+    CHECK(campaign_simulation_protocol(false, campaign_missing_support(&fresh)) == _network_game_simulation_protocol_synchronous);
+
+    // Support fits the seventeen bits on the wire. No one flag, nor any pair, of an older build's says it.
+    CHECK((k_campaign_predicted_peer_flags >> 17) == 0);
+    for (int a = 0; a < 17; ++a)
+        for (int b = 0; b < 17; ++b)
+            CHECK(!campaign_peer_supports_predicted((1UL << a) | (1UL << b)));
+    // Another version of it is not this one; the flags it does not use do not matter.
+    for (unsigned long version = 0; version < 16; ++version)
+        CHECK(campaign_peer_supports_predicted(k_campaign_predicted_signature | (version << k_campaign_predicted_version_shift)) ==
+            (version == k_campaign_predicted_version));
+    CHECK(campaign_peer_supports_predicted(k_campaign_predicted_peer_flags | 1 | (1 << 16)));
+    return 0;
+}
+
+using namespace campaign_protocol;
+
+static command make(unsigned short function, unsigned short count, int time)
+{
+    command entry = {};
+    entry.function = function;
+    entry.count = count;
+    entry.time = time;
+    for (int i = 0; i < count; ++i)
+        entry.set(i, (e_argument_kind)(i % k_argument_kind_count), function * 100 - i);
+    return entry;
+}
+
+static bool same(const command &a, const command &b)
+{
+    return a.function == b.function && a.count == b.count && a.time == b.time && a.kinds == b.kinds &&
+        !memcmp(a.arguments, b.arguments, sizeof(a.arguments));
+}
+
+static int log_travels()
+{
+    static command_log<4096> host, client;
+    const int total = 220;
+    for (int i = 0; i < total; ++i)
+        CHECK(host.append(make((unsigned short)(i * 7), (unsigned short)(i % (k_argument_count_max + 1)), i - 5)));
+
+    // In batches of a message's size, and the smallest that always makes progress.
+    const int limits[] = { 248, k_entry_words_max };
+    for (int limit : limits) {
+        client.clear();
+        word batch[248];
+        int batches = 0;
+        while (const int taken = host.take(client.count, limit, batch)) {
+            CHECK(taken <= limit);
+            CHECK(client.receive(client.count, batch, taken));
+            CHECK(!client.receive(client.count - taken, batch, taken)); // the same batch twice
+            ++batches;
+        }
+        CHECK(batches > 1 && client.count == host.count);
+        int cursor = 0;
+        for (int i = 0; i < total; ++i) {
+            command got;
+            const int size = decode_command(client.words + cursor, client.count - cursor, got);
+            CHECK(size && same(got, make((unsigned short)(i * 7), (unsigned short)(i % (k_argument_count_max + 1)), i - 5)));
+            cursor += size;
+        }
+        CHECK(cursor == client.count);
+    }
+    word batch[8];
+    CHECK(host.take(-1, 8, batch) == 0 && host.take(host.count, 8, batch) == 0 && host.take(host.count + 4, 8, batch) == 0);
+    return 0;
+}
+
+static int refuses_bad_input()
+{
+    static command_log<64> log;
+    word words[k_entry_words_max + 4] = {};
+    const command entry = make(12, 4, 900);
+    const int size = encode_command(entry, words);
+    command got;
+    CHECK(size == k_header_words + 4 && decode_command(words, size, got) == size && same(got, entry));
+    for (int short_by = 1; short_by <= size; ++short_by)
+        CHECK(!decode_command(words, size - short_by, got));
+    CHECK(!log.receive(0, words, size - 1) && log.count == 0);
+    CHECK(!log.receive(1, words, size) && !log.receive(-1, words, size) && !log.receive(0, words, -1) && log.count == 0);
+
+    words[0] = 12 | (k_argument_count_max + 1) << 16; // too many arguments
+    CHECK(!decode_command(words, k_entry_words_max + 4, got));
+    encode_command(entry, words);
+    words[2] |= 7; // a kind there is none of
+    CHECK(!decode_command(words, size, got));
+    encode_command(entry, words);
+    words[2] |= 1u << (5 * k_kind_bits); // a kind for an argument it does not have
+    CHECK(!decode_command(words, size, got));
+
+    // A full log takes nothing more, and keeps what it has.
+    int appended = 0;
+    while (log.append(entry))
+        ++appended;
+    CHECK(appended == 64 / size && log.count == appended * size);
+    encode_command(entry, words);
+    CHECK(!log.receive(log.count, words, size) && log.count == appended * size);
+    return 0;
+}
+
+static int catching_up()
+{
+    CHECK(!command_is_history(100, 100, 180) && !command_is_history(100, 280, 180) && command_is_history(100, 281, 180));
+    CHECK(!command_is_history(300, 100, 180)); // newer than the newest heard of
+    CHECK(name_hash("arbiter") != name_hash("arbite") && name_hash("chief") == name_hash("chief") && name_hash("a"));
+    return 0;
+}
+
+int main()
+{
+    int (*const tests[])() = { selection, log_travels, refuses_bad_input, catching_up };
+    for (auto test : tests)
+        if (const int line = test())
+            return line & 255 ? line : 255;
+    return 0;
+}
