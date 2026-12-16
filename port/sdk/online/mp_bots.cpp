@@ -165,6 +165,7 @@ int port_config_custom_bots(void);
 PORT_MS_ABI int port_config_bot_telemetry(void);
 PORT_MS_ABI int port_config_bot_voice(void);
 PORT_MS_ABI int port_config_bot_voice_feedback(void);
+PORT_MS_ABI unsigned int port_input_function_presses(int number);
 char *getenv(const char *name);
 void port_write_error(const char *text);
 // live.h (cross-play & opt-in community bot telemetry)
@@ -1559,6 +1560,9 @@ struct s_bot_brain {
     bool hunt_cutting_off;             // hunting a carrier: heading them off on the way to their goal
     long unreach_last_tick;
     float unreach_gap;
+    // A failed approach applies to the reported position, not the player's next life.
+    long hunt_blocked_until, hunt_blocked_unit;
+    real_point3d hunt_blocked_at;
     int route_state;                   // last route planned: 1 to the target, 2 to the nearest reachable point, 3 none,
                                        // 4 to the nearest reachable point, which is inside the objective's area
     long big_tick;                    // when it last had in view an enemy vehicle it can do little to
@@ -1606,6 +1610,12 @@ struct s_bot_brain {
     real_point3d tele_last_pos;
     float tele_distance;
     long tele_next_tick;
+    struct {
+        bool active, sampled;
+        long start, retries, from, step, start_intent, intent, branch, layers;
+        real_point3d origin, target;
+        float distance;
+    } travel_trace;
 };
 
 static s_bot_brain g_brains[16];
@@ -1697,7 +1707,7 @@ static float bot_hit_levelness(const collision_result &hit)
 }
 
 static bool bot_ray_solid(const real_point3d &from, const real_vector3d &delta, long ignore_unit, float *out_t,
-    float *out_level = 0)
+    float *out_level = 0, real_vector3d *normal = nullptr)
 {
     collision_result hit;
     memset(&hit, 0, sizeof(hit));
@@ -1706,6 +1716,8 @@ static bool bot_ray_solid(const real_point3d &from, const real_vector3d &delta, 
             *out_t = hit.t;
         if (out_level)
             *out_level = bot_hit_levelness(hit);
+        if (normal)
+            *normal = hit.plane.n;
         return true;
     }
     return false;
@@ -1831,6 +1843,9 @@ static bool find_nearest_action_spot(const real_point3d &my_pos, long my_abs, lo
 static bool bot_sim_enabled(void);
 static bool bot_tele_on(void);
 static void bot_tele_out(const char *line);
+static int g_record_epoch;
+static void journey_reset_match();
+#include "mp_bots_reliability.inl"
 
 static void nav_add_edge(int a, int b)
 {
@@ -2977,6 +2992,7 @@ static void bot_map_memory_save(long current_tick)
 // Works out which layout is being played and reads what is remembered of it. True when the graph came from the file.
 static bool bot_map_memory_begin(void)
 {
+    ++g_record_epoch;
     memset(&g_map_memory, 0, sizeof(g_map_memory));
     memset(&g_training, 0, sizeof(g_training));
     memset(&g_trainer, 0, sizeof(g_trainer));
@@ -3830,6 +3846,8 @@ static void nav_ensure_built(long current_tick)
         if (g_map_memory.active && g_map_memory.dirty && g_map_memory.saved)
             bot_map_memory_save(current_tick);
         memset(&g_nav, 0, sizeof(g_nav));
+        leg_reset();
+        journey_reset_match();
         g_special_indexed = -1;
         g_phys.read = false;
         spatial_reset();
@@ -4015,6 +4033,25 @@ static bool nav_floor_known(const real_point3d &p, float level = 1.0f)
 {
     if (g_nav.count < 8 || g_nav.flood_cursor < g_nav.count)
         return true;
+    if (g_surf.ready) {
+        float below = level < 0.45f ? level : 0.45f;
+        float above = level < 0.55f ? level : 0.55f;
+        float margin = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
+        if (surf_find_support(p, margin, below, above) >= 0)
+            return true;
+        // Dynamic vehicle decks (kind 7) and runtime-trained waypoints outside the static survey.
+        float r = clampf(g_nav.step * 0.6f, 0.9f, 1.2f);
+        float dyn_z = level < 0.65f ? level : 0.65f;
+        for (int i = 0; i < g_nav.count; i++) {
+            const s_bot_waypoint &wp = g_nav.nodes[i];
+            if (wp.kind == 5 || (wp.kind != 7 && i < g_nav.seeded_count) || fabsf(wp.pos.z - p.z) > dyn_z)
+                continue;
+            float dx = wp.pos.x - p.x, dy = wp.pos.y - p.y;
+            if (dx * dx + dy * dy < r * r)
+                return true;
+        }
+        return false;
+    }
     float r = g_nav.step * 0.9f;
     if (r < 1.2f)
         r = 1.2f;
@@ -4201,6 +4238,23 @@ static bool bot_on_leg(const real_point3d &pos, int a, int b, float beside)
 }
 
 #include "mp_bots_places.inl"
+#include "mp_bots_journey.inl"
+static void journey_reset_match()
+{
+    memset(g_journey_pursuit,0,sizeof(g_journey_pursuit));
+}
+static int bot_know_side(long abs_index);
+static void tele_event(long tick, long player_abs, const char *ev, long a, long b);
+static void leg_result(int slot,int from,int to,long now,bool landed)
+{
+    int side=bot_know_side(slot);
+    const auto *edge=nav_special_find(from,to);
+    float before=leg_cost(side,edge,now);
+    leg_observe(side,slot,from,to,now,landed);
+    float after=leg_cost(side,edge,now);
+    if (after!=before)
+        tele_event(now,slot,landed ? "legopen" : after>=9.f ? "legavoid" : "legmiss",from,to);
+}
 #include "mp_bots_motion.inl"
 
 // Personal travel history, independent of where the bot planned to go. Decays over 45 seconds.
@@ -4508,8 +4562,11 @@ static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f
                 leg *= 1.0f - height_pref * clampf(g_nav.nodes[nb].vantage / g_nav.vantage_good, 0.0f, 1.0f);
             if (prefs)
                 leg *= weight[nb];
-            if (prefs && prefs->who)
-                leg += motion_delay(prefs->who->motion, cur, nb, prefs->now_tick);
+            if (prefs && prefs->who) {
+                float local = motion_delay(prefs->who->motion, cur, nb, prefs->now_tick);
+                float learned = leg_cost(prefs->side,cross,prefs->now_tick);
+                leg += learned > local ? learned : local;
+            }
             float nd = top.d + leg;
             if (nd < dist[nb]) {
                 dist[nb] = nd;
@@ -5525,7 +5582,7 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
         count = 8;
     const s_multiplayer_weapon_tracker *best = 0;
     real_point3d best_pos = my_pos;
-    float best_d = 1e30f;
+    float best_d = 1e30f, best_rank = 1e30f;
     for (long i = 0; i < count; i++) {
         const s_multiplayer_weapon_tracker &tr = ge->multiplayer_weapons[i];
         if (tr.weapon_index == NONE)
@@ -5551,7 +5608,15 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
         if (!obj_reported_position(abs, now_tick, tr, &p))
             continue;
         float d = vec_dist(my_pos, p);
-        if (d < best_d) {
+        // With several balls, do not leave a holder who has settled for one that is only slightly nearer.
+        float rank = d;
+        if (tr.carrier_player_index != NONE) {
+            s_bot_temper tp;
+            bot_char_temper(abs, &tp);
+            rank -= 6.0f * journey_drive(g_journey_pursuit[abs], tr.carrier_unit_index, now_tick, tp.objective, tp.bold);
+        }
+        if (rank < best_rank) {
+            best_rank = rank;
             best_d = d;
             best = &tr;
             best_pos = p;
@@ -5860,6 +5925,42 @@ static void obj_choose_juggernaut(int abs, long now_tick, s_bot_task *t)
 
 // Infection. Zombies hunt the nearest reachable survivor with pack spreading & flank lanes (never empty-centroid
 // suicide runs). Survivors hold Safe Havens or form a cohesive high-ground stronghold together (no solo shy fleeing!).
+// Price a detour through the directed room graph without running another waypoint
+// search per candidate. Room centres overestimate short routes across a threshold.
+// Unknown floors retain the direct estimate. A missing connection is soft evidence.
+static int bot_surface_place(const real_point3d &pos)
+{
+    if (!places_ready())
+        return -1;
+    int rect = surf_find_support(pos, 0.0f, 0.30f, 0.75f);
+    if (rect < 0)
+        return -1;
+    int node = g_surf.rects[rect].owner;
+    return node >= 0 && node < g_nav.count && g_nav.nodes[node].kind != 7 ? place_of_node(node) : -1;
+}
+
+static float bot_approach_cost(int from, const real_point3d &goal, float direct)
+{
+    if (from < 0 || direct < 1.5f)
+        return direct;
+    int to = bot_surface_place(goal);
+    if (to < 0 || from == to)
+        return direct;
+    float walk = g_places.walk[from][to];
+    if (walk > 1e29f)
+        return direct + 14.0f;
+    float extra = walk - g_places.p[from].radius - g_places.p[to].radius - direct;
+    return direct + (extra > 0.0f ? (extra > 24.0f ? 24.0f : extra) * 0.75f : 0.0f);
+}
+
+// Optimistic travel time with a quarter off for shortcuts and faster traits.
+static float bot_trip_ticks(const real_point3d &pos, const real_point3d &goal)
+{
+    float distance = bot_approach_cost(bot_surface_place(pos), goal, vec_dist(pos, goal));
+    float speed = g_phys.read && g_phys.run_speed > 2.25f ? g_phys.run_speed : 2.25f;
+    return distance * 22.5f / speed;
+}
+
 static void obj_choose_infection(int abs, const real_point3d &my_pos, long now_tick, s_bot_task *t)
 {
     s_game_engine_globals *ge = game_engine_globals;
@@ -5867,6 +5968,8 @@ static void obj_choose_infection(int abs, const real_point3d &my_pos, long now_t
     if ((inf.zombies & (1 << abs)) != 0) {
         // Infected: hunt the nearest reachable living survivor (with mild pack spreading across zombies).
         int best_surv = -1;
+        const int from = bot_surface_place(my_pos);
+        const auto &hunter = g_brains[abs];
         real_point3d survivor_pos = {};
         float best_score = 1e30f;
         for (int p = 0; p < 16; p++) {
@@ -5883,7 +5986,10 @@ static void obj_choose_infection(int abs, const real_point3d &my_pos, long now_t
                     g_brains[z].task.kind == _bot_task_hunt && g_brains[z].task.player_abs == p)
                     other_z++;
             }
-            float score = d + 6.5f * (float)other_z;
+            float score = bot_approach_cost(from, report, d) + 6.5f * (float)other_z;
+            if (now_tick < hunter.hunt_blocked_until && hunter.hunt_blocked_unit == o.unit &&
+                vec_dist_sq(report, hunter.hunt_blocked_at) < 4.0f && d > 1.5f)
+                score += 30.0f;
             if (score < best_score) {
                 best_score = score;
                 best_surv = p;
@@ -6417,6 +6523,7 @@ static bool bot_sim_enabled(void)
 static FILE *g_play_log;
 static int g_play_log_state = -1; // -1 not yet asked, 0 off, 1 on
 static long g_play_log_bytes;
+static int g_record_number;
 
 static bool bot_play_log_on(void)
 {
@@ -6443,17 +6550,24 @@ static void bot_play_log_write(const char *line)
         char name[96];
         char path[PORT_STORAGE_PATH];
         name[0] = 0;
-        for (int n = 1; n < 10000; n++) {
+        int n = 1;
+        for (; n < 10000; n++) {
             csnzprintf(name, sizeof(name), "bot_logs/play_%04d.log", n);
             if (!port_storage_data_file(name, path)) {
                 g_play_log_state = 0;
                 return;
             }
             FILE *f = fopen(path, "rb");
-            if (!f)
-                break;
+            if (!f) {
+                char frames_name[96];
+                csnzprintf(frames_name,sizeof(frames_name),"bot_logs/play_%04d.frames",n);
+                if (!port_storage_data_file(frames_name,path) || !(f=fopen(path,"rb")))
+                    break;
+            }
             fclose(f);
         }
+        if (n>=10000) { g_play_log_state=0; return; }
+        g_record_number = n;
         if (!port_storage_data_file(name, path) || (g_play_log = fopen(path, "ab")) == 0) {
             g_play_log_state = 0;
             return;
@@ -6513,6 +6627,7 @@ enum {
     _bot_ab_blade = 1048576,  // the sword by the game's own lunge rule: swing when the game gives the lunge (off: from 2.4 wu, as before)
     _bot_ab_reflex = 4194304, // reaction times that differ by bot and each time, a ping, prompts answered late (mp_bots_reflex.inl)
     _bot_ab_places = 2097152, // the map as places and a picture of where the enemy is (mp_bots_places.inl, mp_bots_picture.inl; off: as before)
+    _bot_ab_patterns = 8388608, // match history, tactical openings and concealed approaches
 };
 
 static int bot_sim_ab_mask(void)
@@ -6532,6 +6647,8 @@ static bool bot_ab_off(long player_abs, int feature)
     return (player_abs & 1) != 0 && (bot_sim_ab_mask() & feature) != 0;
 }
 
+#include "mp_bots_recorder.inl"
+
 // One thing a bot did: "botsim E t=<tick> p=<player> ev=<what> a=<n> b=<n>".
 static void tele_event(long tick, long player_abs, const char *what, long a, long b)
 {
@@ -6539,6 +6656,8 @@ static void tele_event(long tick, long player_abs, const char *what, long a, lon
         return;
     char line[160];
     csnzprintf(line, sizeof(line), "botsim E t=%ld p=%ld ev=%s a=%ld b=%ld\n", tick, player_abs, what, a, b);
+    if (bot_play_log_on())
+        record_event(tick, player_abs, what, a, b);
     bot_tele_out(line);
 }
 
@@ -7631,6 +7750,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     nav_ensure_built(now_tick);
     places_tick(now_tick);
     obj_update_roster(now_tick, players);
+    if (bot_play_log_on() && !g_record_stopped)
+        record_poll(now_tick);
     nav_check_spawn_floor(now_tick);
     {
         bool present[16], alive[16], is_bot[16];
@@ -8371,6 +8492,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     }
                 }
             }
+            if (brain.travel_trace.active)
+                travel_finish(brain, now_tick, player_absolute_index, "traveldeath");
             tele_event(now_tick, player_absolute_index, "death", killer, brain.mode);
             bot_char_note_death((int)player_absolute_index, killer != NONE ? (int)(killer & 15) : -1, now_tick);
             if (killer != NONE && g_obj_players[killer & 15].bot)
@@ -8397,6 +8520,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     g_nav.fall_count++;
                     g_map_memory.dirty = true;
                     bot_telemetry_note_fall(brain.ground_pos);
+                    auto &history=g_record_history[player_absolute_index & 15];
+                    if (bot_play_log_on() && history.active && history.epoch==g_record_epoch &&
+                        now_tick>history.last_tick && now_tick-history.last_tick<=3) {
+                        // End marker only. No new movement sample exists after death.
+                        auto end=history.ring[(history.next+90)%91];
+                        end.tick=now_tick;
+                        end.reasons=32;
+                        end.bookmark=0;
+                        end.state=0;
+                        record_push(history,end,record_write);
+                    }
                 }
             }
             if (bot_tele_on()) {
@@ -9249,6 +9383,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // ---- 1b. The objective: what the game type asks of this bot right now ----
     // Thought about again every second or so, and at once when the bot picks up or loses a flag, bomb or ball.
     const s_multiplayer_weapon_tracker *carried = bot_carried_objective(my_player_index);
+    // How set it is on an Oddball holder who has settled somewhere (mp_bots_journey.inl): its own reports only.
+    auto &settled = g_journey_pursuit[player_absolute_index & 15];
+    float pursuit_drive = 0.0f;
     {
     s_bot_task &task = brain.task;
     if (bot_ab_off(player_absolute_index, _bot_ab_objective)) {
@@ -9295,6 +9432,24 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 task.pos.x += (task.dest.x - at.x) * 0.35f;
                 task.pos.y += (task.dest.y - at.y) * 0.35f;
                 task.pos.z += (task.dest.z - at.z) * 0.35f;
+            }
+            if (g_game.engine == _game_engine_oddball && !carried && !in_vehicle &&
+                !bot_ab_off(player_absolute_index, _bot_ab_pursuit)) {
+                const auto report = director_contact((int)player_absolute_index, (int)task.player_abs, now_tick, false);
+                journey_observe(settled, task.object_index, at, report.tick,
+                    report.source != _pic_heard && report.source != _pic_tracker);
+                // (Where it cannot find a way to them there is nothing to gain by insisting.)
+                const bool no_way = now_tick < brain.hunt_blocked_until && brain.hunt_blocked_unit == task.object_index &&
+                    vec_dist_sq(at, brain.hunt_blocked_at) < 4.0f;
+                if (!no_way)
+                    pursuit_drive = journey_drive(settled, task.object_index, now_tick, temper.objective, temper.bold);
+                if (pursuit_drive > 0.0f) {
+                    task.pos = journey_aim(settled, at, vec_dist(my_pos, at));
+                    if (!settled.noted) {
+                        settled.noted = true;
+                        tele_event(now_tick, player_absolute_index, "pursuit", task.player_abs, settled.held);
+                    }
+                }
             }
         }
     } else if (!task.directed && task.kind == _bot_task_escort) {
@@ -9384,6 +9539,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
 
     // ---- 1c. Focus: the objective or the fight, for the next while (mp_bots_game.inl) ----
     int focus = _focus_free;
+    bool pass_contact = false;
     {
         s_focus_input fi;
         memset(&fi, 0, sizeof(fi));
@@ -9400,6 +9556,24 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         fi.hurt_by_him = (best_enemy_unit != 0 && (best_enemy_handle & 0xFFFF) == brain.last_attacker_abs &&
             now_tick - brain.last_damage_tick <= 60);
         fi.last_damage_tick = brain.last_damage_tick;
+        if (g_game.engine == _game_engine_oddball && task.kind == _bot_task_hunt &&
+            fi.enemy && !fi.enemy_is_quarry && !carried && !in_vehicle)
+            pass_contact = journey_pass_contact(my_pos, task.pos, enemy_pos, fi.hurt_by_him,
+                best_enemy_dist < 2.5f || (recently_hit && cur_shield < 0.35f));
+        if (pursuit_drive > 0.0f && task.kind == _bot_task_hunt && fi.enemy && !fi.enemy_is_quarry) {
+            // Being shot at from across the map by somebody else is how a settled holder gets left alone.
+            const bool was = settled.pressing;
+            const bool press = journey_press(settled, pursuit_drive, now_tick, best_enemy_dist,
+                can_recharge ? cur_shield : cur_body, recently_hit,
+                !journey_pass_contact(my_pos, task.pos, enemy_pos, false, false),
+                (recently_hit && (can_recharge ? cur_shield : cur_body) < 0.35f) || (threat_sense && brain.target_danger >= 2.4f),
+                temper.bold);
+            if (press != was)
+                tele_event(now_tick, player_absolute_index, "press", press ? 1 : 0, (long)(best_enemy_dist * 100.0f));
+            pass_contact = pass_contact || press;
+        }
+        fi.pursuit = pursuit_drive;
+        fi.pass_contact = pass_contact;
         focus = game_decide_focus(brain, player_absolute_index, task, fi);
     }
     const bool objective_focus = (focus == _focus_objective);
@@ -9442,13 +9616,33 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // Without regeneration, use short breaks only for actual pressure.
         bool break_contact = !can_recharge && !holding_objective && !finish_it &&
             (recently_hit || enemies_visible_count > 1);
+        // Prefer holding a supported angle in comfortable range. Require
+        // nearby help on the same mapped floor, not just similar XY.
+        float trade_bias = 0.0f;
+        if (answer_sense && best_enemy_unit && recently_hit && cur_shield > 0.38f &&
+            !objective_push && !finish_it && !winning) {
+            if (best_enemy_dist > wep_ideal * 1.6f)
+                trade_bias = -0.35f;
+            else if (team_game && enemies_visible_count == 1 && !unseen_hitter) {
+                int here = bot_surface_place(my_pos);
+                for (int ally = 0; here >= 0 && ally < 16; ++ally) {
+                    const auto &mate = g_obj_players[ally];
+                    if (ally != player_absolute_index && mate.alive && mate.present &&
+                        mate.side == g_obj_players[player_absolute_index].side &&
+                        vec_dist_sq(my_pos, mate.pos) < 36.0f && bot_surface_place(mate.pos) == here) {
+                        trade_bias = 0.30f;
+                        break;
+                    }
+                }
+            }
+        }
         bool wants_cover = keep_away || break_contact || (can_recharge && threatened && !finish_it && !winning &&
             bot_should_disengage_for_cover(cur_shield, best_enemy_unit != 0, enemy_shield,
                 best_enemy_dist, holding_melee_only, holding_objective, objective_push, recently_hit,
                 enemies_visible_count + (unseen_hitter ? 1 : 0),
                 answer_sense && (best_enemy_unit != 0 || hitter_abs != NONE),
                 // (Less bold against someone who has had the better of it all match.)
-                temper.bold - 0.6f * bot_char_wary_of((int)player_absolute_index,
+                temper.bold + trade_bias - 0.6f * bot_char_wary_of((int)player_absolute_index,
                     best_enemy_unit ? (int)(best_enemy_handle & 0xFFFF) : (hitter_abs != NONE ? (int)hitter_abs : -1))));
         // (With shield to spare it is only worth it for cover close by: a long run across the open with its back
         // turned is worse than fighting on.)
@@ -9488,7 +9682,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 got_cover = find_cover_position(my_pos, brain.threat_pos, from_node, -1, &cover_pos, &cover_node, 0,
                     keep_near, places_sense ? g_pic_threat[player_absolute_index & 15] : 0);
             }
-            if (got_cover && early_break && vec_dist_2d(my_pos, cover_pos) > 7.0f)
+            if (got_cover && early_break &&
+                bot_approach_cost(bot_surface_place(my_pos), cover_pos, vec_dist(my_pos, cover_pos)) > 7.0f)
                 got_cover = false;
             if (got_cover) {
                 if (early_break)
@@ -10180,6 +10375,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         wep_ideal, team_game, &pick))
                 {
                     brain.goal_node = pick.node;
+                    if (pick.play != _pat_none)
+                        tele_event(now_tick, player_absolute_index, "opening", pick.play, pick.place);
                     brain.path_recalc_tick = now_tick;
                     brain.route_tick = 0;
                     // (Chose to be where it already is: then it stays a while, and does not choose again next tick.)
@@ -10356,7 +10553,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.fight_spot_node = -1;
         push_cand(_intent_board, 9.2f, brain.big_pos, _bot_mode_engage, false, true, false, false, true, 0);
     }
-    if (best_enemy_unit) {
+    if (best_enemy_unit && !(pass_contact && want_task_through)) {
         float escore = 6.2f + g_game.kill_share * 1.4f;
         if (best_enemy_dist < 5.5f) escore += 2.2f;
         else if (best_enemy_dist < 10.0f) escore += 0.9f;
@@ -10387,6 +10584,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         (task.kind == _bot_task_guard && task.weight == 1 && !task.shy))) {
         float score = job.role == _dir_sweep ? 4.0f : job.role == _dir_watch ? 5.5f :
             g_game.engine == _game_engine_slayer ? 5.2f : 6.6f;
+        // Out of touch with a holder who had settled: where they were is worth a proper look.
+        if (job.role == _dir_check && g_game.engine == _game_engine_oddball && !advice.shared && !best_enemy_unit &&
+            !primary_empty && !retreating && advice.subject >= 0 && advice.subject < 16 &&
+            !bot_ab_off(player_absolute_index, _bot_ab_pursuit))
+            score += 0.8f * journey_drive(settled, g_obj_players[advice.subject].unit, now_tick, temper.objective, temper.bold);
         push_cand(_intent_coach, score, job.target, _bot_mode_roam, false, false, false,
             false, false, job.slot);
     }
@@ -10395,6 +10597,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         float oscore = 4.6f + (float)task.weight * 1.35f + world_urgency(my_ws) * 0.7f;
         if (carried) oscore += 2.2f;
         if (objective_focus || want_task_through) oscore += 1.6f;
+        // A settled ball holder outbids side trips. Cover, boarding, an empty gun and a close fight still come first.
+        if (task.kind == _bot_task_hunt && !running_to_cover && !rush_big && !retreating && !primary_empty &&
+            (!best_enemy_unit || pass_contact))
+            oscore += 1.2f * pursuit_drive;
         if (task.weight >= 3) oscore += 2.5f; // immediate juggle self-regrab!
         // Assault clear-before-arm: when approaching a defended plant site with time on the clock, don't blindly ignore a close defender.
         if (carried && g_game.engine == _game_engine_assault && task.kind == _bot_task_stand &&
@@ -10495,6 +10701,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
     }
 
+    s_record_frame *record=nullptr;
+    if (bot_play_log_on() && !g_record_stopped) {
+        record=&g_record_current[player_absolute_index & 15];
+        *record={};
+        record->epoch=g_record_epoch;
+        record->map=g_map_memory.map_id;
+        record->engine=g_map_memory.engine;
+        record->layout=(int)g_map_memory.layout;
+        record->terrain=(int)g_map_memory.terrain;
+        record->tick=now_tick;
+        record->slot=player_absolute_index;
+        record->unit=me->unit_index;
+        record->event_from=brain.route_from_node;
+        record->event_to=brain.route_step_node;
+        if (now_tick==g_record_mark_tick) record->bookmark=g_record_mark;
+    }
     s_bot_intent_cand win;
     memset(&win, 0, sizeof(win));
     bool just_stuck = (now_tick < brain.no_route_until_tick || now_tick - brain.stuck_last_tick <= 6);
@@ -10606,11 +10828,56 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         has_nav_target && !holding);
     const real_point3d travel_destination = nav_target; // before the graph replaces it with the next corner
     brain.surf_on = false;
+    bool on_ground;
+    {
+        real_point3d feet = { my_pos.x, my_pos.y, my_pos.z + 0.3f };
+        real_vector3d under = { 0.0f, 0.0f, -0.6f };
+        on_ground = bot_ray_solid(feet, under, me->unit_index, 0, 0, record ? &record->ground_normal : nullptr);
+    }
+    const int bot_slot = (int)(player_absolute_index & 15);
+    float tx_speed = 1.0f, tx_gravity = 1.0f;
+    {
+        auto *mt = me->traits.get_movement_traits();
+        tx_speed = clampf(mt->get_speed(), 0.25f, 3.0f);
+        tx_gravity = clampf(mt->get_gravity(), 0.25f, 3.0f);
+    }
+    s_motion_tx_phys tx_phys = motion_tx_default_phys(tx_speed, tx_gravity);
+    if (g_phys.read) {
+        float base_tg = g_phys.trait_gravity > 0.05f ? g_phys.trait_gravity : 1.0f;
+        float base_ts = g_phys.trait_speed > 0.05f ? g_phys.trait_speed : 1.0f;
+        float scale_g = (g_phys.gravity_scale > 0.05f && g_phys.gravity_scale < 5.0f)
+            ? g_phys.gravity_scale / base_tg : 1.0f;
+        float base_g = g_phys.gravity > 0.25f ? g_phys.gravity * scale_g : 4.17f;
+        tx_phys.gravity = base_g * tx_gravity;
+        if (g_phys.jump_velocity > 0.5f)
+            tx_phys.jump_velocity = g_phys.jump_velocity;
+        if (g_phys.run_speed > 0.5f)
+            tx_phys.run_speed = (g_phys.run_speed / base_ts) * tx_speed;
+        if (g_phys.stand_height > g_phys.crouch_height)
+            tx_phys.tuck_height = g_phys.stand_height - g_phys.crouch_height;
+    }
+    bool tx_aborted = false;
+    bool tx_landed = false;
+    bool waiting_landing = false;
+    s_motion_tx_exec tx_exec = {};
+    bool has_tx_exec = false;
+    bool tx_valid = motion_tx_validate(bot_slot, me->unit_index, now_tick, in_vehicle, tx_speed, tx_gravity,
+        my_pos, on_ground, brain.motion, &tx_aborted, &tx_landed, &tx_phys);
+    if (tx_aborted) {
+        brain.route_tick = 0;
+        brain.leap_until_tick = 0;
+    }
+    if (tx_landed) {
+        brain.leap_until_tick = 0;
+        brain.leap_go = false;
+        brain.leap_kind = 0;
+    }
+    const bool tx_committed = tx_valid && motion_tx_committed(bot_slot, now_tick);
     bool riding_lift = brain.leap_kind == _nav_special_lift && !in_vehicle &&
         (brain.launched || now_tick < brain.leap_until_tick) && my_pos.z > brain.leap_takeoff.z + 0.4f &&
         my_pos.z < brain.leap_land.z + (brain.launched ? 1.5f : 0.25f) &&
         vec_dist_2d(my_pos, brain.leap_takeoff) < 4.0f;
-    const bool direct_entry = !riding_lift && route_active && !in_vehicle && !task_inside &&
+    const bool direct_entry = !riding_lift && !tx_committed && route_active && !in_vehicle && !task_inside &&
         intent_kind == _intent_objective && task.kind == _bot_task_stand &&
         vec_dist_sq(nav_target, task.pos) < 0.25f && now_tick >= brain.no_cut_until_tick &&
         travel_enter_area(my_pos, me->unit_index, task, &nav_target);
@@ -10620,11 +10887,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.leap_go = false;
         brain.route_len = 0;
         brain.route_state = 1;
+        motion_tx_clear(bot_slot);
+        motion_tx_discard_pending(bot_slot);
     } else if (riding_lift) {
         // Preserve the exit while the bot is between floors, even when its
         // destination changes or a normal route refresh comes due mid-ride.
         nav_target = brain.leap_land;
         brain.route_tick = 0;
+        if (brain.route_from_node >= 0 && brain.route_step_node >= 0) {
+            motion_tx_track(bot_slot, me->unit_index, now_tick, tx_speed, tx_gravity, brain.route_from_node,
+                brain.route_step_node, _motion_tx_lift, brain.leap_takeoff, brain.leap_land, true, my_pos, on_ground);
+        }
     } else if (route_active && g_nav.count > 0 &&
         (vec_dist_sq(my_pos, nav_target) > 2.25f || fabsf(my_pos.z - nav_target.z) >= 0.85f)) {
         real_point3d from = { my_pos.x, my_pos.y, my_pos.z + 0.48f };
@@ -10676,8 +10949,33 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 (k > brain.route_idx && !bot_map_has_link(g_nav.nodes[brain.route_nodes[k - 1]], brain.route_nodes[k])))
                 brain.route_len = 0;
         }
+        int tx_done_to = -1;
+        const int tx_consumed = motion_tx_consume_route(bot_slot, me->unit_index, now_tick, brain.route_nodes,
+            brain.route_len, &brain.route_idx, &brain.route_from_node, dst_wp, nullptr, &tx_done_to);
+        if (tx_consumed == _motion_tx_consume_final_dest && tx_done_to >= 0) {
+            const bool can_continue_dest = fabsf(travel_destination.z - my_pos.z) < 1.0f &&
+                walkable_to(travel_destination, 1.5f);
+            if (can_continue_dest) {
+                brain.route_nodes[0] = -1;
+                brain.route_len = 1;
+                brain.route_idx = 0;
+                brain.route_from_node = -1;
+                brain.route_goal_node = dst_wp;
+                brain.route_tick = now_tick;
+                no_route = true;
+            } else {
+                brain.route_nodes[0] = (short)tx_done_to;
+                brain.route_len = 1;
+                brain.route_idx = 0;
+                brain.route_from_node = -1;
+                brain.route_goal_node = dst_wp;
+                brain.route_tick = now_tick;
+            }
+        }
         bool replan = (brain.route_tick == 0 || brain.route_len <= 0 || brain.route_idx >= brain.route_len ||
             dst_wp != brain.route_goal_node || now_tick - brain.route_tick >= (no_route ? 10 : 60));
+        if (tx_committed && brain.route_len > 0 && brain.route_idx < brain.route_len && brain.route_nodes[0] >= 0)
+            replan = false;
         if (!replan && !no_route && brain.route_idx == brain.route_len - 1 &&
             brain.route_nodes[brain.route_idx] != dst_wp &&
             vec_dist_2d(my_pos, g_nav.nodes[brain.route_nodes[brain.route_idx]].pos) < reach &&
@@ -10705,6 +11003,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 ddx * ddx + ddy * ddy < 3.5f * 3.5f && fabsf(nav_target.z - my_pos.z) < 0.7f &&
                 walkable_to(nav_target, 1.7f));
             int my_wp = walk_straight ? -1 : nav_find_nearest_reachable(my_pos, me->unit_index, &brain, now_tick);
+            int tx_anchor = -1;
+            if (!walk_straight && motion_tx_should_anchor_to(bot_slot, me->unit_index, now_tick, my_pos, my_wp, &tx_anchor))
+                my_wp = tx_anchor;
             if (my_wp >= 0 && dst_wp >= 0) {
                 // Running for cover or after a weak enemy takes the short way; otherwise the raised way.
                 float height_pref = (likes_high_ground && !running_to_cover && mode != _bot_mode_chase)
@@ -10722,7 +11023,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 prefs.now_tick = now_tick;
                 prefs.danger_weight = 0.9f + 0.1f * (float)brain.skill_tier;
                 prefs.crowd_weight = running_to_cover ? 0.0f : 0.05f + 0.30f * brain.lone;
-                prefs.taste = running_to_cover ? 0.0f : 0.40f + 0.25f * temper.flank; // (the way round, for those who like it)
+                prefs.taste = (running_to_cover || hurry) ? 0.0f : 0.25f;
                 prefs.taste_seed = (unsigned long)player_absolute_index * 2654435761ul +
                     g_bot_lives[player_absolute_index & 15] * 40503ul;
                 // Where its own last lives ended, more so where more than one did: another way this time. (Not on
@@ -10739,8 +11040,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 // Ground it reckons the enemy can see into counts as longer: hardly at all for the bold, who go
                 // straight at them, a good deal for the careful and for those who like to come round the side.
                 // Contacts should increase exposure costs during travel.
-                prefs.place_cost = (places_sense && (!best_enemy_unit || under_pressure)) ?
-                    g_pic_threat[player_absolute_index & 15] : 0;
+                float pressure[PLACE_MAX];
+                if (places_sense && (!best_enemy_unit || under_pressure || travel_with_contact)) {
+                    const bool learn = !bot_ab_off(player_absolute_index, _bot_ab_patterns);
+                    int source = place_of_node(my_wp), destination = place_of_node(dst_wp);
+                    bool pursuit = learn && destination >= 0 && intent_kind == _intent_objective &&
+                        task.kind == _bot_task_hunt && task_dist > 6.0f;
+                    for (int room = 0; room < g_places.count; ++room) {
+                        float activity = learn ? bot_pattern_cost(prefs.self, room, now_tick) : 0.0f;
+                        bool endpoint = room == source || room == destination;
+                        float cost = journey_pressure(g_pic_threat[prefs.self][room], activity,
+                            endpoint, hurry, carried != 0);
+                        pressure[room] = journey_approach(cost, pursuit ? g_places.sees[destination][room] : 0,
+                            pursuit, endpoint, hurry);
+                    }
+                    prefs.place_cost = pressure;
+                }
                 prefs.place_weight = clampf(0.45f - 0.45f * temper.bold + (temper.flank > 0.0f ? 1.3f : 0.6f) * temper.flank,
                     0.0f, 1.8f);
                 if (under_pressure || delivery) {
@@ -10757,6 +11072,16 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 bool close_direct = false;
                 int first = outside ? -1 : (my_wp == dst_wp ? my_wp :
                     nav_next_step(my_wp, dst_wp, height_pref, bend ? &prefs : 0));
+                int reselect_anchor = -1;
+                if (first >= 0 && first != my_wp &&
+                    motion_tx_route_reselects_recent(bot_slot, me->unit_index, now_tick, my_pos, my_wp,
+                        g_route_ahead, g_route_ahead_count, &reselect_anchor) &&
+                    reselect_anchor != my_wp) {
+                    tele_event(now_tick, bot_slot, "crossblock", my_wp, reselect_anchor);
+                    my_wp = reselect_anchor;
+                    first = outside ? -1 : (my_wp == dst_wp ? my_wp :
+                        nav_next_step(my_wp, dst_wp, height_pref, bend ? &prefs : 0));
+                }
                 brain.route_state = (first >= 0) ? 1 : 3;
                 if (first < 0) {
                     float gap = 0.0f;
@@ -10786,9 +11111,22 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         }
                         brain.unreach_last_tick = now_tick;
                         brain.unreach_gap = gap;
+                        if (task.kind == _bot_task_hunt && task.object_index != NONE) {
+                            brain.hunt_blocked_unit = task.object_index;
+                            brain.hunt_blocked_at = task.pos;
+                            brain.hunt_blocked_until = now_tick + 120;
+                        }
                     }
                 }
                 if (first >= 0) {
+                    if (bot_tele_on() && bend && prefs.place_cost && first != prev_target && first != my_wp) {
+                        int room = place_of_node(first);
+                        if (room >= 0) {
+                            tele_event(now_tick, player_absolute_index, "approach", first, dst_wp);
+                            tele_event(now_tick, player_absolute_index, "pressure", room,
+                                (long)(100.0f * pressure[room] * prefs.place_weight));
+                        }
+                    }
                     brain.route_nodes[brain.route_len++] = (short)my_wp;
                     if (first != my_wp) {
                         for (int k = 0; k < g_route_ahead_count && brain.route_len < 12; k++)
@@ -10799,7 +11137,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     // start of it.
                     int start = -1;
                     for (int k = 0; k < brain.route_len && k <= 4 && start < 0; k++) {
-                        if (k > 0 && nav_special_find(brain.route_nodes[k - 1], brain.route_nodes[k]))
+                        if (k > 0 && motion_tx_is_required_link(brain.route_nodes[k - 1], brain.route_nodes[k]))
                             break;
                         if (brain.route_nodes[k] == prev_target)
                             start = k;
@@ -10810,7 +11148,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     // rather than going back to where it starts.
                     bool on_first_link = false;
                     if (start < 0 && brain.route_len >= 2 &&
-                        !nav_special_find(brain.route_nodes[0], brain.route_nodes[1])) {
+                        !motion_tx_is_required_link(brain.route_nodes[0], brain.route_nodes[1])) {
                         const real_point3d &la = g_nav.nodes[brain.route_nodes[0]].pos;
                         const real_point3d &lb = g_nav.nodes[brain.route_nodes[1]].pos;
                         float abx = lb.x - la.x, aby = lb.y - la.y;
@@ -10827,13 +11165,32 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     }
                     if (start < 0)
                         start = 0;
+                    const int landed_anchor = motion_tx_anchor_node(bot_slot, me->unit_index, now_tick, my_pos);
+                    if (start == 0 && landed_anchor >= 0 && brain.route_nodes[0] == landed_anchor &&
+                        brain.route_len >= 2 &&
+                        (motion_tx_is_required_link(brain.route_nodes[0], brain.route_nodes[1]) ||
+                         (g_surf.ready && surf_find_support(my_pos, 0.35f, 0.45f, 0.85f) >= 0) ||
+                         walkable_to(g_nav.nodes[brain.route_nodes[1]].pos, 0.5f))) {
+                        start = 1;
+                        on_first_link = true;
+                    }
                     brain.route_idx = start;
                     if (on_first_link)
                         brain.route_from_node = brain.route_nodes[0];
                     // Still on the same leg as before: remember where it started (a leg a bot keeps getting
                     // stuck on is taken out of the graph).
-                    if (start > 0 && brain.route_nodes[start] == prev_target && brain.route_nodes[start - 1] == prev_from)
+                    if (start > 0 && brain.route_nodes[start] == prev_target && brain.route_nodes[start - 1] == prev_from &&
+                        !motion_tx_recently_completed(bot_slot, me->unit_index, now_tick, prev_from, prev_target, my_pos))
                         brain.route_from_node = prev_from;
+                    if (landed_anchor >= 0 && brain.route_len == 1 && brain.route_nodes[0] == landed_anchor &&
+                        landed_anchor == dst_wp && fabsf(travel_destination.z - my_pos.z) < 1.0f &&
+                        (walkable_to(travel_destination, 1.5f) ||
+                         (g_surf.ready && surf_find_support(my_pos, 0.35f, 0.45f, 0.85f) >= 0 &&
+                          vec_dist_2d(my_pos, travel_destination) < 8.0f))) {
+                        brain.route_nodes[0] = -1;
+                        brain.route_idx = 0;
+                        brain.route_from_node = -1;
+                    }
                 } else if (!close_direct) {
                     // No way there along the graph from this waypoint: the bot is somewhere the graph does not
                     // lead out of (it jumped or fell onto something). Make for the nearest waypoint that does
@@ -10903,20 +11260,41 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
 
         if (brain.route_len > 0 && brain.route_nodes[0] >= 0) {
-            // Reached the waypoint being walked to: on to the next.
+            // Reached the waypoint being walked to: on to the next. Required transitions
+            // confirm arrival on the intended surface before advancing.
             while (brain.route_idx < brain.route_len - 1) {
-                const real_point3d &cp = g_nav.nodes[brain.route_nodes[brain.route_idx]].pos;
-                // (On its level: walking under a waypoint on the floor above is not reaching it.)
-                if (vec_dist_2d(my_pos, cp) >= reach || fabsf(cp.z - my_pos.z) >= 1.0f)
+                int cur_node = brain.route_nodes[brain.route_idx];
+                const real_point3d &cp = g_nav.nodes[cur_node].pos;
+                if (motion_tx_is_required_link(brain.route_from_node, cur_node)) {
+                    const s_motion_tx *atx = motion_tx_get(bot_slot);
+                    bool confirmed = (atx->phase != _motion_tx_none && atx->from_node == brain.route_from_node &&
+                        atx->to_node == cur_node)
+                        ? motion_tx_surface_confirmed(*atx, my_pos, on_ground)
+                        : (on_ground && vec_dist_2d(my_pos, cp) < reach && fabsf(cp.z - my_pos.z) < 0.75f);
+                    if (!confirmed)
+                        break;
+                    if (atx->phase != _motion_tx_none && atx->from_node == brain.route_from_node &&
+                        atx->to_node == cur_node) {
+                        motion_tx_note_completed(bot_slot, me->unit_index, now_tick, atx->from_node, atx->to_node,
+                            atx->kind, atx->takeoff, atx->land, my_pos, false);
+                    }
+                    motion_tx_clear(bot_slot);
+                } else if (vec_dist_2d(my_pos, cp) >= reach || fabsf(cp.z - my_pos.z) >= 1.0f) {
                     break;
-                brain.route_from_node = brain.route_nodes[brain.route_idx];
+                }
+                brain.route_from_node = cur_node;
                 brain.route_idx++;
             }
             // On the floor of a waypoint further along (mp_bots_surface.inl): got that far, whichever way it came.
             // (The floor's line to the next of them takes it from there: no waypoint has to be stood on.)
-            const int surf_here = g_surf.ready ? surf_find(my_pos, 0, 0.6f) : -1;
+            const int surf_here = g_surf.ready ? surf_find_support(my_pos, 0.22f, 0.45f, 0.55f) : -1;
+            const bool cur_leg_required = motion_tx_is_required_link(brain.route_from_node, brain.route_nodes[brain.route_idx]);
             bool surf_on_owner_last = false;
-            if (surf_here >= 0) {
+            const s_motion_tx &crossing = *motion_tx_get(bot_slot);
+            bool awaiting_landing = cur_leg_required && crossing.phase != _motion_tx_none &&
+                crossing.from_node == brain.route_from_node && crossing.to_node == brain.route_nodes[brain.route_idx] &&
+                !motion_tx_surface_confirmed(crossing, my_pos, on_ground);
+            if (surf_here >= 0 && !awaiting_landing && (!cur_leg_required || on_ground)) {
                 int owner = g_surf.rects[surf_here].owner;
                 if (owner < 0 || owner >= g_nav.count || fabsf(g_nav.nodes[owner].pos.z - my_pos.z) > 0.85f)
                     owner = -1;
@@ -10931,18 +11309,32 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 for (int k = last; k >= brain.route_idx; k--) {
                     if (brain.route_nodes[k] != owner)
                         continue;
+                    if (k == brain.route_idx && cur_leg_required) {
+                        if (crossing.phase != _motion_tx_none && crossing.from_node == brain.route_from_node &&
+                            crossing.to_node == brain.route_nodes[k]) {
+                            motion_tx_note_completed(bot_slot, me->unit_index, now_tick, crossing.from_node,
+                                crossing.to_node, crossing.kind, crossing.takeoff, crossing.land, my_pos, false);
+                        }
+                        motion_tx_clear(bot_slot);
+                    }
                     if (k < brain.route_len - 1) {
                         brain.route_from_node = brain.route_nodes[k];
                         brain.route_idx = k + 1;
                     } else {
                         surf_on_owner_last = true;
+                        if (brain.route_nodes[k] != dst_wp) {
+                            brain.route_tick = 0;
+                            if (cur_leg_required)
+                                brain.route_from_node = -1;
+                        }
                     }
                     break;
                 }
             }
             // A few times a second, look further along it for a waypoint that can be walked straight to. (Not on the
-            // floor: there the line along it does that.)
-            if (surf_here < 0 && ((now_tick + player_absolute_index) & 3) == 0 && brain.route_idx < brain.route_len - 1) {
+            // floor: there the line along it does that. Never smooth across a committed/required transition.)
+            if (surf_here < 0 && !cur_leg_required && !tx_committed &&
+                ((now_tick + player_absolute_index) & 3) == 0 && brain.route_idx < brain.route_len - 1) {
                 int last = brain.route_idx + 4 < brain.route_len - 1 ? brain.route_idx + 4 : brain.route_len - 1;
                 int further = furthest_walkable(brain.route_idx, last);
                 if (further > brain.route_idx) {
@@ -10975,6 +11367,28 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
         if (brain.route_step_node >= 0)
             nav_target = g_nav.nodes[brain.route_step_node].pos;
+        if (brain.route_step_node >= 0 && brain.route_from_node >= 0 &&
+            motion_tx_recently_completed(bot_slot, me->unit_index, now_tick,
+                brain.route_from_node, brain.route_step_node, my_pos)) {
+            tele_event(now_tick, bot_slot, "crossblock", brain.route_from_node, brain.route_step_node);
+            if (brain.route_idx < brain.route_len - 1 && brain.route_nodes[brain.route_idx] == brain.route_step_node) {
+                brain.route_from_node = brain.route_step_node;
+                brain.route_idx++;
+                brain.route_step_node = brain.route_nodes[brain.route_idx];
+                nav_target = g_nav.nodes[brain.route_step_node].pos;
+            } else {
+                brain.route_from_node = -1;
+                if (brain.route_step_node != dst_wp) {
+                    brain.route_tick = 0;
+                } else if (fabsf(travel_destination.z - my_pos.z) < 1.0f &&
+                    (walkable_to(travel_destination, 1.5f) ||
+                     (g_surf.ready && surf_find_support(my_pos, 0.35f, 0.45f, 0.85f) >= 0 &&
+                      vec_dist_2d(my_pos, travel_destination) < 8.0f))) {
+                    brain.route_step_node = -1;
+                    nav_target = travel_destination;
+                }
+            }
+        }
         // A link that takes a jump or a drop: to the take-off point first, then over to where it comes down.
         brain.leap_kind = 0;
         brain.leap_go = false;
@@ -10985,9 +11399,6 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 brain.leap_takeoff = sp->takeoff;
                 brain.leap_land = sp->land;
                 float to_take = vec_dist_2d(my_pos, sp->takeoff);
-                bool on_takeoff_level = fabsf(my_pos.z - sp->takeoff.z) < 0.6f;
-                bool past = vec_dist_2d(my_pos, sp->land) < vec_dist_2d(sp->takeoff, sp->land) - 0.2f &&
-                    to_take > 0.3f;
                 // Into a lift or onto a cannon: through the middle of it, the way it carries, not up to it and stop
                 // (a bot stopping a stride short of the pad never set it off).
                 auto walk_in = [&]() -> real_point3d {
@@ -11030,33 +11441,79 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         if (to_take < 1.6f)
                             brain.leap_until_tick = now_tick + 20;
                     }
-                } else if (now_tick < brain.leap_until_tick || past || !on_takeoff_level) {
-                    nav_target = sp->land; // in the air, or over already
-                } else if (sp->kind == _nav_special_drop) {
-                    // Aimed past where it comes down, so the bot walks on off the edge rather than slowing to a stop
-                    // over the landing (on a lip or a bevel it would stand there).
-                    float ddx = sp->land.x - sp->takeoff.x, ddy = sp->land.y - sp->takeoff.y;
-                    float dl = sqrtf(ddx * ddx + ddy * ddy);
-                    if (dl < 0.1f) {
-                        ddx = sp->land.x - my_pos.x;
-                        ddy = sp->land.y - my_pos.y;
-                        dl = sqrtf(ddx * ddx + ddy * ddy);
-                    }
-                    nav_target = sp->land;
-                    if (dl > 0.05f) {
-                        nav_target.x += ddx / dl * 1.0f;
-                        nav_target.y += ddy / dl * 1.0f;
-                    }
-                    brain.leap_until_tick = (to_take < 1.2f) ? now_tick + 20 : brain.leap_until_tick;
-                } else if (to_take > (sp->kind == _nav_special_gap ? 0.45f : 0.85f)) {
-                    // (Up onto something: the jump is taken from a stride out, as a player does, not from the foot of
-                    // it. Over a gap: from the edge, where the take-off is.)
-                    nav_target = sp->takeoff;
                 } else {
-                    nav_target = sp->land;
-                    brain.leap_go = true;
+                    float step_dx = my_pos.x - brain.last_pos.x;
+                    float step_dy = my_pos.y - brain.last_pos.y;
+                    float vel_x = 0.0f, vel_y = 0.0f;
+                    if (dt > 0.001f && step_dx * step_dx + step_dy * step_dy < 1.5f * 1.5f) {
+                        vel_x = step_dx / dt;
+                        vel_y = step_dy / dt;
+                    }
+                    motion_tx_plan_exec(bot_slot, now_tick, (unsigned char)sp->kind, sp->takeoff, sp->land,
+                        my_pos, vel_x, vel_y, on_ground, brain.leap_tick, brain.leap_until_tick, tx_phys, &tx_exec);
+                    has_tx_exec = true;
+                    nav_target = tx_exec.aim_target;
+                    brain.leap_go = tx_exec.want_jump;
+                    if (sp->kind == _nav_special_drop && on_ground && to_take < 1.2f && !tx_exec.backing_up)
+                        brain.leap_until_tick = now_tick + 20;
                 }
+                bool in_phantom_sp = (now_tick >= my_unit->unit.last_in_phantom_volume_time &&
+                    now_tick - my_unit->unit.last_in_phantom_volume_time <= 8);
+                bool sp_committed = false;
+                if (sp->kind == _nav_special_lift)
+                    sp_committed = in_phantom_sp || brain.launched || (my_pos.z > sp->takeoff.z + 0.45f);
+                else if (sp->kind == _nav_special_cannon)
+                    sp_committed = in_phantom_sp || brain.launched;
+                else if (sp->kind == _nav_special_teleporter)
+                    sp_committed = to_take < 1.0f || (vec_dist_2d(my_pos, sp->land) < 3.5f && fabsf(my_pos.z - sp->land.z) < 2.0f);
+                else
+                    sp_committed = has_tx_exec ? tx_exec.committed : (!on_ground || now_tick < brain.leap_until_tick);
+                motion_tx_track(bot_slot, me->unit_index, now_tick, tx_speed, tx_gravity, brain.route_from_node,
+                    brain.route_step_node, (unsigned char)sp->kind, sp->takeoff, sp->land, sp_committed, my_pos, on_ground,
+                    &tx_phys);
+                // Lining up for a crossing: briefly yield if a teammate occupies the landing; if it stays
+                // blocked, delay this directional leg and choose another way.
+                if (!in_vehicle && on_ground && !sp_committed && to_take < 1.9f &&
+                    (sp->kind <= _nav_special_gap || sp->kind == _nav_special_lift)) {
+                    bool ally_on_land = false;
+                    if (team_game) {
+                        int my_side = bot_know_side(player_absolute_index);
+                        for (int p = 0; p < 16; ++p) {
+                            const s_obj_player &o = g_obj_players[p];
+                            if (p == bot_slot || !o.present || !o.alive || o.side != my_side)
+                                continue;
+                            if (vec_dist_2d(o.pos, sp->land) < 0.85f && fabsf(o.pos.z - sp->land.z) < 1.0f) {
+                                ally_on_land = true;
+                                break;
+                            }
+                        }
+                    }
+                    int yact = motion_tx_landing_yield(bot_slot, now_tick, ally_on_land,
+                        !under_pressure && !best_enemy_unit);
+                    if (yact == 1) {
+                        brain.leap_go = false;
+                        brain.leap_until_tick = 0;
+                        waiting_landing = true;
+                        nav_target = my_pos;
+                    } else if (yact == 2) {
+                        brain.leap_go = false;
+                        brain.leap_until_tick = 0;
+                        motion_delay_leg(brain.motion, brain.route_from_node, brain.route_step_node, now_tick);
+                        motion_tx_clear(bot_slot);
+                        brain.route_tick = 0;
+                    }
+                }
+            } else if (nav_node_on_object(brain.route_from_node) != nav_node_on_object(brain.route_step_node)) {
+                const real_point3d &from_p = g_nav.nodes[brain.route_from_node].pos;
+                const real_point3d &to_p = g_nav.nodes[brain.route_step_node].pos;
+                bool plat_commit = (vec_dist_2d(my_pos, to_p) < 1.8f);
+                motion_tx_track(bot_slot, me->unit_index, now_tick, tx_speed, tx_gravity, brain.route_from_node,
+                    brain.route_step_node, _motion_tx_platform, from_p, to_p, plat_commit, my_pos, on_ground);
+            } else if (!tx_committed) {
+                motion_tx_clear(bot_slot);
             }
+        } else if (!tx_committed) {
+            motion_tx_clear(bot_slot);
         }
         // ---- Along the floor itself (mp_bots_surface.inl) ----
         // From where the bot stands to where the route leads next - the take-off of a jump or a drop, the furthest of
@@ -11064,8 +11521,23 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // its corners, the shortest way. Worked out again a few times a second; corners passed in between are dropped.
         // Off the floor (in the air, on a vehicle, somewhere it does not reach) the bot goes waypoint to waypoint as
         // before.
-        if (g_surf.ready && !in_vehicle && now_tick >= brain.leap_until_tick && !brain.leap_go &&
+        if (g_surf.ready && !in_vehicle && now_tick >= brain.leap_until_tick && !brain.leap_go && !tx_committed &&
+            !(has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.backing_up)) &&
             !nav_node_on_object(brain.route_from_node) && !nav_node_on_object(brain.route_step_node)) {
+            // Keep the local surface planner in sync with active temporary graph cuts and auto-reopen cleared blocks.
+            static long s_surf_cut_sync_tick = -1;
+            if (s_surf_cut_sync_tick != now_tick) {
+                s_surf_cut_sync_tick = now_tick;
+                surf_blocks_tick(now_tick);
+                surf_cut_blocks_begin();
+                for (int ci = 0; ci < NAV_TMP_CUTS; ++ci) {
+                    const s_nav_tmp_cut &c = g_nav_tmp_cuts[ci];
+                    if (c.a == 0 || c.until <= now_tick)
+                        continue;
+                    surf_cut_blocks_push((short)(c.a - 1), (short)(c.b - 1), c.pos,
+                        c.object != NONE ? 1.15f : 0.85f, c.until, c.object != NONE ? 300 : 180);
+                }
+            }
             real_point3d goal = nav_target;
             int goal_idx = -1;
             float max_len = 0.0f;
@@ -11083,7 +11555,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     int last = brain.route_idx + 3 < brain.route_len - 1 ? brain.route_idx + 3 : brain.route_len - 1;
                     for (int k = brain.route_idx + 1; k <= last; k++) {
                         int a = brain.route_nodes[k - 1], b = brain.route_nodes[k];
-                        if (a < 0 || b < 0 || nav_node_on_object(b) || nav_special_find(a, b))
+                        if (a < 0 || b < 0 || nav_node_on_object(b) || nav_special_find(a, b) ||
+                            g_nav.nodes[b].pos.z < g_nav.nodes[a].pos.z - 0.75f)
                             break;
                         graph_len += vec_dist(g_nav.nodes[a].pos, g_nav.nodes[b].pos);
                         goal_idx = k;
@@ -11094,10 +11567,59 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             } else {
                 max_len = vec_dist(my_pos, goal) * 2.0f + 4.0f;
             }
+            // Detect a parked vehicle or moved crate obstructing the immediate floor segment and route around it.
+            if (wanted && brain.surf_pt_count > 0 && ((now_tick + player_absolute_index) & 7) == 0) {
+                float dx = brain.surf_pts[0].x - my_pos.x, dy = brain.surf_pts[0].y - my_pos.y;
+                float d2d = sqrtf(dx * dx + dy * dy);
+                if (d2d > 0.45f) {
+                    float probe_len = d2d < 2.2f ? d2d : 2.2f;
+                    real_point3d pf = { my_pos.x, my_pos.y, my_pos.z + 0.55f };
+                    real_vector3d pd = { dx / d2d * probe_len, dy / d2d * probe_len,
+                        (brain.surf_pts[0].z - my_pos.z) * (probe_len / d2d) };
+                    collision_result hit;
+                    memset(&hit, 0, sizeof(hit));
+                    if (collision_test_vector(k_bot_world_solid_flags, false, &pf, &pd, me->unit_index, NONE, NONE, &hit) &&
+                        hit.type == _collision_result_object && hit.object_index != NONE &&
+                        hit.object_index != my_unit->object.parent_object_index && !bot_ray_static(pf, pd, 0)) {
+                        real_point3d opos;
+                        object_get_origin(hit.object_index, &opos);
+                        if (vec_dist_sq(opos, travel_destination) > 2.5f * 2.5f &&
+                            (!best_enemy_unit || hit.object_index != best_enemy_unit->object.parent_object_index)) {
+                            bool is_player = false;
+                            bool is_enemy_unit = false;
+                            for (int p = 0; p < 16; ++p) {
+                                const s_obj_player &o = g_obj_players[p];
+                                if (o.present && o.alive && o.unit == hit.object_index) {
+                                    is_player = true;
+                                    if (!team_game || o.side != bot_know_side(player_absolute_index))
+                                        is_enemy_unit = true;
+                                    break;
+                                }
+                            }
+                            if (!is_enemy_unit) {
+                                short r0 = -1, r1 = -1;
+                                int cur_r = surf_find_support(my_pos, 0.30f, 0.45f, 0.65f);
+                                for (int k = 0; cur_r >= 0 && k + 1 < brain.surf_rect_count; ++k) {
+                                    if (brain.surf_rects[k] == cur_r) {
+                                        r0 = brain.surf_rects[k];
+                                        r1 = brain.surf_rects[k + 1];
+                                        break;
+                                    }
+                                }
+                                surf_block_add(now_tick, r0, r1, (short)brain.route_from_node, (short)brain.route_step_node,
+                                    opos, is_player ? 0.75f : 1.15f, hit.object_index, is_player ? 60 : 300);
+                                brain.surf_pt_count = 0;
+                            }
+                        }
+                    }
+                }
+            }
             // (A line is kept for half a second unless where it leads moves or the bot is off it: worked out again
             // every few ticks, small changes of position swapped one corner for another and the bot wavered.)
             bool same_goal = vec_dist(goal, brain.surf_goal) <= 1.0f;
-            int here = surf_find(my_pos, 2);
+            int here = surf_find_support(my_pos, 0.35f, 0.45f, 0.85f);
+            if (here < 0)
+                here = surf_find(my_pos, 2);
             bool on_line = false;
             for (int k = 0; k < brain.surf_rect_count && !on_line; k++)
                 on_line = (brain.surf_rects[k] == here);
@@ -11110,14 +11632,16 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 int pc = 0, rc = 0;
                 float len = 0.0f;
                 const auto *avoid = brain.motion.crossing.until > now_tick ? &brain.motion.crossing : nullptr;
-                bool ok = surf_line(my_pos, goal, max_len, s_pts, &pc, 8, s_rects, &rc, 64, &len, avoid);
+                bool ok = surf_line(my_pos, goal, max_len, s_pts, &pc, 8, s_rects, &rc, 64, &len, avoid,
+                    &brain.motion, now_tick);
                 if (!ok && goal_idx > brain.route_idx && brain.route_step_node >= 0) {
                     // Not that far along the floor: the next waypoint only, for a while.
                     brain.surf_short_until = now_tick + 45;
                     goal_idx = brain.route_idx;
                     goal = g_nav.nodes[brain.route_step_node].pos;
                     max_len = vec_dist(my_pos, goal) * 1.4f + 2.0f;
-                    ok = surf_line(my_pos, goal, max_len, s_pts, &pc, 8, s_rects, &rc, 64, &len, avoid);
+                    ok = surf_line(my_pos, goal, max_len, s_pts, &pc, 8, s_rects, &rc, 64, &len, avoid,
+                        &brain.motion, now_tick);
                 }
                 brain.surf_tick = now_tick;
                 if (ok) {
@@ -11135,12 +11659,16 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 }
             }
             if (wanted && brain.surf_pt_count > 0) {
-                // Corners got to, or walked past, are behind it.
+                // Corners got to, or walked past, are behind it. Never pop an exposed corner early if the
+                // shortcut chord to the next corner leaves walkable surface.
+                float sm = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
                 while (brain.surf_pt_count > 1) {
                     const real_point3d &c0 = brain.surf_pts[0], &c1 = brain.surf_pts[1];
                     float past = (my_pos.x - c0.x) * (c1.x - c0.x) + (my_pos.y - c0.y) * (c1.y - c0.y);
                     float d0 = vec_dist_2d(my_pos, c0);
                     if (d0 >= 0.55f && (past <= 0.0f || d0 >= 1.2f))
+                        break;
+                    if (d0 >= 0.28f && !surf_segment_supported(my_pos, c1, sm, 0.45f, 0.55f, 1.8f))
                         break;
                     for (int k = 1; k < brain.surf_pt_count; k++)
                         brain.surf_pts[k - 1] = brain.surf_pts[k];
@@ -11187,16 +11715,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.route_step_node = -1;
         brain.route_tick = 0;
         brain.route_len = 0;
+        if (!tx_committed)
+            motion_tx_clear(bot_slot);
+        motion_tx_discard_pending(bot_slot);
     }
     if (approach_by_route && brain.route_step_node < 0 && now_tick < brain.approach_blocked_until_tick)
         approach_by_route = false;
-
-    bool on_ground;
-    {
-        real_point3d feet = { my_pos.x, my_pos.y, my_pos.z + 0.3f };
-        real_vector3d under = { 0.0f, 0.0f, -0.6f };
-        on_ground = bot_ray_solid(feet, under, me->unit_index, 0);
-    }
 
     // ---- 4. Aiming ----
     // The bot does nothing about an enemy until its reaction time has passed since first seeing them.
@@ -11775,6 +12299,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         travel_wait_for_screen(brain, (int)player_absolute_index, now_tick, my_pos);
     if (!waiting_screen)
         response.wait_until = 0;
+    // A deliberate pause at takeoff is not a stall. Dodges still win.
+    waiting_screen |= waiting_landing && !dodging && !sidestepping && !running_to_cover;
     const bool diverting = optional_step && !waiting_screen && travel_manoeuvre(brain, (int)player_absolute_index,
         now_tick, me->unit_index, my_pos, nav_target, vulnerable, hurry, &diversion_yaw);
     if (!optional_step)
@@ -11799,6 +12325,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.ground_branch = move_branch;
     }
 
+    const bool active_phys_cross = (has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.backing_up || tx_exec.committed)) ||
+        (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
+         motion_tx_get(bot_slot)->kind <= _motion_tx_gap);
     if (waiting_screen) {
         move_fwd = move_left = 0.0f;
     } else if (sidestepping || diverting) {
@@ -11842,7 +12371,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
     } else if (running_to_cover) {
         // Run for cover (the aim stays on the enemy if one is in view, so the bot shoots back as it goes).
-        float hdist = walk_toward(nav_target, 0.45f);
+        float hdist = walk_toward(nav_target, active_phys_cross ? 0.08f : 0.45f);
         trying_to_travel = (hdist > 0.8f);
         // Leaving a fight under fire: one jump on the way out makes the last shots harder to land.
         if (now_tick - brain.retreat_started_tick < 20 && now_tick - brain.last_damage_tick <= 10 &&
@@ -11870,9 +12399,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (brain.stuck_escape_ticks == 12 && move_fwd > 0.5f && now_tick >= brain.jump_cooldown_tick)
             do_jump(_bot_jump_unstick, 22);
     } else if (to_fight_spot || approach_by_route) {
-        float hdist = walk_toward(nav_target, 0.3f);
+        float hdist = walk_toward(nav_target, active_phys_cross ? 0.08f : 0.3f);
         trying_to_travel = (hdist > 0.8f);
-        if (hdist > 1.5f && !carried && !brain.surf_on && now_tick >= brain.no_cut_until_tick)
+        if (hdist > 1.5f && !carried && !brain.surf_on && !active_phys_cross && now_tick >= brain.no_cut_until_tick)
             move_left = clampf(move_left + (float)brain.strafe_dir * 0.30f, -1.0f, 1.0f);
     } else if (best_enemy_unit && !travel_with_contact) {
         bool i_am_weak = (retreating || (cur_shield <= 0.12f && best_enemy_unit->object.shield_vitality > 0.35f));
@@ -12069,7 +12598,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (now_tick < brain.gandhi_crouch_until_tick && !in_vehicle)
             flags |= (1UL << 0); // Held crouch: mid-air (Gandhi-hop) or a dip at the start of a strafe
     } else if (has_nav_target) {
-        float hdist = walk_toward(nav_target, direct_entry ? 0.06f : (holding ? 0.30f : 0.35f));
+        float hdist = walk_toward(nav_target, direct_entry ? 0.06f : (active_phys_cross ? 0.08f : (holding ? 0.30f : 0.35f)));
         trying_to_travel = (!holding && hdist > 0.8f);
         // Standing over or under the waypoint it is walking to, on another floor, is not having got there: it is
         // not getting there, and is dealt with as being stuck is (the leg is given up and another way found).
@@ -12128,18 +12657,26 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
     }
 
-    // A planned jump (a ledge, a railing, a gap: g_nav_special), from the take-off point once facing the landing.
-    // Crouching in the air lifts the feet over the edge, as a player does.
-    if (brain.leap_go && !in_vehicle && on_ground && now_tick - brain.leap_tick > 20) {
+    // A planned jump (a ledge, a railing, a gap: g_nav_special), from the take-off point once aligned with the landing.
+    // Mid-air crouch-tuck is driven by the committed crossing timer so takeoff keeps full standing run speed.
+    if (brain.leap_go && !in_vehicle && on_ground && !waiting_screen && !dodging && !sidestepping && !escaping &&
+        now_tick - brain.leap_tick > 16) {
         float to_land = atan2f(brain.leap_land.y - my_pos.y, brain.leap_land.x - my_pos.x);
+        float align_tol = has_tx_exec ? tx_exec.align_tol : 0.5f;
         // Going that way is what counts, not looking that way (the eyes may be on a corner or an enemy).
         bool going_there = (fabsf(move_fwd) > 0.3f || fabsf(move_left) > 0.3f) &&
-            fabsf(angle_diff(brain.yaw + atan2f(move_left, move_fwd), to_land)) < 0.5f;
-        if (going_there || fabsf(angle_diff(brain.yaw, to_land)) < 0.5f) {
-            do_jump(_bot_jump_ledge, 20, true);
+            fabsf(angle_diff(brain.yaw + atan2f(move_left, move_fwd), to_land)) < align_tol;
+        if (going_there || fabsf(angle_diff(brain.yaw, to_land)) < align_tol) {
+            if (fabsf(move_fwd) <= 0.3f && fabsf(move_left) <= 0.3f) {
+                float rel = angle_diff(brain.yaw, to_land);
+                move_fwd = cosf(rel);
+                move_left = sinf(rel);
+            }
+            do_jump(_bot_jump_ledge, 16, true);
+            motion_tx_note_jump(bot_slot, me->unit_index, now_tick, my_pos, &tx_phys);
             brain.leap_tick = now_tick;
-            brain.leap_until_tick = now_tick + 30;
-            brain.gandhi_crouch_until_tick = now_tick + 14;
+            brain.leap_until_tick = now_tick + (has_tx_exec ? tx_exec.leap_window_ticks : 30);
+            brain.gandhi_crouch_until_tick = 0;
             tele_event(now_tick, player_absolute_index, "leap", brain.leap_kind,
                 (long)(vec_dist_2d(my_pos, brain.leap_land) * 100.0f));
         }
@@ -12170,6 +12707,47 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     const bool entering = intent_kind == _intent_objective && task.kind == _bot_task_stand && !task_inside;
     bool pacing = motion_loop(brain.motion.foot, now_tick, walking_route &&
         (entering || vec_dist_sq(my_pos, travel_destination) > 2.25f), my_pos, travel_destination, false);
+    // Independent detection for repeated false success / lack of displacement during active travel,
+    // without depending on the ordinary stuck gate and without penalizing intentional holds or combat.
+    {
+        const bool nav_travel_expected = route_active && !holding && !waiting_screen && !sidestepping &&
+            !dodging && !diverting && !in_vehicle && !on_portal_ride && !riding_lift &&
+            !best_enemy_unit && !retreating && brain.mode != _bot_mode_hold &&
+            now_tick - brain.last_damage_tick > 20 && brain.stuck_escape_ticks <= 0 &&
+            (entering || vec_dist_sq(my_pos, travel_destination) > 2.25f ||
+             fabsf(my_pos.z - travel_destination.z) >= 0.85f);
+        if (record && nav_travel_expected) record->state|=64;
+        int stall_from = brain.route_from_node;
+        int stall_to = brain.route_step_node;
+        if (stall_from < 0 && brain.route_idx > 0 && brain.route_idx < brain.route_len)
+            stall_from = brain.route_nodes[brain.route_idx - 1];
+        if (stall_to < 0 && brain.route_idx >= 0 && brain.route_idx < brain.route_len && brain.route_nodes[0] >= 0)
+            stall_to = brain.route_nodes[brain.route_idx];
+        int delay_from = -1, delay_to = -1;
+        int nav_stall = motion_stall_check(bot_slot, me->unit_index, now_tick, nav_travel_expected,
+            my_pos, travel_destination, stall_from, stall_to, &delay_from, &delay_to);
+        if (nav_stall != _motion_stall_none) {
+            if (delay_from >= 0 && delay_to >= 0)
+                motion_delay_leg(brain.motion, delay_from, delay_to, now_tick);
+            if (brain.surf_on)
+                motion_delay_crossing(brain, my_pos, now_tick);
+            tele_event(now_tick, bot_slot,
+                nav_stall == _motion_stall_false_success ? "crossfalse" : "navstall",
+                delay_from, delay_to);
+            motion_tx_clear(bot_slot);
+            motion_tx_discard_pending(bot_slot);
+            brain.leap_kind = 0;
+            brain.leap_go = false;
+            brain.leap_until_tick = 0;
+            brain.surf_on = false;
+            brain.surf_pt_count = 0;
+            brain.route_tick = 0;
+            brain.route_len = 0;
+            brain.route_step_node = -1;
+            brain.route_from_node = -1;
+            brain.no_cut_until_tick = now_tick + 120;
+        }
+    }
     // Getting nowhere: four seconds and not a world unit from where it was, with somewhere still to go, and not
     // holding a spot, fighting, falling back or riding. Whatever kept it still (a waypoint just over its head,
     // a stop short of a pad, a step it reads as "there"), that is being stuck, and is dealt with as such.
@@ -12199,6 +12777,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     if (trying_to_travel && !dodging && !waiting_screen && !on_portal_ride)
         brain.stuck_travel_ticks++;
+    if (bot_tele_on())
+        travel_observe(brain, now_tick, player_absolute_index, my_pos, intent_kind, on_ground, in_vehicle);
     if (pacing || now_tick - brain.stuck_check_tick >= 26) {
         float moved = vec_dist(my_pos, brain.stuck_check_pos);
         // Stuck means having tried to walk somewhere for the whole of the last second and got nowhere. (A bot
@@ -12217,6 +12797,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (pacing || (tried_throughout && moved < 0.42f && !on_portal_ride && !in_vehicle && !holding && !dodging)) {
             brain.motion.foot.last_tick = 0;
             bot_telemetry_note_stuck(my_pos);
+            if (bot_tele_on())
+                travel_stall(brain, now_tick, player_absolute_index, my_pos, nav_target, intent_kind, pacing);
             if (pacing)
                 tele_event(now_tick, player_absolute_index, "pacing", brain.route_from_node, brain.route_step_node);
             bool on_leg = route_active && bot_on_leg(my_pos, brain.route_from_node, brain.route_step_node, 1.0f);
@@ -12419,7 +13001,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
 
     // Obstacle steering while travelling (sees BSP + ALL Forge crates, containers, ramps & scenery!).
-    bool steering = (!in_vehicle && !dodging &&
+    // Suppress obstacle whiskers/crate repulsion while lining up for or executing a surveyed physical crossing,
+    // so a climbable ledge or crate face never steers the bot sideways off takeoff.
+    const bool crossing_exec = !in_vehicle && !dodging &&
+        ((has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.want_jump || tx_exec.committed || tx_exec.backing_up)) ||
+         brain.leap_tick == now_tick ||
+         (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
+          motion_tx_get(bot_slot)->kind <= _motion_tx_gap));
+    bool steering = (!in_vehicle && !dodging && !crossing_exec &&
         (!best_enemy_unit || route_active) &&
         (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f));
     if (steering) {
@@ -12437,7 +13026,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             real_vector3d fwd_ray = { dir_x * 1.15f, dir_y * 1.15f, 0.0f };
             float t_knee = 1.0f, t_chest = 1.0f;
             bool hit_knee = bot_ray_solid(knee, fwd_ray, me->unit_index, &t_knee);
-            bool hit_chest = bot_ray_solid(chest, fwd_ray, me->unit_index, &t_chest);
+            bool hit_chest = bot_ray_solid(chest, fwd_ray, me->unit_index, &t_chest, 0,
+                record ? &record->obstacle_normal : nullptr);
+            if (record && hit_chest) {
+                record->state|=32;
+                record->obstacle={chest.x+t_chest*fwd_ray.i,chest.y+t_chest*fwd_ray.j,chest.z+t_chest*fwd_ray.k};
+            }
             bool can_jump_now = (now_tick >= brain.jump_cooldown_tick);
             // Something chest-high right ahead that is clear above head height is a ledge to jump onto rather
             // than a wall to walk around, when the way on is higher up (crouching in the air to clear it).
@@ -12631,8 +13225,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                         float blen = sqrtf(blend_x * blend_x + blend_y * blend_y);
                         if (blen > 0.05f) {
                             float sep_yaw = atan2f(blend_y, blend_x);
-                            // Never let separation steer a bot off a Construct ledge or Narrows bridge!
-                            if (ground_toward(sep_yaw, 0.95f, 2.2f)) {
+                            // Never let separation steer a bot off a Construct ledge, Blackout catwalk or Narrows bridge!
+                            bool sep_safe = ground_toward(sep_yaw, 0.95f, 2.2f);
+                            if (sep_safe && g_surf.ready) {
+                                float sm = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
+                                real_point3d sp = { my_pos.x + cosf(sep_yaw) * 0.85f, my_pos.y + sinf(sep_yaw) * 0.85f, my_pos.z };
+                                if (surf_find_support(sp, sm, 0.45f, 0.55f) < 0 && drop_toward(sep_yaw, 0.95f, 1.0f) > 0.75f)
+                                    sep_safe = false;
+                            }
+                            if (sep_safe) {
                                 float rel = angle_diff(brain.yaw, sep_yaw);
                                 move_fwd = cosf(rel);
                                 move_left = sinf(rel);
@@ -12653,9 +13254,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 if (now_tick - brain.cliff_held_tick > 45)
                     brain.cliff_held_ticks = 0;
                 // (Not along the floor's line: it only crosses floor (mp_bots_surface.inl). Turned off it, round
-                // something in the way, the edge is looked for as before.)
-                bool along_line = brain.surf_on && fabsf(angle_diff(move_yaw,
-                    atan2f(nav_target.y - my_pos.y, nav_target.x - my_pos.x))) < 0.5f;
+                // something in the way, or drifting toward a narrow edge, the edge is looked for as before.)
+                bool along_line = false;
+                if (brain.surf_on && fabsf(angle_diff(move_yaw,
+                    atan2f(nav_target.y - my_pos.y, nav_target.x - my_pos.x))) < 0.35f) {
+                    float sm = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
+                    real_point3d step_ahead = { my_pos.x + cosf(move_yaw) * 0.85f, my_pos.y + sinf(move_yaw) * 0.85f, my_pos.z };
+                    along_line = surf_find_support(step_ahead, sm, 0.45f, 0.55f) >= 0;
+                }
                 bool at_drop = (!along_line && brain.stuck_escape_ticks <= 0 && now_tick >= brain.leap_until_tick &&
                     !ground_toward(move_yaw, 1.10f, guard_drop));
                 if (at_drop && nav_target.z < my_pos.z - 1.0f) {
@@ -12766,8 +13372,24 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             tele_event(now_tick, player_absolute_index, "pban", brain.route_from_node, brain.route_step_node);
         }
     }
+    const s_motion_tx *air_tx = motion_tx_get(bot_slot);
+    const bool air_phys_cross = !in_vehicle && !on_ground && !brain.launched &&
+        (air_tx->phase == _motion_tx_commit || air_tx->phase == _motion_tx_exit) &&
+        air_tx->kind >= _motion_tx_hop && air_tx->kind <= _motion_tx_gap;
     bool in_air = (!on_ground && fabsf(moved_up) > 0.004f);
-    if (!in_vehicle && in_air && !brain.launched) {
+    if (air_phys_cross) {
+        float vel_x = 0.0f, vel_y = 0.0f;
+        if (dt > 0.001f && moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j < 1.5f * 1.5f) {
+            vel_x = moved_vec.i / dt;
+            vel_y = moved_vec.j / dt;
+        }
+        float wx = 0.0f, wy = 0.0f;
+        if (motion_tx_air_steer(*air_tx, my_pos, vel_x, vel_y, tx_phys.run_speed, &wx, &wy)) {
+            float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
+            move_fwd = wx * cy + wy * sy;
+            move_left = -wx * sy + wy * cy;
+        }
+    } else if (!in_vehicle && in_air && !brain.launched) {
         if (brain.jump_air && now_tick - brain.last_jump_tick < 60) {
             if (brain.jump_dir_valid) {
                 float rel = angle_diff(brain.yaw, brain.jump_dir_yaw);
@@ -12832,12 +13454,35 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             trust_leap = to_take < 1.6f && fabsf(angle_diff(going, to_land)) < 0.6f &&
                 (brain.leap_kind != _nav_special_gap || to_take > 0.3f || brain.leap_tick == now_tick);
         }
+        if (!trust_leap && on_ground && motion_tx_committed(bot_slot, now_tick)) {
+            const s_motion_tx *atx = motion_tx_get(bot_slot);
+            if (atx->kind >= _motion_tx_hop && atx->kind <= _motion_tx_gap) {
+                float to_land = atan2f(atx->land.y - my_pos.y, atx->land.x - my_pos.x);
+                if (fabsf(angle_diff(going, to_land)) < 0.7f &&
+                    (atx->kind != _motion_tx_gap || vec_dist_2d(my_pos, atx->takeoff) > 0.3f || brain.leap_tick == now_tick))
+                    trust_leap = true;
+            }
+        }
         // Standing somewhere players do not walk (up on a railing, out on the rim of the map): the only way to go
-        // is back toward where they do.
+        // is back toward where they do (preferring the nearest walkable surface on this storey).
         if (on_ground && !off_map && !trust_leap && brain.stuck_escape_ticks <= 0 && !nav_floor_known(my_pos)) {
-            int back = nav_find_nearest(my_pos);
-            if (back >= 0) {
-                const real_point3d &bp = g_nav.nodes[back].pos;
+            real_point3d bp = my_pos;
+            bool have_back = false;
+            if (g_surf.ready) {
+                int near_r = surf_find(my_pos, 3, 1.0f);
+                if (near_r >= 0) {
+                    bp = surf_closest_point(near_r, my_pos);
+                    have_back = true;
+                }
+            }
+            if (!have_back) {
+                int back = nav_find_nearest(my_pos);
+                if (back >= 0) {
+                    bp = g_nav.nodes[back].pos;
+                    have_back = true;
+                }
+            }
+            if (have_back) {
                 float bx = bp.x - my_pos.x, by = bp.y - my_pos.y;
                 if (bx * cosf(going) + by * sinf(going) < 0.0f) {
                     float rel = angle_diff(brain.yaw, atan2f(by, bx));
@@ -12888,9 +13533,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // was knocked or slid off somewhere beside the way, and the way itself is sound.
         bool floor_ahead = false;
         if (on_ground && !off_map && g_surf.ready) {
+            float sm = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
             real_point3d a1 = { my_pos.x + cosf(going) * 0.75f, my_pos.y + sinf(going) * 0.75f, my_pos.z };
             real_point3d a2 = { my_pos.x + cosf(going) * 1.5f, my_pos.y + sinf(going) * 1.5f, my_pos.z };
-            floor_ahead = surf_find(a1, 0, 0.6f) >= 0 && surf_find(a2, 0, 0.6f) >= 0;
+            floor_ahead = surf_find_support(a1, sm, 0.45f, 0.55f) >= 0 &&
+                surf_find_support(a2, sm, 0.45f, 0.55f) >= 0;
         }
         if (on_ground && !off_map && brain.stuck_escape_ticks <= 0 && !floor_ahead) {
             int falls = g_nav.fall_count < 16 ? g_nav.fall_count : 16;
@@ -12942,22 +13589,61 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         }
         if (trust_leap)
             off_map = false;
-        // Project the body's motion, including sideways drift, beyond the fixed foot probes.
-        // Slow on approach to an exposed edge. Missing survey data alone never stops a bot:
-        // the live floor test also has to fail. Leave deliberate drops and launches alone.
-        bool check_momentum = on_ground && !on_portal_ride && !trust_leap && !hopping_down &&
-            !(flags & (1UL << 1)) && now_tick >= brain.leap_until_tick && moved_len > 0.015f &&
-            moved_len < 0.5f && moved_vec.i * cosf(going) + moved_vec.j * sinf(going) > 0.0f;
-        if (check_momentum && !off_map && !dodging && drop < 0.45f && !brain.leap_kind) {
-            float ahead = clampf(moved_len * 0.38f / dt + g_phys.radius, 0.0f, 1.6f);
-            if (ahead > 0.85f) {
-                real_point3d projected = { my_pos.x + moved_vec.i * ahead / moved_len,
-                    my_pos.y + moved_vec.j * ahead / moved_len, my_pos.z };
-                if ((!g_surf.ready || surf_find(projected, 0, 0.6f) < 0) &&
-                    !ground_toward(atan2f(moved_vec.j, moved_vec.i), ahead, lethal)) {
-                    move_fwd *= 0.65f;
-                    move_left *= 0.65f;
+        // Project the body's motion, including sideways drift and dodges, beyond the fixed foot probes.
+        // Slow or counter-brake on approach to an exposed edge. Missing survey data alone never stops a bot:
+        // the live floor test also has to fail. Leave deliberate drops, jumps and launches alone.
+        const bool intend_drop = (brain.route_step_node >= 0 && brain.route_step_node < g_nav.count &&
+            g_nav.nodes[brain.route_step_node].pos.z < my_pos.z - 0.9f && !off_map && drop > 0.75f);
+        const float foot_radius = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
+        const float speed_now = (dt > 0.001f) ? (moved_len / dt) : 0.0f;
+        bool check_momentum = on_ground && !on_portal_ride && !trust_leap && !tx_committed && !hopping_down &&
+            !intend_drop && !(flags & (1UL << 1)) && now_tick >= brain.leap_until_tick &&
+            moved_len > 0.015f && moved_len < 0.5f;
+        auto projected_exposed = [&](float yaw, float dist) -> bool {
+            real_point3d proj = { my_pos.x + cosf(yaw) * dist, my_pos.y + sinf(yaw) * dist, my_pos.z };
+            if (g_surf.ready && surf_find_support(proj, foot_radius, 0.45f, 0.55f) >= 0)
+                return false;
+            float pd = drop_toward(yaw, dist, lethal);
+            if (pd > 90.0f)
+                return true;
+            if (pd > 0.9f && !hopping_down && brain.stuck_escape_ticks <= 0) {
+                real_point3d pland = { proj.x, proj.y, my_pos.z - pd };
+                if (!nav_floor_known(pland))
+                    return true;
+            }
+            return false;
+        };
+        if (check_momentum && !off_map && drop < 0.45f && !brain.leap_kind) {
+            float moved_yaw = atan2f(moved_vec.j, moved_vec.i);
+            float d_near = clampf(speed_now * 0.16f + foot_radius, 0.35f, 0.90f);
+            float d_stop = clampf(speed_now * 0.34f + foot_radius, 0.65f, 1.50f);
+            float align = (moved_vec.i * cosf(going) + moved_vec.j * sinf(going)) / moved_len;
+            if (projected_exposed(moved_yaw, d_near)) {
+                if (record) record->state|=2048;
+                float back = atan2f(-moved_vec.j, -moved_vec.i);
+                bool back_safe = ground_toward(back, 0.4f, 0.7f) && ground_toward(back, 0.75f, 0.7f);
+                if (align > 0.15f) {
+                    move_fwd = 0.0f;
+                    move_left = 0.0f;
+                    if (back_safe) {
+                        float brake = clampf(speed_now * 0.30f, 0.0f, 0.85f);
+                        move_fwd = brake * cosf(angle_diff(brain.yaw, back));
+                        move_left = brake * sinf(angle_diff(brain.yaw, back));
+                    }
+                } else if (back_safe) {
+                    // Turning along an exposed corner: damp outward carry while keeping safe inward steering.
+                    float brake = clampf(speed_now * 0.20f, 0.0f, 0.55f);
+                    move_fwd = clampf(move_fwd * 0.65f + brake * cosf(angle_diff(brain.yaw, back)), -1.0f, 1.0f);
+                    move_left = clampf(move_left * 0.65f + brake * sinf(angle_diff(brain.yaw, back)), -1.0f, 1.0f);
+                } else {
+                    move_fwd *= 0.50f;
+                    move_left *= 0.50f;
                 }
+            } else if (d_stop > 0.80f && align > 0.10f && projected_exposed(moved_yaw, d_stop)) {
+                if (record) record->state|=4096;
+                float scale = dodging ? 0.55f : 0.42f;
+                move_fwd *= scale;
+                move_left *= scale;
             }
         }
         if (on_ground && off_map) {
@@ -12966,7 +13652,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             move_left = 0.0f;
             // A neutral stick still lets momentum carry the body over the lip. Brake
             // against actual travel for this tick only if there is footing behind.
-            if (check_momentum) {
+            if (check_momentum && (moved_vec.i * cosf(going) + moved_vec.j * sinf(going) > 0.0f ||
+                projected_exposed(atan2f(moved_vec.j, moved_vec.i), clampf(speed_now * 0.18f + foot_radius, 0.35f, 0.90f)))) {
                 float back = atan2f(-moved_vec.j, -moved_vec.i);
                 if (ground_toward(back, 0.4f, 0.7f) && ground_toward(back, 0.75f, 0.7f)) {
                     float brake = clampf(moved_len * 0.30f / dt, 0.0f, 0.85f);
@@ -13020,9 +13707,30 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             }
             brain.edge_stop_tick = now_tick;
         }
+    } else if (!in_vehicle && on_ground && !on_portal_ride && !brain.leap_kind && !tx_committed &&
+        now_tick >= brain.leap_until_tick && !(flags & (1UL << 1))) {
+        // Neutral stick still lets inertia carry a bot over a lip (e.g., pausing behind cover or stopping after a dodge).
+        float moved_len = sqrtf(moved_vec.i * moved_vec.i + moved_vec.j * moved_vec.j);
+        if (moved_len > 0.025f && moved_len < 0.5f && dt > 0.001f) {
+            float foot_radius = g_phys.radius > 0.05f ? clampf(g_phys.radius, 0.18f, 0.28f) : 0.22f;
+            float d_near = clampf((moved_len / dt) * 0.18f + foot_radius, 0.35f, 0.90f);
+            float moved_yaw = atan2f(moved_vec.j, moved_vec.i);
+            real_point3d proj = { my_pos.x + cosf(moved_yaw) * d_near, my_pos.y + sinf(moved_yaw) * d_near, my_pos.z };
+            bool surf_ok = g_surf.ready && surf_find_support(proj, foot_radius, 0.45f, 0.55f) >= 0;
+            if (!surf_ok && drop_toward(moved_yaw, d_near, 3.6f) > 90.0f) {
+                float back = atan2f(-moved_vec.j, -moved_vec.i);
+                if (ground_toward(back, 0.4f, 0.7f) && ground_toward(back, 0.75f, 0.7f)) {
+                    float brake = clampf(moved_len * 0.32f / dt, 0.0f, 0.85f);
+                    move_fwd = brake * cosf(angle_diff(brain.yaw, back));
+                    move_left = brake * sinf(angle_diff(brain.yaw, back));
+                }
+            }
+        }
     }
     if (now_tick < brain.gandhi_crouch_until_tick && !best_enemy_unit && !in_vehicle)
         flags |= (1UL << 0); // crouch held in the air to clear a ledge
+    if (!in_vehicle && motion_tx_want_crouch(bot_slot, now_tick, on_ground))
+        flags |= (1UL << 0); // mid-air crouch-tuck for committed hop/climb/gap
     if (retreating && brain.has_cover && brain.cover_crouch && !in_vehicle &&
         vec_dist_2d(my_pos, brain.cover_pos) < 1.35f)
         flags |= (1UL << 0); // crouch behind low-wall / crate cover while recharging shields!
@@ -13836,6 +14544,21 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     action->facing.pitch = brain.pitch;
     action->move.x = clampf(move_fwd, -1.0f, 1.0f);
     action->move.y = clampf(move_left, -1.0f, 1.0f);
+    if (bot_tele_on()) {
+        auto &trace = brain.travel_trace;
+        int layers = (g_surf.ready ? 1 : 0) | (places_ready() ? 2 : 0);
+        if (!trace.sampled || layers != trace.layers) {
+            trace.layers = layers;
+            tele_event(now_tick, player_absolute_index, "layers", layers, g_nav.count);
+        }
+        if (!trace.sampled || trace.branch != move_branch || trace.intent != intent_kind) {
+            trace.branch = move_branch;
+            trace.intent = intent_kind;
+            tele_event(now_tick, player_absolute_index, "steer", intent_kind, move_branch);
+            tele_event(now_tick, player_absolute_index, "stick", (long)(action->move.x * 100), (long)(action->move.y * 100));
+        }
+        trace.sampled = true;
+    }
     action->primary = primary_trigger;
     action->secondary = 0.0f;
     action->flags = flags;
@@ -13845,6 +14568,62 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     action->zoom = desired_zoom;
     action->velocity_exceeds_motion_tracker_threshold =
         ((flags & (1UL << 0)) == 0 && (move_fwd * move_fwd + move_left * move_left) > 0.25f);
+
+    if (record) {
+        auto &f=*record;
+        f.pos=my_pos;
+        const auto &v=my_unit->object.translational_velocity;
+        f.velocity={v.i,v.j,v.k};
+        f.goal=travel_destination;
+        f.target=nav_target;
+        f.intent=intent_kind;
+        f.task=task.kind;
+        f.plan=brain.plan_kind;
+        f.focus=brain.focus_why;
+        f.branch=move_branch;
+        f.mode=brain.mode;
+        f.state|=(on_ground?1:0)|(holding?2:0)|(in_vehicle?4:0)|(has_nav_target?8:0)|
+            (route_active?16:0)|(tx_landed?256:0)|(dodging?512:0)|(retreating?1024:0);
+        f.buttons=(int)flags;
+        f.from=brain.route_from_node;
+        f.step=brain.route_step_node;
+        f.cursor=brain.route_idx;
+        f.length=brain.route_len;
+        f.route_state=brain.route_state;
+        for (int i=0;i<f.length && i<12;++i) f.route[i]=brain.route_nodes[i];
+        const auto &cross=*motion_tx_get(bot_slot);
+        f.phase=cross.phase;
+        f.speed_trait=tx_speed;
+        f.gravity_trait=tx_gravity;
+        f.kind=cross.kind;
+        f.src=cross.src_rect;
+        f.dst=cross.dst_rect;
+        f.takeoff=cross.takeoff;
+        f.landing=cross.land;
+        f.forward=action->move.x;
+        f.left=action->move.y;
+        f.yaw=brain.yaw;
+        f.pitch=brain.pitch;
+        f.shield=cur_shield;
+        f.place=my_place;
+        f.threat=my_place>=0 ? g_pic_threat[bot_slot][my_place] : -1;
+        f.human=-1;
+        for (int i=0;i<16;++i) {
+            const auto &p=g_obj_players[i];
+            if (p.present && p.alive && !p.bot && (f.human<0 ||
+                vec_dist_sq(p.pos,my_pos)<vec_dist_sq(f.human_pos,my_pos))) {
+                f.human=i;
+                f.human_pos=p.pos;
+            }
+        }
+        record_push(g_record_history[bot_slot],f,record_write);
+        static long last_record_flush=-1;
+        if (g_record_file && (f.bookmark || now_tick%30==0) && !g_record_stopped && last_record_flush!=now_tick) {
+            if (fflush(g_record_file)!=0)
+                record_stop("botsim FRAMES stopped=flush\n");
+            last_record_flush=now_tick;
+        }
+    }
 
     return true;
 }

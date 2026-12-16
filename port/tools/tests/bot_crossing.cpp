@@ -1,0 +1,194 @@
+// Standalone regression for the Narrows landing and route cursor, with synthetic floor queries.
+#include <cassert>
+#include <cstring>
+#include <cmath>
+#include <cstdio>
+constexpr int NONE = -1;
+struct real_point3d { float x,y,z; };
+struct { int count,built_for_scenario; struct { int kind; real_point3d pos; } nodes[801]; } g_nav;
+struct { bool ready; struct { int rect_count; } h; struct { int owner; } rects[2]; } g_surf;
+static int surf_find_support(const real_point3d &p,float,float,float) { return p.z>60.75f?1:0; }
+static bool surf_rect_alive(int) { return true; }
+int g_nav_special_count=1;
+struct s_bot_motion { int delays; };
+void motion_delay_leg(s_bot_motion &m,int,int,long) { ++m.delays; }
+float vec_dist_2d(real_point3d a,real_point3d b) { return hypotf(a.x-b.x,a.y-b.y); }
+float vec_dist_sq(real_point3d a,real_point3d b) { float v=vec_dist_2d(a,b); return v*v+(a.z-b.z)*(a.z-b.z); }
+float vec_dist(real_point3d a,real_point3d b) { return sqrtf(vec_dist_sq(a,b)); }
+static void tele_event(long,long,const char*,long,long) {}
+bool bot_map_has_link(...) { return true; }
+void *nav_special_find(int,int) { return nullptr; }
+static void leg_result(int,int,int,long,bool) {}
+#include "../../sdk/online/mp_bots_crossing.inl"
+
+int main()
+{
+    g_nav.count=801;
+    g_surf.ready=true;
+    g_surf.h.rect_count=2;
+    g_surf.rects[1].owner=709;
+    g_nav.nodes[31].pos={-2.66f,27.04f,60.90f};
+    real_point3d depart={-.93f,25.16f,60.53f}, land={-1.33f,25.56f,60.90f};
+    assert(vec_dist(land,g_nav.nodes[31].pos)>1.2f);
+    motion_tx_track(1,45,3207,1,1,709,31,_motion_tx_hop,depart,land,true,depart,false);
+    assert(!motion_tx_surface_confirmed(*motion_tx_get(1),depart,true));
+    assert(!motion_tx_surface_confirmed(*motion_tx_get(1),land,false));
+    bool aborted=false,landed=false;
+    s_bot_motion m={};
+    motion_tx_validate(1,45,3208,false,1,1,land,true,m,&aborted,&landed);
+    assert(landed && !aborted && !m.delays);
+    short nodes[]={709,31,2};
+    int idx=1,from=709;
+    auto consume=[&](int tick,int len,int goal) {
+        return motion_tx_consume_route(1,45,tick,nodes,len,&idx,&from,goal,nullptr,nullptr);
+    };
+    assert(consume(3208,2,31)==_motion_tx_consume_final_dest && from==-1);
+    assert(consume(3208,2,31)==_motion_tx_consume_none);
+    assert(motion_tx_anchor_node(1,45,3209,land)==31);
+    assert(!motion_tx_track(1,45,3209,1,1,709,31,_motion_tx_hop,depart,land,true,land,true));
+    assert(!motion_tx_recently_completed(1,45,3209,709,31,depart));
+    assert(!motion_tx_recently_completed(1,46,3209,709,31,land));
+    for (int len=2;len<=3;len++) {
+        idx=1; from=709;
+        motion_tx_note_completed(1,45,3210,709,31,_motion_tx_hop,depart,land,land,true);
+        assert(consume(3210,len,2)==(len==2?_motion_tx_consume_final_replan:_motion_tx_consume_mid));
+        assert(idx==2 && from==31);
+    }
+    int stalls=0;
+    for (int tick=3300; tick<3500; ++tick) {
+        int result=motion_stall_check(1,45,tick,tick>=3400,land,{5,5,60},709,31,nullptr,nullptr);
+        if (tick<3400) assert(result==_motion_stall_none);
+        if (result==_motion_stall_no_disp) ++stalls;
+    }
+    assert(stalls==1);
+    // Repeated reports without moving should cause a detour. Real traversals
+    // of the same short step should remain available after walking back.
+    s_motion_tx tx={};
+    tx.from_node=709; tx.to_node=31;
+    tx.takeoff=depart; tx.land=land;
+    for (int moving=0;moving<=1;moving++) {
+        motion_stall_reset(1,45);
+        tx.commit_pos=moving ? depart : land;
+        for (int tick=3600;tick<=3650;tick+=50) {
+            tx.commit_tick=tick-1;
+            motion_stall_note_land(1,45,tick,tx,land);
+        }
+        int a,b;
+        int result=motion_stall_check(1,45,3650,true,land,{5,5,60},709,31,&a,&b);
+        if (moving) assert(result==_motion_stall_none);
+        else assert(result==_motion_stall_false_success && a==709 && b==31);
+    }
+    // High climb (+1.08 wu) execution: alignment, no past-trap below landing, physics crouch-tuck
+    // through apex, in-air steering, bounded backoff/retry and progress-aware bounded deadlines.
+    g_nav.nodes[403].pos={0.0f,0.0f,60.00f};
+    g_nav.nodes[565].pos={0.70f,0.0f,61.08f};
+    real_point3d climb_take={0.0f,0.0f,60.00f}, climb_land={0.70f,0.0f,61.08f};
+    s_motion_tx_phys phys=motion_tx_default_phys(1.0f,1.0f);
+    s_motion_tx_exec ex={};
+    motion_tx_clear(2);
+    motion_tx_done_clear(2);
+    motion_stall_reset(2,77);
+    // Lateral approach aligns behind takeoff instead of jumping sideways.
+    motion_tx_plan_exec(2,3995,_motion_tx_climb,climb_take,climb_land,{0.10f,0.85f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.want_jump && ex.aim_target.x<climb_take.x);
+    // Forward of takeoff but still on the lower deck must still jump (never suppressed by `past`).
+    motion_tx_plan_exec(2,3996,_motion_tx_climb,climb_take,climb_land,{0.45f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(ex.want_jump && ex.in_takeoff_zone && !ex.committed && ex.aim_target.x>climb_land.x);
+    // Entry remains uncommitted until the actual takeoff jump; mid-air crouch stays active past apex.
+    motion_tx_track(2,77,4000,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,false,{0.10f,0.0f,60.00f},true,&phys);
+    assert(motion_tx_get(2)->phase==_motion_tx_entry);
+    motion_tx_note_jump(2,77,4000,{0.10f,0.0f,60.00f},&phys);
+    assert(motion_tx_get(2)->phase==_motion_tx_commit && motion_tx_get(2)->attempts==1);
+    assert(!motion_tx_want_crouch(2,4000,true));
+    assert(motion_tx_want_crouch(2,4014,false));
+    assert(motion_tx_want_crouch(2,4022,false));
+    assert(motion_tx_want_crouch(2,4027,false));
+    assert(!motion_tx_want_crouch(2,4027,true));
+    // Closed-loop in-air steering corrects lateral drift while climbing and damps overshoot above deck.
+    float wx=0.0f,wy=0.0f;
+    assert(motion_tx_air_steer(*motion_tx_get(2),{0.35f,0.30f,60.85f},1.5f,1.0f,phys.run_speed,&wx,&wy) && wx>0.5f && wy<-0.3f);
+    assert(motion_tx_air_steer(*motion_tx_get(2),{0.68f,0.0f,61.12f},2.0f,0.0f,phys.run_speed,&wx,&wy) && wx<-0.5f);
+    // Missed attempt #1 jammed under the ledge triggers one bounded backoff, then attempt #2 lands.
+    s_bot_motion m_retry={};
+    for (int tick=4001;tick<=4020;++tick) {
+        real_point3d p={0.35f,0.0f,60.00f+0.05f*(float)(tick-4000)};
+        motion_tx_validate(2,77,tick,false,1.0f,1.0f,p,false,m_retry,&aborted,&landed,&phys);
+        assert(!aborted && !landed);
+        motion_tx_track(2,77,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,p,false,&phys);
+    }
+    motion_tx_validate(2,77,4024,false,1.0f,1.0f,{0.55f,0.0f,60.00f},true,m_retry,&aborted,&landed,&phys);
+    assert(!aborted && !landed);
+    motion_tx_plan_exec(2,4024,_motion_tx_climb,climb_take,climb_land,{0.55f,0.0f,60.00f},0.0f,0.0f,true,4000,4032,phys,&ex);
+    assert(ex.backing_up && !ex.want_jump && ex.aim_target.x<0.0f);
+    motion_tx_plan_exec(2,4029,_motion_tx_climb,climb_take,climb_land,{0.0f,0.0f,60.00f},0.0f,0.0f,true,4000,4032,phys,&ex);
+    assert(!ex.backing_up && ex.want_jump);
+    motion_tx_note_jump(2,77,4030,{0.0f,0.0f,60.00f},&phys);
+    assert(motion_tx_get(2)->attempts==2 && motion_tx_get(2)->max_commit_ticks<=105);
+    for (int tick=4031;tick<=4057;++tick) {
+        real_point3d p={0.02f*(float)(tick-4030),0.0f,60.00f+0.04f*(float)(tick-4030)};
+        motion_tx_validate(2,77,tick,false,1.0f,1.0f,p,false,m_retry,&aborted,&landed,&phys);
+        assert(!aborted && !landed);
+        motion_tx_track(2,77,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,p,false,&phys);
+    }
+    motion_tx_validate(2,77,4058,false,1.0f,1.0f,climb_land,true,m_retry,&aborted,&landed,&phys);
+    assert(landed && !aborted && !m_retry.delays);
+    // Exhausted attempt #2 landing back on the takeoff floor aborts promptly without stalling.
+    s_bot_motion m_fail={};
+    motion_tx_clear(3);
+    motion_tx_done_clear(3);
+    motion_stall_reset(3,78);
+    motion_tx_track(3,78,5000,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,false,climb_take,true,&phys);
+    motion_tx_note_jump(3,78,5000,climb_take,&phys);
+    for (int tick=5001;tick<=5012;++tick) {
+        motion_tx_validate(3,78,tick,false,1.0f,1.0f,{0.2f,0.0f,60.6f},false,m_fail,&aborted,&landed,&phys);
+        motion_tx_track(3,78,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,{0.2f,0.0f,60.6f},false,&phys);
+    }
+    motion_tx_note_jump(3,78,5020,climb_take,&phys);
+    for (int tick=5021;tick<=5030;++tick) {
+        motion_tx_validate(3,78,tick,false,1.0f,1.0f,{0.2f,0.0f,60.6f},false,m_fail,&aborted,&landed,&phys);
+        motion_tx_track(3,78,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,{0.2f,0.0f,60.6f},false,&phys);
+    }
+    motion_tx_validate(3,78,5031,false,1.0f,1.0f,climb_take,true,m_fail,&aborted,&landed,&phys);
+    assert(aborted && !landed && m_fail.delays==1);
+    // Grounded no-progress stall aborts before the full flight deadline; entry stall is also bounded.
+    s_bot_motion m_stall={};
+    motion_tx_clear(4);
+    motion_tx_done_clear(4);
+    motion_stall_reset(4,79);
+    motion_tx_track(4,79,6000,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,climb_take,true,&phys);
+    int stall_abort_tick=-1;
+    for (int tick=6001;tick<=6040;++tick) {
+        motion_tx_validate(4,79,tick,false,1.0f,1.0f,climb_take,true,m_stall,&aborted,&landed,&phys);
+        if (aborted) { stall_abort_tick=tick; break; }
+        motion_tx_track(4,79,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,true,climb_take,true,&phys);
+    }
+    assert(stall_abort_tick==6027 && m_stall.delays==1);
+    s_bot_motion m_entry={};
+    motion_tx_clear(5);
+    motion_tx_done_clear(5);
+    motion_stall_reset(5,80);
+    motion_tx_track(5,80,7000,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,false,{-2.0f,0.0f,60.00f},true,&phys);
+    int entry_abort_tick=-1;
+    for (int tick=7001;tick<=7100;++tick) {
+        motion_tx_validate(5,80,tick,false,1.0f,1.0f,{-2.0f,0.0f,60.00f},true,m_entry,&aborted,&landed,&phys);
+        if (aborted) { entry_abort_tick=tick; break; }
+        motion_tx_track(5,80,tick,1.0f,1.0f,403,565,_motion_tx_climb,climb_take,climb_land,false,{-2.0f,0.0f,60.00f},true,&phys);
+    }
+    assert(entry_abort_tick==7091 && m_entry.delays==1);
+    // Gap run-up: standing still at the lip triggers a single bounded backoff, then launches at speed.
+    real_point3d gap_take={0.0f,0.0f,60.00f}, gap_land={2.5f,0.0f,60.00f};
+    long nom_dl=motion_tx_commit_deadline(_motion_tx_gap,gap_take,gap_land,1.0f,motion_tx_default_phys(1.0f,1.0f));
+    long lowg_dl=motion_tx_commit_deadline(_motion_tx_gap,gap_take,gap_land,0.5f,motion_tx_default_phys(1.0f,0.5f));
+    assert(nom_dl>=50 && lowg_dl>nom_dl && lowg_dl<=105);
+    motion_tx_clear(6);
+    motion_tx_done_clear(6);
+    motion_stall_reset(6,81);
+    motion_tx_track(6,81,8000,1.0f,1.0f,403,565,_motion_tx_gap,gap_take,gap_land,false,{-0.10f,0.0f,60.00f},true,&phys);
+    motion_tx_plan_exec(6,8001,_motion_tx_gap,gap_take,gap_land,{-0.10f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(ex.backing_up && !ex.want_jump && ex.aim_target.x<0.0f);
+    motion_tx_plan_exec(6,8006,_motion_tx_gap,gap_take,gap_land,{-0.45f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.backing_up);
+    motion_tx_plan_exec(6,8010,_motion_tx_gap,gap_take,gap_land,{-0.10f,0.0f,60.00f},2.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.backing_up && ex.want_jump && ex.align_tol<0.45f);
+    puts("Crossing and stall checks passed");
+}

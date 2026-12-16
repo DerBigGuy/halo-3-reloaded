@@ -1,0 +1,100 @@
+# Offline route lab
+
+## Follow-up after play_0049
+
+Run the repeated-failure cases first with this command. The match number counts MS headers from one. Cases with observed failures show the number of attempts and distinct player slots. The ordinary route and the new teammate's path can differ even when neither is physically reliable.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+python -B port/tools/botsim/lab.py --checks --map "$root/bot_maps/map580_e1_ffd32973.bin" --log "$root/bot_logs/play_0049.log" --failures 4 --flight --out "$root/botsim-lab/rat-reliability"
+```
+
+The recorder uses binary append, checks that the file is empty and flushes the header before logging `FRAMES ready=1`. The earlier exclusive mode failed on the Windows legacy CRT. Search for `FRAMES stopped=` to distinguish path, append, seek, header, write, flush and size-limit failures. Neither the text log nor a synthetic capture proves that a new game recorded usable frames.
+
+The route lab now asks a separate question after two distinct bots fail the same directed special crossing. Can a teammate still reach the destination, and does it use the same crossing? The white overlay shows the teammate's route. The live planner keeps all legal links. Costs fade over 600 ticks, clear on a successful traversal and reset when the graph is rebuilt. Equivalent launches on the same deck get a smaller penalty after corroboration. In free-for-all mode each bot learns privately. The experiment models a team even when the source layout was played in free-for-all.
+
+For the next playtest, check 403 to 565 on Rat's Nest and 709 to 31 on Narrows. Compare legmiss, legavoid and legopen with crossstart, crossfail and crossadv. The new pursuit event records commitment to a settled holder. Press records whether an incidental rival displaced the hunt. For a controlled comparison of pursuit only, use the simulation pursuit mask 16 and rotate slots.
+
+## Offline calibration
+
+Collect frames from different maps, then run the following from the repository root with the actual filenames. Reserve the evaluation map for validation. Fit the gravity candidate on uninterrupted arcs with standard gravity traits and known takeoff and landing. The fit rejects short, discontinuous or obstructed samples. It requires five accepted arcs per map on at least two non-target maps with consistent medians. Use captures from one physics ruleset. A fit to the recorder's ground probes still needs independent validation.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+python -B port/tools/botsim/calibrate.py "$root/bot_logs/play_0050.frames" "$root/bot_logs/play_0051.frames" --out "$root/botsim-lab/gravity.json"
+python -B port/tools/botsim/lab.py --map "$root/bot_maps/map380_e3_db6f68c5.bin" --log "$root/bot_logs/play_0049.log" --flight --calibration "$root/botsim-lab/gravity.json" --out "$root/botsim-lab/held-out"
+```
+
+The calibration block in score.json compares median absolute timing error on jointly timed links and lists lost nominal arrivals. It leaves the baseline predictions and live game unchanged. Never tune jump speed or steering from gravity alone.
+
+## Check prediction quality against an actual match
+
+Use the one-based number of the MS header in a text log. This example reads saved predictions without a build. Omit --score to compile one temporary fixture and simulate all supported observed links serially. Use a separate output directory for each model revision.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+python -B port/tools/botsim/quality.py "$root/bot_logs/play_0048.log" --match 5 --map "$root/bot_maps/map380_e3_db6f68c5.bin" --score "$root/botsim-lab/flight-narrows/score.json" --strict
+```
+
+Reports in botsim-lab/quality-check include a JSON accounting of every start and CSV rows for scored attempts with player, tick and directed edge. The checker validates survey dimensions and node counts. Cached predictions must also match graph and surface hashes, layout, mode and physics. Old logs do not prove layout identity. Verify the cache when variants have similar geometry.
+
+Agreement compares a nominal advance against a logged landing. A landing cannot prove subsequent progress. Failure recall measures how many recorded failures the model anticipated. The majority reference always picks the most frequent recorded result in the scored subset. It is a descriptive sanity check, not a held-out estimate. The timing summary takes one median signed error per directed link among joint successes, then reports signed and absolute medians and nearest-rank p90. Missing or ambiguous evidence stays outside the denominator.
+
+Strict mode returns 1 after writing reports if the sample lacks outcomes or timed links, has event inconsistencies, scores under half the starts, or fails to beat the majority reference. Half coverage is a diagnostic heuristic. Invalid inputs return 2. A clean result alone never approves a gameplay change.
+
+## Capture a movement incident
+
+Run `python -B port/tools/botsim/travel.py <log>` to check the recorder startup or stop message, companion header, complete frame count and incomplete tail before interpreting a session.
+
+With the existing local bot_logs.on playtest switch enabled, the next rebuilt game writes a matching play_NNNN.frames file beside the text log on the first saved incident. No frames are sent to the community telemetry service. The recorder uses roughly 730 KiB of rolling history and caps each session at 64 MiB. Check the text log for FRAMES stop messages. A sudden exit can leave the last window incomplete.
+
+Press F8 once during play to mark the active bots. The normal key binding still runs. Set the launch environment variable HALO3_BOT_BOOKMARK_F to 1 through 12 to choose another function key or 0 to disable manual marks. The log lists MARK numbers. The inspector defaults to the marked bot closest to any living human. Use --slot for an explicit player. The nearest human can be a remote player.
+
+Failures, missing routes, repeated starts, stalls and falls can trigger windows automatically. Each window includes up to 90 previous ticks and 60 following ticks, subject to a six-second automatic cooldown per bot. A fall marker ends the previous life. Successful landing samples have 15 following ticks and a separate one-minute cooldown. Windows overlap without duplicate frames. They only cover the normal bot action path. Death, early returns, a new unit or a map change can shorten coverage. These event-biased samples cannot estimate a whole-match failure rate.
+
+Run these commands from the repository root. Change the bookmark number or use --incident N from the printed index. Retain the matching map cache and text log with the capture.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+$capture = Get-ChildItem "$root/bot_logs/play_*.frames" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$out = "$root/botsim-lab/incident"
+python -B port/tools/botsim/recorder.py $capture.FullName --bookmark 1 --out $out
+$case = Get-Content -Raw "$out/incident.json" | ConvertFrom-Json
+$e = $case.event
+$cache = "map{0}_e{1}_{2:x8}.bin" -f $e.map,$e.engine,([int]$e.layout)
+python -B port/tools/botsim/lab.py --incident "$out/incident.json" --map "$root/bot_maps/$cache" --out "$out/recheck"
+```
+
+Open incident.html to follow a bot, scrub captured samples and inspect movement and scored intents. Green highlights the final intent kind. Emergency and commitment rules can override the highest score or skip scoring altogether. Ground and forward normals come from existing bot probes, not a full physics contact manifold. Velocity differences are converted to acceleration at 30 Hz only for consecutive samples. Progress uses the previous goal for each step. Threat is the bot's current room estimate. The inspector uses the current layout cache, which can differ from live geometry.
+
+The lab prioritises extracted directed links and writes contact replay results into score.json. It passes captured positions, ground flags and movement traits to the production transition code using a two-node route. Missing ticks end an attempt. Mismatched takeoff or landing coordinates skip it. This isolates a transition decision while keeping movement fixed. It cannot predict the subsequent input or full match outcome. An incident with no saved graph link can still be inspected. Use a separate output directory per capture when keeping comparisons.
+
+## Surveyed flight probes
+
+Add `--flight` to the command below and choose a separate output folder. Use a version 3 cache with a surveyed surface and a matching log containing PH telemetry. For example, use `--out "$root/botsim-lab/flight-narrows"`. Flight comparisons require a baseline generated with the same physics, surface, probes and scenarios. The runner reports lost advances on shared links separately from links no longer selected.
+
+The optional pass uses recorded gravity, jump velocity and run speed. It samples each unique hop, climb, gap and drop on the planned, alternate and candidate routes at 30 Hz. Drops start at the lip of the surveyed rectangle. Nominal horizontal velocity aims for the surveyed landing with a run-speed cap. Other probes vary travel distance by 20 percent or apply a lateral displacement of 0.25 world units. Choose a link and probe in the viewer to see the arc and first contact.
+
+* An advance requires a supported arrival on the intended rectangle or destination deck, a single route handoff and suppression of an immediate restart. The checks use production floor lookup and transition code. A timeout means the transition expired before this model landed. An other_floor result means the bot accepted a different floor from the expected deck.
+* Floor geometry comes from surveyed cells. At the exact landing use the surveyed point height. Elsewhere use the rectangle midpoint and classify uncertain contacts with more than 0.08 vertical span as slope. Unmodelled links include jumps beyond the ballistic apex. There is no crouch, ledge assist, steering, wall, ceiling, moving object or player collision model. Success is conditional on the supplied trajectory. It does not establish that the live bot makes that approach.
+* Log timings pair starts and landings with matching elapsed ticks and exclude single-tick restarts. The comparison uses the median recorded duration for each observed link. Commitment can start before or after physical takeoff. Treat discrepancies as investigation leads.
+
+## Route sampling
+
+From the repository root in PowerShell, run the Narrows regression with Python 3 and clang++ on PATH.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+python -B port/tools/botsim/lab.py --checks --log "$root/bot_logs/play_0048.log" --goal -2.81 26.44 60.92 --out "$root/botsim-lab/narrows"
+```
+
+Open routes.html from the output directory. Rotate by dragging, scroll to zoom and scrub recorded samples on the first case. The lines include the surveyed takeoff and landing coordinates. The geometry is a waypoint graph. It has no collision mesh.
+
+For a comparison after an edit, repeat the command with a different output folder and add `--baseline "$root/botsim-lab/narrows/score.json"`. The command checks graph identity, query pairs, replay edge and movement limits. Lost paths, planner misses, invalid paths and failed checks return a nonzero exit. Category changes are for review. Keep the output separate from the game caches.
+
+* Select any local version 3 bot cache using `--map PATH`. The default requires a single Narrows Oddball cache. Omit the log and goal for general route sampling. A supplied goal gets roughly a third of the starts, using the nearest live node. The other starts and goals use a fixed seed. Use `--seed` and `--cases` to vary them.
+* The log reader selects the longest repeated start on the requested map and mode and collects nearby position samples from that match. It checks the directed edge exists. The log terrain identifier and saved layout identifier differ, so verify the trace aligns before interpreting other layouts.
+* The lab compiles the current production search, special lookup and motion delay into a temporary executable with a path observer. It checks the returned preview against the full parent chain. Live actors, dynamic portals, training bonuses and tactical costs are absent. Default movement limits are disabled. Set both `--jump` and `--gap` in world units to exercise reach filters.
+* Each reachable path gets a simulated failure on the reported edge when present, otherwise its middle leg. Remaining delays of 75, 150, 225 and 300 ticks correspond to costs of 3, 6, 9 and 12. The first different link may still use a similar crossing. The experimental second pass delays up to four links of the same type within 0.8 units of takeoff and 1.2 of landing. These thresholds are hypotheses. Candidates are the first distinct paths found, preferring the normal single penalty. No game settings or bot memory are changed.
+* A retained edge has a graph alternative but remains preferred through the sweep. An only route has no alternate under the tested limits. A distinct candidate may still fail in physics. Check travel time, actual displacement, landing success and new stalls in fresh telemetry before promoting a change.
+* With `--checks`, the runner also executes the log tests and standalone crossing, journey and director checks serially. The crossing fixture uses simulated decks. The viewer replays recorded positions and does not simulate new stick inputs.

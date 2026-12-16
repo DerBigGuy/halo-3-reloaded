@@ -12,6 +12,57 @@
 #define BOT_TELE_MAX_DOUBTS 64
 #define BOT_TELE_JSON_CAP (56 * 1024)
 
+// Local botsim/play-log only. Keep an episode open through a sidestep or
+// replanning the same leg. Moving sideways alone is not evidence of progress.
+static void travel_finish(s_bot_brain &brain, long now, long player, const char *reason)
+{
+    auto &t = brain.travel_trace;
+    tele_event(now, player, reason, now - t.start, t.retries);
+    t.active = false;
+}
+
+static void travel_observe(s_bot_brain &brain, long now, long player, const real_point3d &pos,
+    int intent, bool grounded, bool vehicle)
+{
+    auto &t = brain.travel_trace;
+    if (!t.active)
+        return;
+    float remaining = vec_dist(pos, t.target);
+    bool arrived = remaining < 0.85f && fabsf(pos.z - t.target.z) < 0.6f;
+    if (vehicle || now < t.start)
+        travel_finish(brain, now, player, "travelcut");
+    else if (grounded && vec_dist_sq(pos, t.origin) >= 0.75f * 0.75f &&
+        (t.distance - remaining >= 1.0f || (arrived && remaining < t.distance)))
+        travel_finish(brain, now, player, "travelgain");
+    else if (now - t.start >= 150)
+        travel_finish(brain, now, player, "traveltime");
+    else if (intent != t.start_intent && brain.route_step_node != t.step)
+        travel_finish(brain, now, player, "travelcut");
+}
+
+static void travel_stall(s_bot_brain &brain, long now, long player, const real_point3d &pos,
+    const real_point3d &goal, int intent, bool pacing)
+{
+    auto &t = brain.travel_trace;
+    if (t.active && (t.step != brain.route_step_node || t.from != brain.route_from_node))
+        travel_finish(brain, now, player, "travelcut");
+    if (t.active) {
+        ++t.retries;
+        return;
+    }
+    t.active = true;
+    t.start = now;
+    t.start_intent = intent;
+    t.retries = 0;
+    t.from = brain.route_from_node;
+    t.step = brain.route_step_node;
+    t.origin = pos;
+    t.target = t.step >= 0 && t.step < g_nav.count ? g_nav.nodes[t.step].pos : goal;
+    t.distance = vec_dist(pos, t.target);
+    tele_event(now, player, "travelstart", t.from, t.step);
+    tele_event(now, player, "travelwhy", intent, pacing ? 1 : 0);
+}
+
 struct s_bt_spot {
     real_point3d pos;
     unsigned short count;

@@ -44,13 +44,15 @@ static void motion_delay_crossing(s_bot_brain &b, const real_point3d &pos, long 
 {
     if (!b.surf_on || !g_surf.ready || b.surf_rect_count < 2)
         return;
-    int rect = surf_find(pos, 0, 0.6f);
+    int rect = surf_find_support(pos, 0.30f, 0.45f, 0.65f);
+    if (rect < 0)
+        rect = surf_find(pos, 1, 0.75f);
     if (rect < 0)
         return;
     for (int i = 0; i + 1 < b.surf_rect_count; ++i) {
         if (b.surf_rects[i] != rect)
             continue;
-        b.motion.crossing = { (short)rect, b.surf_rects[i + 1], now + 150 };
+        b.motion.crossing = { (short)rect, b.surf_rects[i + 1], now + 180 };
         b.surf_pt_count = 0; // force a new floor path even if the destination stays the same
         break;
     }
@@ -80,8 +82,12 @@ static bool motion_loop(s_motion_progress &m, long now, bool travelling, const r
     if (!travelling)
         return false;
     float discontinuity = driving ? 8.0f : 3.0f;
+    float z_jump = driving ? 3.5f : 1.5f;
+    float goal_shift = driving ? 6.0f : 3.0f;
     if (!m.last_tick || now < m.last_tick || now - m.last_tick > 15 ||
-        vec_dist_sq(pos, m.sample) > discontinuity * discontinuity) {
+        vec_dist_sq(pos, m.sample) > discontinuity * discontinuity ||
+        fabsf(pos.z - m.sample.z) > z_jump ||
+        vec_dist_sq(destination, m.destination) > goal_shift * goal_shift) {
         m.last_tick = m.sample_tick = now;
         m.active_ticks = 0;
         m.start = m.sample = pos;
@@ -126,9 +132,13 @@ static float motion_corner_speed(const s_bot_brain &b, const real_point3d &pos,
     float closing = (x * moved.i + y * moved.j) / (dist * dt);
     float radius = g_phys.radius > 0.0f ? g_phys.radius : 0.2f;
     float ahead = clampf(closing * 0.30f, 0.0f, 1.3f);
-    float near_turn = clampf((0.55f + radius + ahead - dist) / (radius + 0.45f), 0.0f, 1.0f);
+    real_point3d overshoot = { turn.x + (x / dist) * 0.65f, turn.y + (y / dist) * 0.65f, turn.z };
+    bool exposed = g_surf.ready && surf_find_support(overshoot, 0.22f, 0.45f, 0.55f) < 0;
+    float lead = exposed ? 0.72f : 0.55f;
+    float brake_max = exposed ? 0.64f : 0.42f;
+    float near_turn = clampf((lead + radius + ahead - dist) / (radius + 0.45f), 0.0f, 1.0f);
     float bend = clampf(1.0f - (x * dx + y * dy) / (dist * out), 0.0f, 1.0f);
-    return 1.0f - 0.42f * near_turn * bend;
+    return 1.0f - brake_max * near_turn * bend;
 }
 
 // Only rank directions that have already passed the live floor and obstruction tests.
@@ -147,7 +157,7 @@ static float motion_escape_score(const s_bot_brain &b, const real_point3d &pos, 
         score -= 0.85f;
     if (g_surf.ready) {
         real_point3d exit = { pos.x + 1.2f * x, pos.y + 1.2f * y, pos.z };
-        int rect = surf_find(exit, 0, 0.6f);
+        int rect = surf_find_support(exit, 0.20f, 0.45f, 0.55f);
         if (rect >= 0) {
             score += 0.35f;
             int place = place_of_node(g_surf.rects[rect].owner);
@@ -157,3 +167,5 @@ static float motion_escape_score(const s_bot_brain &b, const real_point3d &pos, 
     }
     return score;
 }
+
+#include "mp_bots_crossing.inl"

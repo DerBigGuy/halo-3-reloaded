@@ -93,6 +93,64 @@ static int director_exit_lane(int origin, int room)
     return lane;
 }
 
+// What one bot has done about its advice this life. A job it does not take
+// up is given back, and it is left alone for a few seconds.
+struct s_coach_record {
+    long unit, declined_until;
+    long post_since; // the advice whose post it has already stood at
+    int post_node;
+};
+static s_coach_record g_coach_record[16];
+
+static s_coach_record &coach_record(int p, long now)
+{
+    auto &r = g_coach_record[p];
+    if (r.unit != g_director.units[p] || r.declined_until > now + 90) {
+        r = {};
+        r.unit = g_director.units[p];
+        r.post_node = -1;
+    }
+    return r;
+}
+
+static bool coach_declined(int p, long now)
+{
+    return now < coach_record(p, now).declined_until;
+}
+
+// At a post, stop and watch from it for a while instead of wandering off and
+// being called straight back. False once it has done its time there, or when
+// its own task would not let it stay.
+static bool coach_stand(int p, const s_director_advice &a, long now)
+{
+    auto &r = coach_record(p, now);
+    auto &b = g_brains[p];
+    if (r.post_since != a.since) {
+        r.post_since = a.since;
+        r.post_node = -1;
+        const auto &pl = g_places.p[a.room];
+        const int options[2] = {pl.centre_node, pl.best_node};
+        for (int n : options)
+            if (n >= 0 && n < g_nav.count && vec_dist_sq(g_nav.nodes[n].pos, a.order.target) < 0.25f)
+                r.post_node = n;
+        if (r.post_node < 0 || now < b.hold_until_tick)
+            return false;
+        const auto &at = g_nav.nodes[r.post_node].pos;
+        if (b.task.kind != _bot_task_none && vec_dist_2d(at, b.task.pos) > b.task.radius * 1.5f + 2.0f)
+            return false;
+        s_bot_temper t;
+        bot_char_temper(p, &t);
+        b.hold_node = r.post_node;
+        b.hold_spot = at;
+        b.hold_until_tick = now + 90 + (long)(60.0f * t.patient);
+        b.hold_shift_tick = now + 45;
+        b.hold_on_arrival = false;
+        b.watch_next_tick = 0;
+        return true;
+    }
+    return r.post_node >= 0 && b.hold_node == r.post_node && now < b.hold_until_tick;
+}
+
 // Pick a real floor on a reachable path. Use the observed point itself
 // for a first check, then try unexplored outlets including other decks.
 static void director_send(int p, int role, int subject, const s_director_trace &trace,
@@ -104,7 +162,7 @@ static void director_send(int p, int role, int subject, const s_director_trace &
     const auto &me = d.view[p].allies[p];
     int here = g_pic_player_place[p];
     int origin = r.tick ? picture_place_of_pos(r.pos) : -1;
-    if (here < 0 || here >= g_places.count || (role != _dir_sweep && origin < 0))
+    if (here < 0 || here >= g_places.count || (role != _dir_sweep && origin < 0) || coach_declined(p, now))
         return;
     bool same = a.order.role == role && a.subject == subject && a.shared == shared &&
         (!r.tick || vec_dist_sq(a.anchor, r.pos) < 25.0f);
@@ -116,6 +174,24 @@ static void director_send(int p, int role, int subject, const s_director_trace &
         }
         bool arrived = remaining < 1.8f && fabsf(me.pos.z - a.order.target.z) < 1.25f;
         bool stalled = now - a.progress >= 105 || (me.delayed && now - a.since >= 45);
+        // Reserving a room is a promise to go there. If something else keeps
+        // winning, give the job up so a teammate can have it.
+        long taken_up = d.followed[p] > a.since ? d.followed[p] : a.since;
+        if (arrived && role == _dir_watch && !board.claimed[a.room] && now - a.since < 480 &&
+            coach_stand(p, a, now)) {
+            a.evidence = r.tick;
+            a.progress = now;
+            board.claimed[a.room] = board.busy[p] = true;
+            int lane = director_exit_lane(origin, a.room);
+            if (lane >= 0)
+                board.lane[lane] = true;
+            return;
+        }
+        if (!arrived && now - taken_up > 75) {
+            coach_record(p, now).declined_until = now + 90;
+            tele_event(now, p, "coachpass", role, a.room);
+            return;
+        }
         if (arrived) {
             d.checked[p][a.room] = now;
             board.checked[a.room] = now;
@@ -140,6 +216,10 @@ static void director_send(int p, int role, int subject, const s_director_trace &
         delta = {(r.pos.x - trace.previous.pos.x)*scale, (r.pos.y - trace.previous.pos.y)*scale,
             (r.pos.z - trace.previous.pos.z)*scale};
     }
+    s_bot_temper temper;
+    bot_char_temper(p, &temper);
+    // Those who like distance or a place to settle take the room's lookout.
+    const bool lookout = (role == _dir_watch || role == _dir_exit) && temper.reach + temper.patient > 0.4f;
     int best = -1;
     float high = -1e28f;
     real_point3d dest = {};
@@ -147,7 +227,9 @@ static void director_send(int p, int role, int subject, const s_director_trace &
         const auto &pl = g_places.p[i];
         if (pl.centre_node < 0 || pl.centre_node >= g_nav.count || !place_node_usable(pl.centre_node))
             continue;
-        auto target = g_nav.nodes[pl.centre_node].pos;
+        int post = lookout && pl.best_node >= 0 && pl.best_node < g_nav.count && place_node_usable(pl.best_node) &&
+            !bot_node_unreachable(&g_brains[p], pl.best_node, now) ? pl.best_node : pl.centre_node;
+        auto target = g_nav.nodes[post].pos;
         if (i == origin && role == _dir_check && r.source != _pic_heard && r.source != _pic_tracker)
             target = r.pos;
         if (vec_dist_sq(me.pos, target) < 4.0f)
@@ -170,6 +252,8 @@ static void director_send(int p, int role, int subject, const s_director_trace &
             if (role == _dir_watch && g_places.walk[i][origin] < opt.from_report)
                 opt.from_report = g_places.walk[i][origin];
         }
+        // The job determines which room needs attention. Its occupant chooses
+        // a post and approach using their own patience, reach and risk tolerance.
         float score = director_room_score(opt, role, now - r.tick);
         if (shared && (role == _dir_exit || role == _dir_watch)) {
             int lane = director_exit_lane(origin, i);
@@ -209,9 +293,16 @@ static int director_answer(const s_director_view &v, int caller, int role, int s
             continue;
         int at = g_pic_player_place[p];
         bool failed = (now < g_director.retry[p] && g_director.rejected[p] == room) ||
-            now < g_pic_noway_until[p][room];
+            now < g_pic_noway_until[p][room] || (v.allies[p].bot && coach_declined(p, now));
         walk[p] = at < 0 || failed ? 1e30f :
             g_places.walk[at][room] + 0.2f*vec_dist(v.allies[p].pos, trace.last.pos);
+        if (v.allies[p].bot && walk[p] < 1e28f) {
+            // The intent arbiter handles willingness. Rank responders by
+            // availability here, without giving team preference a second vote.
+            const auto &b = g_brains[p];
+            if (b.last_unit_index == v.allies[p].unit && b.last_shield < 0.35f && now - b.last_damage_tick <= 120)
+                walk[p] += 12.0f;
+        }
         const auto &a = g_director.advice[p];
         if (a.subject == subject && a.order.role == role && a.shared)
             incumbent = p;
@@ -343,8 +434,31 @@ static void director_coach(long now, const s_director_member *members)
         if (shared && !slayer && !hill && !friendly && focus.last.tick)
             director_answer(v, -1, _dir_check, carrier, focus, board, now);
 
-        for (int p = 0; p < 16; ++p) {
-            if (!available[p] || board.busy[p])
+        // Teammates with jobs of their own, people included, already watch the
+        // way out they are standing in. Send the others to the rest.
+        if (shared && focus.last.tick) {
+            int origin = picture_place_of_pos(focus.last.pos);
+            for (int p = 0; p < 16 && origin >= 0; ++p) {
+                const auto &m = v.allies[p];
+                int at = g_pic_player_place[p];
+                if (!m.live || available[p] || p == carrier || m.riding || at < 0 || at >= g_places.count ||
+                    g_places.walk[origin][at] > 14.0f ||
+                    m.velocity.i*m.velocity.i + m.velocity.j*m.velocity.j > 1.0f)
+                    continue;
+                int lane = director_exit_lane(origin, at);
+                if (lane >= 0)
+                    board.lane[lane] = true;
+            }
+        }
+
+        // Those already on a job keep their rooms. Only then are the rest given
+        // out, or a lower player number would take a room from under a teammate.
+        bool working[16];
+        for (int p = 0; p < 16; ++p)
+            working[p] = d.advice[p].order.role != _dir_free;
+        for (int turn = 0; turn < 32; ++turn) {
+            const int p = turn & 15;
+            if (working[p] != (turn < 16) || !available[p] || board.busy[p])
                 continue;
             if (shared && focus.last.tick) {
                 int role = hill || friendly || loose ? _dir_watch : _dir_exit;

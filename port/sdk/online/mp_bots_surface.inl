@@ -155,6 +155,311 @@ static int surf_find(const real_point3d &p, int near_cells = 1, float above = 1.
     return best;
 }
 
+// Precise world-space surface support check: tests the exact world AABB of each floor rectangle within
+// `xy_margin` horizontally and `[R.zlo - below, R.zhi + above]` vertically, ranking exact storey and interior
+// support first so stacked floors (bridges over ramps) and narrow catwalk edges stay distinct.
+static int surf_find_support(const real_point3d &p, float xy_margin, float below, float above,
+    bool include_pruned = false, float *out_dist_xy = nullptr)
+{
+    if (!g_surf.ready)
+        return -1;
+    const float cell = g_surf.h.cell;
+    if (xy_margin < 0.0f)
+        xy_margin = 0.0f;
+    int cx0 = (int)floorf((p.x - xy_margin - g_surf.h.x0) / cell);
+    int cx1 = (int)floorf((p.x + xy_margin - g_surf.h.x0) / cell);
+    int cy0 = (int)floorf((p.y - xy_margin - g_surf.h.y0) / cell);
+    int cy1 = (int)floorf((p.y + xy_margin - g_surf.h.y0) / cell);
+    if (cx0 < 0)
+        cx0 = 0;
+    if (cy0 < 0)
+        cy0 = 0;
+    if (cx1 >= g_surf.h.w)
+        cx1 = (int)g_surf.h.w - 1;
+    if (cy1 >= g_surf.h.h)
+        cy1 = (int)g_surf.h.h - 1;
+    if (cx0 > cx1 || cy0 > cy1)
+        return -1;
+    const int bx0 = cx0 / SURF_BUCKET, bx1 = cx1 / SURF_BUCKET;
+    const int by0 = cy0 / SURF_BUCKET, by1 = cy1 / SURF_BUCKET;
+    const float margin2 = xy_margin * xy_margin;
+    int best = -1;
+    float best_score = 1e9f;
+    float best_d2 = 0.0f;
+    for (int by = by0; by <= by1; ++by) {
+        for (int bx = bx0; bx <= bx1; ++bx) {
+            int b = by * g_surf.bw + bx;
+            for (int k = g_surf.bucket_first[b]; k < g_surf.bucket_first[b + 1]; ++k) {
+                int r = g_surf.bucket_list[k];
+                const s_surf_rect &R = g_surf.rects[r];
+                if (!include_pruned && !surf_rect_alive(r))
+                    continue;
+                if (p.z < R.zlo - below || p.z > R.zhi + above)
+                    continue;
+                float wx0 = g_surf.h.x0 + (float)R.x0 * cell;
+                float wx1 = g_surf.h.x0 + (float)(R.x1 + 1) * cell;
+                float wy0 = g_surf.h.y0 + (float)R.y0 * cell;
+                float wy1 = g_surf.h.y0 + (float)(R.y1 + 1) * cell;
+                float dx = (p.x < wx0) ? (wx0 - p.x) : ((p.x > wx1) ? (p.x - wx1) : 0.0f);
+                float dy = (p.y < wy0) ? (wy0 - p.y) : ((p.y > wy1) ? (p.y - wy1) : 0.0f);
+                float d2 = dx * dx + dy * dy;
+                if (d2 > margin2)
+                    continue;
+                float dz = (p.z < R.zlo) ? (R.zlo - p.z) : ((p.z > R.zhi) ? (p.z - R.zhi) : 0.0f);
+                float span = (R.zhi > R.zlo) ? (R.zhi - R.zlo) : 0.0f;
+                float score = dz * 3.0f + sqrtf(d2) + 0.05f * span;
+                if (score < best_score) {
+                    best_score = score;
+                    best = r;
+                    best_d2 = d2;
+                }
+            }
+        }
+    }
+    if (best >= 0 && out_dist_xy)
+        *out_dist_xy = sqrtf(best_d2);
+    return best;
+}
+
+// Nearest point safely inside floor rectangle `r` (inset slightly so narrow bridges pull toward their center).
+static real_point3d surf_closest_point(int r, const real_point3d &p)
+{
+    const s_surf_rect &R = g_surf.rects[r];
+    const float cell = g_surf.h.cell;
+    float wx0 = g_surf.h.x0 + (float)R.x0 * cell;
+    float wx1 = g_surf.h.x0 + (float)(R.x1 + 1) * cell;
+    float wy0 = g_surf.h.y0 + (float)R.y0 * cell;
+    float wy1 = g_surf.h.y0 + (float)(R.y1 + 1) * cell;
+    float ix = (wx1 - wx0) * 0.45f;
+    float iy = (wy1 - wy0) * 0.45f;
+    if (ix > 0.18f)
+        ix = 0.18f;
+    if (iy > 0.18f)
+        iy = 0.18f;
+    real_point3d out = {
+        clampf(p.x, wx0 + ix, wx1 - ix),
+        clampf(p.y, wy0 + iy, wy1 - iy),
+        clampf(p.z, R.zlo, R.zhi),
+    };
+    return out;
+}
+
+// Bounded chord support check along a->b (up to `max_probe_dist`) so corner-popping never cuts across a drop.
+static bool surf_segment_supported(const real_point3d &a, const real_point3d &b, float xy_margin,
+    float below, float above, float max_probe_dist = 1.8f)
+{
+    if (!g_surf.ready)
+        return false;
+    float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist < 0.15f)
+        return surf_find_support(b, xy_margin, below, above) >= 0;
+    float span = dist < max_probe_dist ? dist : max_probe_dist;
+    int steps = (int)ceilf(span / 0.35f);
+    if (steps < 2)
+        steps = 2;
+    if (steps > 6)
+        steps = 6;
+    for (int i = 1; i <= steps; ++i) {
+        float frac = (span * ((float)i / (float)steps)) / dist;
+        real_point3d pt = { a.x + dx * frac, a.y + dy * frac, a.z + dz * frac };
+        if (surf_find_support(pt, xy_margin, below, above) < 0)
+            return false;
+    }
+    return true;
+}
+
+// ---- Temporary dynamic blockages (parked vehicles, moved crates, occupied doors) ----
+// Bounded footprint and soft decaying detour costs so local surface planning routes around obstacles
+// without ever blocking an entire room or permanently disconnecting the only exit.
+
+#define SURF_MAX_BLOCKS 24
+#define SURF_MAX_CUT_BLOCKS 32
+
+struct s_surf_block {
+    short from_rect, to_rect;
+    short owner_a, owner_b;
+    real_point3d pos;
+    float radius;
+    long object;
+    long until;
+    long hold;
+};
+
+static s_surf_block g_surf_blocks[SURF_MAX_BLOCKS];
+static int g_surf_block_end;
+static s_surf_block g_surf_cut_blocks[SURF_MAX_CUT_BLOCKS];
+static int g_surf_cut_block_count;
+static long g_surf_block_scenario = -1;
+static long g_surf_block_tick = -1;
+
+static void surf_blocks_reset(void)
+{
+    memset(g_surf_blocks, 0, sizeof(g_surf_blocks));
+    g_surf_block_end = 0;
+    memset(g_surf_cut_blocks, 0, sizeof(g_surf_cut_blocks));
+    g_surf_cut_block_count = 0;
+    g_surf_block_tick = -1;
+}
+
+static void surf_block_add(long now_tick, short from_rect, short to_rect, short owner_a, short owner_b,
+    const real_point3d &pos, float radius, long object, long hold)
+{
+    if (g_surf_block_scenario != g_nav.built_for_scenario) {
+        surf_blocks_reset();
+        g_surf_block_scenario = g_nav.built_for_scenario;
+    }
+    radius = clampf(radius, 0.45f, 1.25f);
+    if (hold < 30)
+        hold = 30;
+    if (hold > 450)
+        hold = 450;
+    int slot = -1;
+    int oldest = 0;
+    for (int i = 0; i < SURF_MAX_BLOCKS; ++i) {
+        const s_surf_block &b = g_surf_blocks[i];
+        if (b.until > now_tick) {
+            bool same_obj = (object != NONE && b.object == object);
+            bool same_portal = (from_rect >= 0 && to_rect >= 0 && b.from_rect == from_rect && b.to_rect == to_rect);
+            bool same_spot = (object == NONE && b.object == NONE && fabsf(b.pos.z - pos.z) < 1.0f &&
+                vec_dist_2d(b.pos, pos) < 0.65f);
+            if (same_obj || same_portal || same_spot) {
+                slot = i;
+                break;
+            }
+        } else if (slot < 0) {
+            slot = i;
+        }
+        if (g_surf_blocks[i].until < g_surf_blocks[oldest].until)
+            oldest = i;
+    }
+    if (slot < 0)
+        slot = oldest;
+    s_surf_block &dst = g_surf_blocks[slot];
+    if (slot >= g_surf_block_end)
+        g_surf_block_end = slot + 1;
+    dst.from_rect = from_rect;
+    dst.to_rect = to_rect;
+    dst.owner_a = owner_a;
+    dst.owner_b = owner_b;
+    dst.pos = pos;
+    dst.radius = radius;
+    dst.object = object;
+    dst.until = now_tick + hold;
+    dst.hold = hold;
+}
+
+static void surf_blocks_tick(long now_tick)
+{
+    if (g_surf_block_scenario != g_nav.built_for_scenario) {
+        surf_blocks_reset();
+        g_surf_block_scenario = g_nav.built_for_scenario;
+        return;
+    }
+    if (now_tick == g_surf_block_tick || (now_tick % 15) != 0)
+        return;
+    g_surf_block_tick = now_tick;
+    for (int i = 0; i < SURF_MAX_BLOCKS; ++i) {
+        s_surf_block &b = g_surf_blocks[i];
+        if (b.until <= 0)
+            continue;
+        bool clear = (now_tick >= b.until);
+        if (!clear && b.object != NONE) {
+            if (!object_try_and_get_unsafe_and_verify_type(b.object, _object_mask_all)) {
+                clear = true;
+            } else {
+                real_point3d cur;
+                object_get_origin(b.object, &cur);
+                if (vec_dist(cur, b.pos) > 1.0f)
+                    clear = true;
+            }
+        }
+        if (clear) {
+            b.until = 0;
+            b.object = NONE;
+        }
+    }
+    while (g_surf_block_end && !g_surf_blocks[g_surf_block_end - 1].until)
+        --g_surf_block_end;
+}
+
+static void surf_cut_blocks_begin(void)
+{
+    g_surf_cut_block_count = 0;
+}
+
+static void surf_cut_blocks_push(short owner_a, short owner_b, const real_point3d &pos, float radius, long until, long hold)
+{
+    if (g_surf_cut_block_count >= SURF_MAX_CUT_BLOCKS)
+        return;
+    s_surf_block &dst = g_surf_cut_blocks[g_surf_cut_block_count++];
+    dst.from_rect = -1;
+    dst.to_rect = -1;
+    dst.owner_a = owner_a;
+    dst.owner_b = owner_b;
+    dst.pos = pos;
+    dst.radius = clampf(radius, 0.45f, 1.25f);
+    dst.object = NONE;
+    dst.until = until;
+    dst.hold = hold > 0 ? hold : 300;
+}
+
+static float surf_portal_block_penalty(int from_r, int to_r, float mx, float my, float mz,
+    const s_bot_motion::s_delay *avoid, const s_bot_motion *motion, long now_tick)
+{
+    float pen = 0.0f;
+    if (avoid && from_r == avoid->from && to_r == avoid->to && (now_tick <= 0 || avoid->until > now_tick)) {
+        float frac = (now_tick > 0) ? clampf((float)(avoid->until - now_tick) / 150.0f, 0.25f, 1.0f) : 1.0f;
+        pen += 4.5f * frac;
+    }
+    const int from_owner = g_surf.rects[from_r].owner;
+    const int to_owner = g_surf.rects[to_r].owner;
+    if (motion && now_tick > 0 && from_owner != to_owner) {
+        for (int i = 0; i < 4; ++i) {
+            const auto &d = motion->delay[i];
+            if (d.until > now_tick && d.from == from_owner && d.to == to_owner) {
+                float frac = clampf((float)(d.until - now_tick) / 300.0f, 0.25f, 1.0f);
+                pen += 5.0f * frac;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < g_surf_cut_block_count; ++i) {
+        const s_surf_block &c = g_surf_cut_blocks[i];
+        bool link_hit = (c.owner_a >= 0 && c.owner_b >= 0 && from_owner == c.owner_a && to_owner == c.owner_b);
+        bool spot_hit = false;
+        if (!link_hit && fabsf(mz - c.pos.z) < 1.5f) {
+            float dx = mx - c.pos.x, dy = my - c.pos.y;
+            spot_hit = (dx * dx + dy * dy) <= c.radius * c.radius;
+        }
+        if (link_hit || spot_hit) {
+            float frac = (now_tick > 0 && c.until > now_tick)
+                ? clampf((float)(c.until - now_tick) / (float)c.hold, 0.35f, 1.0f) : 1.0f;
+            pen += 6.5f * frac;
+            break;
+        }
+    }
+    if (now_tick > 0) {
+        for (int i = 0; i < g_surf_block_end; ++i) {
+            const s_surf_block &b = g_surf_blocks[i];
+            if (b.until <= now_tick)
+                continue;
+            bool portal_hit = (b.from_rect == from_r && b.to_rect == to_r);
+            bool spot_hit = false;
+            if (!portal_hit && fabsf(mz - b.pos.z) < 1.5f) {
+                float dx = mx - b.pos.x, dy = my - b.pos.y;
+                spot_hit = (dx * dx + dy * dy) <= b.radius * b.radius;
+            }
+            if (portal_hit || spot_hit) {
+                float frac = clampf((float)(b.until - now_tick) / (float)(b.hold > 0 ? b.hold : 300), 0.3f, 1.0f);
+                pen += 6.5f * frac;
+                break;
+            }
+        }
+    }
+    return pen > 8.0f ? 8.0f : pen;
+}
+
 // ---- Finding the way across it ----
 
 static int g_surf_stamp;
@@ -241,13 +546,17 @@ static inline float surf_tri2(float ax, float ay, float bx, float by, float cx, 
 // itself, and the rectangles crossed. False when either end is off the floor, or there is no way across it within the
 // search's reach no longer than `max_len`.
 static bool surf_line(const real_point3d &from, const real_point3d &goal, float max_len, real_point3d *pts, int *pt_count,
-    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len, const s_bot_motion::s_delay *avoid)
+    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len, const s_bot_motion::s_delay *avoid,
+    const s_bot_motion *motion = nullptr, long now_tick = 0)
 {
-    const float detour = 1.5f;
     *pt_count = 0;
     *rect_count = 0;
-    int s = surf_find(from, 2);
-    int t = surf_find(goal, 2, 0.9f);
+    int s = surf_find_support(from, 0.35f, 0.45f, 0.85f);
+    if (s < 0)
+        s = surf_find(from, 2);
+    int t = surf_find_support(goal, 0.35f, 0.45f, 0.85f);
+    if (t < 0)
+        t = surf_find(goal, 2, 0.9f);
     if (s < 0 || t < 0) {
         g_surf.line_offsurf++;
         return false;
@@ -286,13 +595,16 @@ static bool surf_line(const real_point3d &from, const real_point3d &goal, float 
             int n = P.to;
             if (n < 0 || n >= g_surf.h.rect_count || !surf_rect_alive(n))
                 continue;
+            if (g_surf_seen[n] == g_surf_stamp && g_surf_closed[n])
+                continue;
             float mx = g_surf.h.x0 + (float)(P.ax + P.bx) * g_surf.h.cell * 0.25f;
             float my = g_surf.h.y0 + (float)(P.ay + P.by) * g_surf.h.cell * 0.25f;
+            const s_surf_rect &N = g_surf.rects[n];
+            float mz = (R.zlo + R.zhi + N.zlo + N.zhi) * 0.25f;
             float dx = mx - g_surf_ex[r], dy = my - g_surf_ey[r];
-            float g = g_surf_g[r] + sqrtf(dx * dx + dy * dy);
-            if (avoid && r == avoid->from && n == avoid->to)
-                g += detour;
-            if (g_surf_seen[n] == g_surf_stamp && (g_surf_closed[n] || g >= g_surf_g[n]))
+            float g = g_surf_g[r] + sqrtf(dx * dx + dy * dy) +
+                surf_portal_block_penalty(r, n, mx, my, mz, avoid, motion, now_tick);
+            if (g_surf_seen[n] == g_surf_stamp && g >= g_surf_g[n])
                 continue;
             g_surf_seen[n] = g_surf_stamp;
             g_surf_closed[n] = false;
@@ -309,19 +621,27 @@ static bool surf_line(const real_point3d &from, const real_point3d &goal, float 
         g_surf.line_fails++;
         return false;
     }
-    // The rectangles crossed, from the start.
+    // The rectangles crossed, from the start, and true physical length (penalties never reject the only exit).
     static short chain[SURF_SEARCH_LIMIT + 4];
     int chain_n = 0;
-    float hx = goal.x - g_surf_ex[t], hy = goal.y - g_surf_ey[t];
-    float total = g_surf_g[t] + sqrtf(hx * hx + hy * hy);
-    for (int r = t; r >= 0 && chain_n < SURF_SEARCH_LIMIT + 2; r = g_surf_parent[r]) {
+    for (int r = t; r >= 0 && chain_n < SURF_SEARCH_LIMIT + 2; r = g_surf_parent[r])
         chain[chain_n++] = (short)r;
-        if (avoid && g_surf_parent[r] == avoid->from && r == avoid->to)
-            total -= detour; // still the best way through: report its physical length
+    float total = 0.0f;
+    float px = from.x, py = from.y;
+    for (int k = chain_n - 2; k >= 0; --k) {
+        int r = chain[k];
+        float dx = g_surf_ex[r] - px, dy = g_surf_ey[r] - py;
+        total += sqrtf(dx * dx + dy * dy);
+        px = g_surf_ex[r];
+        py = g_surf_ey[r];
+    }
+    {
+        float hx = goal.x - px, hy = goal.y - py;
+        total += sqrtf(hx * hx + hy * hy);
     }
     if (out_len)
         *out_len = total;
-    if (total > max_len + (avoid ? detour : 0.0f)) {
+    if (total > max_len + (avoid ? 1.5f : 0.0f)) {
         g_surf.line_fails++;
         return false;
     }
@@ -338,7 +658,7 @@ static bool surf_line(const real_point3d &from, const real_point3d &goal, float 
     for (int k = chain_n - 1; k >= 1; k--) {
         int a = chain[k], b = chain[k - 1];
         const s_surf_portal &P = g_surf.portals[g_surf_via[b]];
-        surf_portal_ends(a, P, 0.22f, &lx[np], &ly[np], &rx[np], &ry[np]);
+        surf_portal_ends(a, P, 0.28f, &lx[np], &ly[np], &rx[np], &ry[np]);
         const s_surf_rect &A = g_surf.rects[a], &B = g_surf.rects[b];
         pz[np] = (A.zlo + A.zhi + B.zlo + B.zhi) * 0.25f;
         np++;
@@ -478,6 +798,7 @@ static void surf_reset(void)
     g_surf.h.portal_count = 0;
     g_surf.lines = g_surf.line_fails = g_surf.line_offsurf = 0;
     g_surf_ticks_on = g_surf_ticks_off = 0;
+    surf_blocks_reset();
 }
 
 static void surf_log(const char *how)

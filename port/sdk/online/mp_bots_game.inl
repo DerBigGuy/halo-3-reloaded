@@ -497,6 +497,8 @@ struct s_focus_input {
     bool carried;         // carrying the flag, the bomb, the ball
     bool enemy;           // someone in view to shoot at
     bool enemy_is_quarry; // ... the one the task is hunting
+    bool pass_contact;    // an incidental rival outside the approach to the ball
+    float pursuit;        // 0..1: how long the ball holder it is after has been sitting in one place
     float enemy_dist;
     float relevance, danger;
     bool hurt_by_him;     // he has hit the bot in the last couple of seconds
@@ -520,6 +522,9 @@ static int game_decide_focus(s_bot_brain &brain, long player_abs, const s_bot_ta
     } else if (in.enemy_is_quarry) {
         want = _focus_fight; // the fight is the objective
         why = 4;
+    } else if (in.pass_contact) {
+        want = _focus_objective;
+        why = 7;
     } else {
         float objective = 1.0f - g_game.kill_share;
         if (t.weight >= 2)
@@ -534,6 +539,9 @@ static int game_decide_focus(s_bot_brain &brain, long player_abs, const s_bot_ta
             bot_char_temper((int)player_abs, &tp);
             objective += 0.20f * tp.objective;
         }
+        // Someone left to sit with the ball is winning the game. (Not a reason to ignore anybody close by.)
+        if (in.enemy_dist > 7.0f)
+            objective += 0.30f * in.pursuit;
         float fight = g_game.kill_share * in.relevance;
         if (in.enemy_dist < 4.0f)
             fight += 0.6f;
@@ -551,7 +559,7 @@ static int game_decide_focus(s_bot_brain &brain, long player_abs, const s_bot_ta
         return brain.focus;
     // A rethink before the decision is due only when something has changed that cannot wait.
     bool new_hit = (in.last_damage_tick > brain.focus_hurt_tick && in.now - in.last_damage_tick <= 2);
-    bool forced = in.carried || !in.enemy || (in.enemy && in.enemy_dist < 3.5f) || new_hit || brain.focus == _focus_free ||
+    bool forced = in.carried || in.pass_contact || in.enemy_is_quarry || !in.enemy || (in.enemy && in.enemy_dist < 3.5f) || new_hit || brain.focus == _focus_free ||
         want == _focus_free;
     if (in.now < brain.focus_until_tick && !forced)
         return brain.focus;

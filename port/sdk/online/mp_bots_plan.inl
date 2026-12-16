@@ -219,13 +219,42 @@ static int plan_mates_shooting(int self, int side, int enemy, long now_tick)
     return n;
 }
 
+// Is this bot still getting on with its plan? A claim lapses when its owner dies, or has got no nearer for five
+// seconds: nobody else should be put off by it then. (A fight on the way keeps it alive: see bot_plan_tick.)
+static bool plan_claim_live(int b)
+{
+    const s_bot_brain &o = g_brains[b];
+    return o.alive && o.plan_kind != _plan_none && plan_player_alive(b) && o.last_unit_index == g_obj_players[b].unit &&
+        g_plan_tick - o.plan_progress_tick <= 150;
+}
+
+// How much reported enemy there is round a place, not counting the one the bot is going for. Only what the side has
+// called out in the last few seconds; nothing in a free-for-all.
+static float plan_reported_near(int side, const real_point3d &pos, int except, long now_tick)
+{
+    const int slot = plan_side_slot(side);
+    if (slot < 0)
+        return 0.0f;
+    float sum = 0.0f;
+    for (int e = 0; e < 16; e++) {
+        const s_plan_sighting &s = g_plan_seen[slot][e];
+        if (e == except || s.tick <= 0 || now_tick < s.tick || now_tick - s.tick > 120 ||
+            fabsf(s.pos.z - pos.z) > 4.0f || !plan_player_alive(e))
+            continue;
+        float d = vec_dist_2d(s.pos, pos);
+        if (d < 8.0f)
+            sum += (1.0f - d / 8.0f) * (1.0f - (float)(now_tick - s.tick) / 120.0f);
+    }
+    return sum > 2.0f ? 2.0f : sum;
+}
+
 // How many of the side's bots are already on their way to deal with this enemy (or to this spot).
 static int plan_others_on(int self, int side, int kind, int enemy, const real_point3d &pos)
 {
     int n = 0;
     for (int b = 0; b < 16; b++) {
         const s_bot_brain &o = g_brains[b];
-        if (b == self || !o.alive || o.side != side || o.plan_kind == _plan_none)
+        if (b == self || o.side != side || !plan_claim_live(b))
             continue;
         if ((enemy >= 0 && o.plan_player == enemy) || (o.plan_kind == kind && vec_dist_2d(o.plan_pos, pos) < 8.0f))
             n++;
@@ -237,10 +266,38 @@ static int plan_others_on(int self, int side, int kind, int enemy, const real_po
 
 // A waypoint to take on an enemy from: between `min_r` and `max_r` from him, off to the side of the teammate already
 // at him (`mate`, if any) rather than beside the teammate, near the bot, a little raised if possible, and with a clear
-// view of him. -1 when nothing will do (then the bot simply goes at him).
+// view of him. -1 when nothing will do (then the bot simply goes at him). `enemy_abs` (-1: nobody in particular) is
+// who it is about: the ways in that others on the side already have on him are left to them.
 static int plan_pick_flank(const real_point3d &my_pos, const real_point3d &enemy, const real_point3d *mate,
-    float min_r, float max_r, long self_abs, long now_tick)
+    float min_r, float max_r, long self_abs, long now_tick, int side, int enemy_abs, const s_bot_temper &tp)
 {
+    float taken[16];
+    int taken_count = 0;
+    if (enemy_abs >= 0 && plan_side_slot(side) >= 0) {
+        for (int m = 0; m < 16; m++) {
+            if (m == self_abs || g_obj_players[m].side != side || !plan_player_alive(m))
+                continue;
+            int e = -1;
+            real_point3d at;
+            long tick = 0;
+            if (plan_fight_of(m, now_tick, &e, &at, &tick) && e == enemy_abs)
+                at = g_obj_players[m].pos; // where he is shooting from
+            else if (g_obj_players[m].bot && plan_claim_live(m) && g_brains[m].plan_kind == _plan_support &&
+                g_brains[m].plan_player == enemy_abs)
+                at = g_brains[m].plan_pos; // where he is going to
+            else
+                continue;
+            if (vec_dist_2d(at, enemy) > 1.0f)
+                taken[taken_count++] = atan2f(at.y - enemy.y, at.x - enemy.x);
+        }
+    }
+    // Its own taste: how far off it likes to fight, how far round it will go for a better angle, and how much a
+    // place near other enemies puts it off.
+    min_r *= 1.0f + 0.25f * tp.reach;
+    max_r *= 1.0f + 0.20f * tp.reach;
+    const float walk_cost = 0.06f * (1.0f - 0.35f * tp.flank);
+    const float angle_worth = 2.5f * (1.0f + 0.40f * tp.flank);
+    const float risk_cost = 1.1f - 0.7f * tp.bold;
     struct s_cand { short node; float score; };
     s_cand top[8];
     int top_count = 0;
@@ -259,10 +316,21 @@ static int plan_pick_flank(const real_point3d &my_pos, const real_point3d &enemy
         float from_me = vec_dist_2d(wp.pos, my_pos);
         if (from_me > my_d + 6.0f)
             continue; // (the far side of him: through him to get there)
-        float score = -from_me * 0.06f + clampf(dz, -1.0f, 3.0f) * 0.4f;
-        if (mate) {
-            float off = fabsf(angle_diff(mate_yaw, atan2f(wp.pos.y - enemy.y, wp.pos.x - enemy.x)));
-            score += 2.5f * sinf(off > 1.57f ? 1.57f : off) - (off < 0.5f ? 2.0f : 0.0f);
+        float score = -from_me * walk_cost + clampf(dz, -1.0f, 3.0f) * 0.4f;
+        if (mate || taken_count > 0) {
+            const float yaw = atan2f(wp.pos.y - enemy.y, wp.pos.x - enemy.x);
+            if (mate) {
+                float off = fabsf(angle_diff(mate_yaw, yaw));
+                score += angle_worth * sinf(off > 1.57f ? 1.57f : off) - (off < 0.5f ? 2.0f : 0.0f);
+            }
+            float nearest = 4.0f;
+            for (int k = 0; k < taken_count; k++) {
+                float off = fabsf(angle_diff(taken[k], yaw));
+                if (off < nearest)
+                    nearest = off;
+            }
+            if (nearest < 0.7f)
+                score -= 1.8f * (1.0f - nearest / 0.7f);
         }
         score -= 4.0f * bot_spot_claimed(i, self_abs, now_tick, 5.0f);
         int k = top_count < 8 ? top_count : 7;
@@ -283,7 +351,8 @@ static int plan_pick_flank(const real_point3d &my_pos, const real_point3d &enemy
         const real_point3d &np = g_nav.nodes[top[k].node].pos;
         real_point3d eye = { np.x, np.y, np.z + 0.55f };
         real_vector3d to = { enemy.x - eye.x, enemy.y - eye.y, enemy.z + 0.5f - eye.z };
-        float s = top[k].score + (bot_ray_static(eye, to, 0) ? 0.0f : 3.0f);
+        float s = top[k].score + (bot_ray_static(eye, to, 0) ? 0.0f : 3.0f) -
+            risk_cost * plan_reported_near(side, np, enemy_abs, now_tick);
         if (s > best_score) {
             best_score = s;
             best = top[k].node;
@@ -425,6 +494,84 @@ static void plan_start(s_bot_brain &brain, const s_plan_ctx &c, int kind, int pl
     tele_event(c.now_tick, c.abs, "plan", kind, (long)(brain.plan_best_dist * 100.0f));
 }
 
+// A fight on the way puts a plan on hold. When it is over the plan is looked at once, before anything else.
+struct s_plan_pause {
+    long unit, plan_since;
+    long from;     // when the fight began
+    long extended; // how much longer fights have already given this plan
+    int kind;
+    bool paused;
+};
+static s_plan_pause g_plan_pause[16];
+
+// Does it still make sense to go on with the plan now? 0: yes. Otherwise the reason it ends for ("planend"): 34 what
+// it rested on is too old, 35 too hurt to go looking for more, 36 not enough of the match left to get there.
+static int plan_recheck(const s_bot_brain &brain, const s_plan_ctx &c, const s_bot_temper &tp)
+{
+    const int kind = brain.plan_kind;
+    const long left = world_time_left_ticks();
+    if (left > 0 && bot_trip_ticks(c.my_pos, brain.plan_pos) > (float)left)
+        return 36;
+    const bool to_enemy = (kind == _plan_hunt || kind == _plan_support || kind == _plan_push || kind == _plan_investigate);
+    if (!to_enemy)
+        return 0; // (a pad has its own tests; getting away from a vehicle is not over until it is done)
+    const bool finishing = (kind == _plan_hunt && brain.last_known_enemy_weak &&
+        brain.plan_player == (int)(brain.recent_target_player_index & 0xFFFF));
+    if (!finishing && c.cur_shield < 0.35f - 0.12f * tp.bold)
+        return 35;
+    const long age = c.now_tick - brain.plan_pos_tick;
+    if (age > (kind == _plan_hunt ? 450 : 300) + (long)(60.0f * tp.patient))
+        return 34;
+    return 0;
+}
+
+static void plan_after_fight(s_bot_brain &brain, const s_plan_ctx &c)
+{
+    s_plan_pause &z = g_plan_pause[c.abs & 15];
+    const long unit = g_obj_players[c.abs & 15].unit;
+    if (z.unit != unit || z.kind != brain.plan_kind || z.plan_since != brain.plan_since || c.now_tick < z.from) {
+        memset(&z, 0, sizeof(z));
+        z.unit = unit;
+        z.kind = brain.plan_kind;
+        z.plan_since = brain.plan_since;
+    }
+    if (brain.plan_kind == _plan_none)
+        return;
+    if (c.fighting || c.retreating) {
+        if (!z.paused) {
+            z.paused = true;
+            z.from = c.now_tick;
+        }
+        return;
+    }
+    if (!z.paused)
+        return;
+    z.paused = false;
+    const long lost = c.now_tick - z.from;
+    if (lost < 12)
+        return; // (a glimpse of somebody, not a fight)
+    s_bot_temper tp;
+    bot_char_temper(c.abs, &tp);
+    const int why = plan_recheck(brain, c, tp);
+    if (why != 0) {
+        // (And not the same thing again the next moment.)
+        brain.plan_failed_kind = brain.plan_kind;
+        brain.plan_failed_pos = brain.plan_pos;
+        brain.plan_failed_until = c.now_tick + 90;
+        plan_end(brain, c, why);
+        return;
+    }
+    // On with it. The fight does not count against the time it has, up to eight seconds in all.
+    if (brain.plan_kind != _plan_relocate) {
+        long extra = lost < 240 - z.extended ? lost : 240 - z.extended;
+        brain.plan_since += extra;
+        z.extended += extra;
+        z.plan_since = brain.plan_since;
+    }
+    brain.plan_best_dist = vec_dist(c.my_pos, brain.plan_pos);
+    brain.plan_progress_tick = c.now_tick;
+}
+
 // Keeps the plan up to date, thinks again when it is time, and says where it leads (false: no plan, the bot goes by
 // what it did before plans: the tracker, gunfire, roaming).
 static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d *out_target, int *out_mode)
@@ -436,6 +583,8 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         plan_end(brain, c, 3);
         return false;
     }
+
+    plan_after_fight(brain, c);
 
     // ---- Is the plan in hand still on? ----
     if (brain.plan_kind != _plan_none) {
@@ -611,7 +760,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
                 score -= 2.0f;
             }
             if (kind == brain.plan_kind && player == brain.plan_player) {
-                score += 0.8f; // (the plan in hand)
+                score += 0.8f + 0.2f * tp.patient; // (the plan in hand)
                 if (score > 0.6f)
                     current_still_on = true;
             }
@@ -668,7 +817,8 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
                 float d = vec_dist(c.my_pos, epos);
                 if (d > 42.0f || d < 6.0f)
                     continue;
-                float s = 2.2f + 0.7f * tp.team - d * 0.03f -
+                // (Someone with no shield left is one more to be rescued, not help.)
+                float s = 2.2f + 0.7f * tp.team - d * 0.03f - (c.cur_shield < 0.35f - 0.12f * tp.bold ? 1.4f : 0.0f) -
                     0.7f * (float)plan_others_on(c.abs, c.side, _plan_support, enemy, epos) - brain.positional * 0.6f;
                 if (g_plan_seen[slot][enemy].weak)
                     s += 0.7f;
@@ -713,7 +863,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
             int pad_idx = bot_control_best_pad(c.abs, c.side, c.my_pos, now, c.primary_def, c.other_def,
                 c.held_value, c.other_value, c.has_equipment, c.game_obj_first, &pad_score, &pad_pos, &pad_node);
             if (pad_idx >= 0) {
-                consider(_plan_control, pad_score, pad_idx, -1, pad_pos, now);
+                consider(_plan_control, pad_score + 0.25f * tp.reach, pad_idx, -1, pad_pos, now);
                 if (best_kind == _plan_control && best_player == pad_idx)
                     best_node = pad_node;
             }
@@ -738,9 +888,10 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
                 // vehicle's sight.
                 if (best_kind == _plan_support) {
                     const real_point3d *mp = (best_mate >= 0) ? &g_obj_players[best_mate].pos : 0;
-                    best_node = plan_pick_flank(c.my_pos, best_pos, mp, 6.0f, 16.0f, c.abs, now);
+                    best_node = plan_pick_flank(c.my_pos, best_pos, mp, 6.0f, 16.0f, c.abs, now,
+                        c.side, best_player, tp);
                 } else if (best_kind == _plan_push) {
-                    best_node = plan_pick_flank(c.my_pos, best_pos, 0, 4.0f, 12.0f, c.abs, now);
+                    best_node = plan_pick_flank(c.my_pos, best_pos, 0, 4.0f, 12.0f, c.abs, now, c.side, -1, tp);
                 } else if (best_kind == _plan_relocate) {
                     best_node = plan_pick_relocate(c.my_pos, brain.big_pos, c.side, c.abs, now);
                     if (best_node < 0)

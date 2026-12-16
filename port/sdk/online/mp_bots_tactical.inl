@@ -92,10 +92,14 @@ static bool travel_wait_for_screen(s_bot_brain &brain, int self, long now, const
     if (!catching_up || !bot_ray_static(eye, line, 0))
         return false;
     if (!waiting) {
+        // (Half a second or so: a patient carrier gives a teammate a little longer.)
+        s_bot_temper t;
+        bot_char_temper(self, &t);
+        const long beat = 14 + (long)(6.0f * t.patient);
         r.move_until = 0;
-        r.wait_until = now + 14;
+        r.wait_until = now + beat;
         r.next_wait = now + 180;
-        tele_event(now, self, "screenwait", 14, 0);
+        tele_event(now, self, "screenwait", beat, 0);
     }
     return true;
 }
@@ -247,7 +251,10 @@ static bool travel_manoeuvre(s_bot_brain &brain, int self, long now, long unit,
     float best = -1e6f;
     int kind = 0, side = 0;
     real_point3d choice = pos;
-    float angle = hurry ? 0.43f : 0.61f + 0.10f * (float)((seed >> 3) & 3);
+    s_bot_temper temper;
+    bot_char_temper(self, &temper);
+    // The showy cut wider. The bold would sooner go through than give ground.
+    float angle = hurry ? 0.43f : (0.61f + 0.10f * (float)((seed >> 3) & 3)) * (1.0f + 0.15f * temper.flair);
     for (int i = 0; i < (peel ? 4 : 2); ++i) {
         int sign = (i & 1) ? -prefer : prefer;
         float dir = i < 2 ? forward + sign * angle : toward + sign * 1.91f;
@@ -262,6 +269,8 @@ static bool travel_manoeuvre(s_bot_brain &brain, int self, long now, long unit,
         bool sheltered = bot_ray_static(eye, sight, 0);
         float score = progress + (sheltered ? 3.5f : 0.0f) + (sign == prefer ? 0.36f : 0.0f);
         score += (vec_dist_2d(q, r.danger) - dist) * (peel ? 0.95f : 0.35f);
+        if (i >= 2)
+            score -= 0.45f * temper.bold;
         if (r.supported)
             score += 0.48f * (vec_dist_2d(pos, r.support) - vec_dist_2d(q, r.support));
         if (score > best) {

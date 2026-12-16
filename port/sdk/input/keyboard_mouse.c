@@ -21,6 +21,14 @@ void port_window_cursor_mode_changed(void);
 // ---- what the window reports ----
 
 static volatile unsigned char g_keys[k_port_key_count];
+static unsigned int g_function_presses[12];
+
+// Passive diagnostics. Never consume a press from the normal input pipeline.
+PORT_MS_ABI unsigned int port_input_function_presses(int number)
+{
+    return number >= 1 && number <= 12 ?
+        __atomic_load_n(&g_function_presses[number-1], __ATOMIC_RELAXED) : 0;
+}
 static volatile unsigned char g_buttons[k_port_mouse_button_count];
 // Keys and mouse buttons that went down since the last poll (port_input_keyboard_state), so a tap released before it is
 // still reported once (port_input.h: taps between two polls). Set during dispatch, taken by the poll.
@@ -289,6 +297,8 @@ PORT_MS_ABI void port_input_key(enum e_port_key key, int down)
         }
         if (down)
             __atomic_store_n(&g_last_source_is_kbm, 1, __ATOMIC_RELAXED);
+        if (down && !g_keys[key] && key >= k_port_key_f1 && key <= k_port_key_f12)
+            __atomic_fetch_add(&g_function_presses[key-k_port_key_f1], 1u, __ATOMIC_RELAXED);
         if (down && !g_keys[key]) // a press, not a held key's auto-repeat
             __atomic_store_n(&g_key_presses[key], 1, __ATOMIC_RELEASE);
         g_keys[key] = down != 0;

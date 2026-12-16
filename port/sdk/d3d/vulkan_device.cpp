@@ -5,6 +5,7 @@
 // Vulkan or Direct3D 12. Vulkan supplies the native graphics bind and cropped depth resolve paths.
 #include "vulkan_device.h"
 #include "frame_pacing.h"
+#include "geometry_cache.h"
 #include "renderer_exit.h"
 #include "ui_atlas_upload.h"
 
@@ -599,16 +600,10 @@ void xe_apply_placements();
 
 // port_vk_memory_placed runs on the thread that fixes up the game's resources (the main thread),
 // port_vk_memory_streamed on the resource pager's, the draws on the render thread: the ranges wait here, under a spin
-// lock, until the render thread applies them (xe_apply_placements) before its next use of the exports.
-struct s_placed_range {
-    const void *base;
-    uint32_t size;
-    uint32_t streamed; // 0: a buffer header placed over the memory; 1: the pager rewrote it
-};
-const uint32_t k_placed_capacity = 512;
+// lock, until the render thread applies them before its next use of cached geometry or exports.
 s_placed_range g_placed[k_placed_capacity];
 uint32_t g_placed_count;    // pending ranges (read without the lock only as a hint)
-uint32_t g_placed_overflow; // more ranges than fit: every export is forgotten
+uint32_t g_placed_overflow; // more ranges than fit: discard all cached geometry and exports
 int g_placed_lock;
 
 void placed_lock()
@@ -8260,10 +8255,10 @@ void PORT_MS_ABI port_vk_memory_placed(const void *base, uint32_t size)
             record_finish_export_invalidation();
         });
     }
-    if (g_started <= 0 || !g_xenos || base == 0 || size == 0)
+    if (g_started <= 0 || base == 0 || size == 0)
         return;
     queue_placed(base, size, 0);
-    resource_touch_changed(); // the render thread drops the exports it replaces at its next draw
+    resource_touch_changed();
 }
 
 int PORT_MS_ABI port_vk_buffer_lock(const void *base, uint32_t size, int read_only)
@@ -8393,8 +8388,7 @@ void PORT_MS_ABI port_vk_texels_written(const void *base, uint32_t size)
 
 // Both maps record addresses (a texture's first texels): those inside the rewritten range stop holding. A value of 0
 // is "no record" for both (an open-addressing key is never removed). A few dozen records, a few pages a second. The
-// device copies of memory exports over the range stop holding it too (the render thread drops them at its next draw,
-// xe_apply_placements): the page is new data, wherever its buffers' headers are placed next.
+// render thread also drops cached geometry and exports over the range at its next draw (xe_apply_placements).
 void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
 {
     if (record_remote()) {
@@ -8412,8 +8406,7 @@ void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)
     }
     if (g_started <= 0 || base == 0 || size == 0)
         return;
-    if (g_xenos)
-        queue_placed(base, size, 1);
+    queue_placed(base, size, 1);
     resource_touch_changed();
     const uint64_t begin = key_of(base);
     const uint64_t last = begin + (size - 1u);
@@ -8823,6 +8816,7 @@ void PORT_MS_ABI port_vk_draw(const s_port_vk_draw *packet, uint64_t dirty_mask,
     if (g_started <= 0 || packet == 0 || count == 0)
         return;
     const s_draw_geometry draw = { packet, geometry };
+    xe_apply_placements();
     g_frame_trace.draws++;
     g_half_pixel_offset = draw->pixel_center_offset != 0.0f;
     ring_ensure_headroom(); // before the draw records anything
@@ -12101,7 +12095,7 @@ const uint32_t k_xe_export_views = 4;
 s_xe_export_view g_xe_export_views[k_xe_export_views];
 uint32_t g_xe_export_view_next; // the slot a new view replaces
 uint32_t g_xe_export_serial;
-uint32_t g_xe_export_layout_serial = 1; // changes when exports are added/grown/removed or flip cpu_current
+uint32_t g_xe_stream_layout_serial = 1; // cached vertex fetches depend on export mappings and live device buffers
 uint32_t g_xe_tex_export_serial = 1;    // changes when a texture export (e.texture != 0) changes state/contents
 
 // A texture set made this frame: the descriptors it holds, so a draw needing the same ones binds it again.
@@ -12257,7 +12251,7 @@ struct s_xe_vf_template {
     uint8_t slot_endian[16];    // endian (0..3) for each slot
     uint32_t stream_valid;      // 1 if data.stream[] / views[] match stream_gen below
     uint32_t stream_gen;
-    uint32_t export_serial;
+    uint32_t layout_serial;
     uint32_t touch_epoch;
     uint32_t vf_gen;
     s_xe_vf_ring ring;
@@ -12984,6 +12978,8 @@ uint32_t xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
         if (entry->buffer != 0 && !entry->dynamic && (now - entry->last_used_frame) >= idle_frames) {
             gpu_buffer_retire(g_gpu, entry->buffer);
             entry->buffer = 0;
+            if (!evicted)
+                ++g_xe_stream_layout_serial;
             entry->address[0] = 0;
             entry->address[1] = 0;
             evicted++;
@@ -13567,7 +13563,7 @@ s_xe_export *xe_export_for(const void *base, uint32_t size, uint32_t texture, ui
         e->address[1] = address[1];
         e->cpu_current = 0;
         e->written = ++g_xe_export_serial;
-        ++g_xe_export_layout_serial;
+        ++g_xe_stream_layout_serial;
         if (e->texture != 0)
             ++g_xe_tex_export_serial;
         return e;
@@ -13590,7 +13586,7 @@ s_xe_export *xe_export_for(const void *base, uint32_t size, uint32_t texture, ui
         g_xe_exports.count--;
         return 0;
     }
-    ++g_xe_export_layout_serial;
+    ++g_xe_stream_layout_serial;
     if (texture != 0)
         ++g_xe_tex_export_serial;
     record_export_held({base, size}, true);
@@ -13602,13 +13598,12 @@ s_xe_export *xe_export_for(const void *base, uint32_t size, uint32_t texture, ui
 // pager rewrote it: xe_apply_placements).
 void xe_exports_forget(const void *base, uint32_t size)
 {
-    const uint8_t *begin = (const uint8_t *)base, *end = begin + size;
+    const s_record_range changed = { base, size };
     uint32_t kept = 0;
     bool removed_tex = false;
     for (uint32_t i = 0; i < g_xe_exports.count; i++) {
         s_xe_export &e = g_xe_exports.items[i];
-        const uint8_t *export_begin = (const uint8_t *)e.base, *export_end = export_begin + e.size;
-        if (export_begin < end && begin < export_end) {
+        if (!base || changed.overlaps({ e.base, e.size })) {
             record_export_held({e.base, e.size}, false, false);
             gpu_buffer_retire(g_gpu, e.buffer); // draws recorded this frame may still read it
             if (e.texture != 0) {
@@ -13622,18 +13617,15 @@ void xe_exports_forget(const void *base, uint32_t size)
     if (kept != g_xe_exports.count) {
         g_xe_exports.count = kept;
         ++g_xe_export_serial;
-        ++g_xe_export_layout_serial;
+        ++g_xe_stream_layout_serial;
         if (removed_tex)
             ++g_xe_tex_export_serial;
     }
 }
 
-// The ranges queued since the render thread last looked (port_vk_memory_placed, port_vk_memory_streamed): the exports
-// they replace are dropped.
-void xe_apply_placements()
+// Inlining this into the empty-queue check makes Win64 probe 16 KiB of stack on every draw.
+[[clang::noinline]] void xe_drain_placements()
 {
-    if (__atomic_load_n(&g_placed_count, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&g_placed_overflow, __ATOMIC_RELAXED) == 0)
-        return;
     struct s_applying {
         s_applying() { if (g_record_worker) record_drop_export_hints(); }
         ~s_applying() { if (g_record_worker) record_finish_export_invalidation(); }
@@ -13643,14 +13635,13 @@ void xe_apply_placements()
     const uint32_t count = g_placed_count;
     const bool overflow = g_placed_overflow != 0;
     memcpy(pending, g_placed, count * sizeof(pending[0]));
-    g_placed_count = 0;
-    g_placed_overflow = 0;
+    __atomic_store_n(&g_placed_count, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_placed_overflow, 0u, __ATOMIC_RELAXED);
     placed_unlock();
-    if (overflow) {
-        xe_exports_forget(0, 0xffffffffu);
-        return;
-    }
-    for (uint32_t i = 0; i < count; i++) {
+    if (overflow)
+        xe_exports_forget(0, 0);
+    uint32_t changed = 0;
+    for (uint32_t i = 0; !overflow && i < count; i++) {
         const s_placed_range &r = pending[i];
         // a header placed inside an export's memory is a view of what the GPU wrote there (the water's per-draw header
         // over its part of the tessellation factors, render_water_draw_indexed_tessellated_primitive): the copy stays
@@ -13660,9 +13651,26 @@ void xe_apply_placements()
             const uintptr_t begin = (uintptr_t)r.base, export_begin = (uintptr_t)e.base;
             view = begin >= export_begin && begin - export_begin <= e.size && r.size <= e.size - (begin - export_begin);
         }
-        if (!view)
+        if (!view) {
             xe_exports_forget(r.base, r.size);
+            pending[changed++] = r;
+        }
     }
+    if (changed || overflow) {
+        // A new page can reuse a mesh's header, address and size without a D3D Lock.
+        // The per-header generation alone would then accept the previous mesh.
+        const c_geometry_changes changes(pending, changed, overflow);
+        auto retire = [](s_gpu_buffer *buffer) { gpu_buffer_retire(g_gpu, buffer); };
+        changes.retire(g_buffers.items, g_buffers.count, retire);
+        if (changes.retire(g_xe_buffers.items, g_xe_buffers.count, retire))
+            ++g_xe_stream_layout_serial;
+    }
+}
+
+void xe_apply_placements()
+{
+    if (__atomic_load_n(&g_placed_count, __ATOMIC_RELAXED) || __atomic_load_n(&g_placed_overflow, __ATOMIC_RELAXED))
+        xe_drain_placements();
 }
 
 // A texture over memory a texture export wrote: the screenshot export's background_sampler, which fetches the pixel
@@ -13889,7 +13897,7 @@ struct s_xe_readbacks {
             record_export_held({e.base, e.size}, false);
             e.cpu_current = 1;
             ++g_xe_export_serial;
-            ++g_xe_export_layout_serial;
+            ++g_xe_stream_layout_serial;
             if (e.texture != 0)
                 ++g_xe_tex_export_serial;
         }
@@ -14194,7 +14202,7 @@ void xe_memexport_streams(const s_shader_pack_xenos &meta, const float *floats, 
         target->written = ++g_xe_export_serial;
         if (target->cpu_current) {
             record_export_held({target->base, target->size}, true);
-            ++g_xe_export_layout_serial;
+            ++g_xe_stream_layout_serial;
         }
         if (target->texture != 0)
             ++g_xe_tex_export_serial;
@@ -14414,7 +14422,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     const uint32_t stream_gen = draw.override ? 0u : draw->stream_gen;
     auto matches = [&](s_xe_vf_template &cached) {
         if (!cached.valid || !cached.stream_valid || !stream_gen || cached.vs_index != meta.index ||
-            cached.declaration != declaration_key || cached.export_serial != g_xe_export_layout_serial ||
+            cached.declaration != declaration_key || cached.layout_serial != g_xe_stream_layout_serial ||
             cached.touch_epoch != touch_epoch)
             return false;
         if (cached.stream_gen != stream_gen) {
@@ -14455,7 +14463,7 @@ bool xe_vertex_fetch_fill(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
         if (all_static && stream_gen != 0) {
             tpl.stream_valid = 1;
             tpl.stream_gen = stream_gen;
-            tpl.export_serial = g_xe_export_layout_serial;
+            tpl.layout_serial = g_xe_stream_layout_serial;
             tpl.touch_epoch = touch_epoch;
             tpl.ring.frame = 0;
             g_xe_last_vf_template = &tpl;
@@ -17801,7 +17809,6 @@ static s_target_entry *bloom_overwrite(s_draw_geometry draw, s_shader_entry *vs,
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
                 uint32_t indexed, s_shader_entry *vs_entry)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
     if (draw->vertex_shader == 0) {
         report(0x6e6f7673u, "a draw without a vertex shader (skipped)");
         return;
@@ -18017,7 +18024,6 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
 void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, int base_patch, uint32_t start_index,
                             uint32_t index_count, uint32_t mode, float minimum_level, float maximum_level)
 {
-    xe_apply_placements(); // placements since the last draw (port_vk_memory_placed)
     const bool depth_only = draw->pixel_shader == 0;
     s_shader_entry *vs_entry = shader_entry(draw->vertex_shader);
     s_shader_entry *ps_entry = depth_only ? 0 : shader_entry(draw->pixel_shader);
@@ -18435,6 +18441,7 @@ void PORT_MS_ABI port_vk_draw_tessellated(const s_port_vk_draw *packet, uint64_t
     if (g_started <= 0 || packet == 0 || index_count == 0)
         return;
     const s_draw_geometry draw = { packet, 0 };
+    xe_apply_placements();
     g_half_pixel_offset = draw->pixel_center_offset != 0.0f;
     ring_ensure_headroom(); // before the draw records anything
     if (g_xenos) {

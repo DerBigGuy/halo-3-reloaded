@@ -91,6 +91,7 @@ typedef struct port_input_gamepad {
 void port_input_script_kbm(int code, int down);
 PORT_MS_ABI void port_input_keyboard_attach(int attached);
 PORT_MS_ABI void port_input_key(enum e_port_key key, int down);
+PORT_MS_ABI unsigned int port_input_function_presses(int number);
 PORT_MS_ABI void port_input_mouse_button(enum e_port_mouse_button button, int down);
 // Wheel notches: positive up (away from the user), negative down. Each notch is a press of PORT_KBM_WHEEL_UP / DOWN
 // for one poll (a few are kept for the polls after when they come faster).

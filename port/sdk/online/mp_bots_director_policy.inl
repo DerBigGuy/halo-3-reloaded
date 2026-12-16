@@ -41,6 +41,8 @@ struct s_director_team {
     long retry;
     float remaining;
     real_point3d anchor;
+    float open;      // the side the close support keeps to: 1 left, -1 right, zero before the first choice
+    long open_since;
     s_director_order orders[16];
 };
 
@@ -255,10 +257,20 @@ static void director_assign(s_director_team &state, const s_director_view &v,
     float span = clampf(length * 0.22f, 1.3f, 6.5f);
     float left = director_risk(v, point(8.0f, span), now);
     float right = director_risk(v, point(8.0f, -span), now);
-    float open = left <= right ? 1.0f : -1.0f;
+    // Keep to one side until the other is clearly safer. Two reports of much
+    // the same weight must not swap the whole formation back and forth.
+    float clearer = left <= right ? 1.0f : -1.0f;
+    if (state.open == 0.0f || (clearer != state.open && fabsf(left - right) > 0.25f &&
+        now - state.open_since >= 90)) {
+        state.open = clearer;
+        state.open_since = now;
+    }
+    const float open = state.open;
     for (int slot = 0; slot < 15; ++slot) {
         int role = slot == 1 ? _dir_support : slot < 3 ? _dir_screen : slot < 5 ? _dir_flank : _dir_advance;
-        float side = slot == 1 ? 0.0f : (slot == 0 || slot == 3 || (slot >= 5 && (slot & 1))) ? 1.0f : -1.0f;
+        // The first screen and the first flank take the side with more reported
+        // trouble, so a small team covers that before the quiet one.
+        float side = slot == 1 ? 0.0f : (slot == 0 || slot == 3 || (slot >= 5 && (slot & 1))) ? -open : open;
         float lead = role == _dir_support ? (loose ? 4.0f : 2.0f) : role == _dir_screen ?
             (loose ? 10.0f : 7.0f) : role == _dir_flank ? 13.0f : 18.0f + (slot - 5) * 2.5f;
         float off = role == _dir_support ? -1.6f * open : side * span * (role == _dir_flank ? 1.0f : role == _dir_screen ? 0.37f : 0.6f);

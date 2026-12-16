@@ -1,0 +1,105 @@
+<!doctype html><meta charset="utf-8"><title>Movement recorder</title>
+<style>
+*{box-sizing:border-box}body{background:#0d1723;color:#deeaf7;font:14px system-ui;margin:0}
+main{display:grid;grid-template-columns:345px 1fr;height:100vh}aside{padding:20px;background:#172534;overflow:auto}
+section{display:grid;grid-template-rows:1fr auto;min-width:0;min-height:0}canvas{width:100%;height:100%;min-height:0;touch-action:none}
+footer{padding:18px;background:#14212f}h2{font-size:20px;margin:8px 0}small{color:#a8bdd4}
+pre{font:13px/1.55 monospace;white-space:pre-wrap}input[type=range]{width:100%}
+button,select{color:white;background:#243d53;border:1px solid #49637b;padding:6px}td,th{padding:4px;text-align:right}td:first-child{text-align:left}
+</style>
+<main><aside><small>BOTSIM / LOCAL CAPTURE</small><h2 id="headline"></h2>
+<div id="summary"></div><pre id="stats"></pre>
+<small>INTENT SCORES</small><table><thead><tr><th>Option</th><th>Base</th><th>Trait</th><th>Final</th></tr></thead><tbody id="options"></tbody></table>
+<pre id="scores"></pre>
+<p style="color:#65e9ef">Cyan · actual movement</p>
+<p style="color:#f6c451">Gold · stored route</p>
+<p style="color:#9eed90">Green · movement input</p>
+<p style="color:#fe809b">Pink · forward probe hit</p>
+<p style="color:#d7a9ff">Purple · nearest human</p>
+<small>Shading shows surveyed decks at their midpoint height. Other players appear only on recorded ticks. Drag to orbit, scroll to zoom.</small>
+</aside><section><canvas></canvas><footer>
+<button id="back">−1</button> <button id="play">Play</button> <button id="next">+1</button> <button id="event">Incident</button>
+<label>Follow <select id="player"></select></label> <label><input type="checkbox" id="heat">Threat trail</label>
+<span id="time"></span><input type="range" min="0" id="slider"></footer></section></main>
+<script>
+const data=__DATA__,e=data.event,$=id=>document.getElementById(id),canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d')
+const fmt=n=>n.toFixed(2),xyz=p=>p.map(fmt).join(' '),intent=i=>data.intents[i]||String(i)
+$('headline').textContent=e.tags.join(' · ')
+$('summary').textContent='Map '+e.map+' · incident P'+e.slot+' · tick '+e.tick
+for(const slot in data.tracks)if(data.tracks[slot].length)$('player').add(new Option('P'+slot,slot))
+$('player').value=String(e.slot)
+let yaw=.2,tilt=.74,zoom=1,drag,timer,track
+const idx=()=>+$('slider').value
+function draw(){
+ const i=idx(),f=track[i],w=canvas.clientWidth,h=canvas.clientHeight,d=devicePixelRatio||1
+ canvas.width=w*d;canvas.height=h*d;ctx.scale(d,d)
+ const c=Math.cos(yaw),s=Math.sin(yaw),scale=Math.min(w,h)*zoom/19
+ function pt(p){
+  const [x,y,z]=p.map((v,j)=>v-f.pos[j])
+  return [w/2+scale*(x*c-y*s),h/2-scale*((x*s+y*c)*Math.cos(tilt)+z*Math.sin(tilt))]
+ }
+ function line(points,color,width=2,fill=false){
+  ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width
+  for(const p of points)ctx.lineTo(...pt(p))
+  if(fill){ctx.closePath();ctx.fillStyle=fill;ctx.fill()}ctx.stroke()
+ }
+ function dot(p,color,label){
+  const [x,y]=pt(p);ctx.beginPath();ctx.fillStyle=color;ctx.arc(x,y,4,0,7);ctx.fill();ctx.fillText(label,x+7,y-5)
+ }
+ ctx.font='13px system-ui'
+ for(const [x,y,a,b,l,r] of data.floors||[]){
+   const z=(l+r)/2
+   line([[x,y,z],[a,y,z],[a,b,z],[x,b,z]],'#425e7744',1,Math.abs(f.pos[2]-z)<.5?'#31577466':'#29415738')
+ }
+ for(let j=1;j<=i;j++){
+  const a=track[j-1],b=track[j]
+  if(a.tick+1===b.tick&&a.unit===b.unit)line([a.pos,b.pos],$('heat').checked?'hsl('+Math.max(0,175-150*b.threat)+',85%,65%)':'#65e9ef',3)
+ }
+ const route=f.route.slice(Math.max(0,f.cursor)).map(k=>data.nodes[k]).filter(Boolean)
+ if(route.length)line([f.pos,...route],'#f6c451')
+ if(f.state&8){dot(f.target,'#f6c451','aim');dot(f.goal,'white','goal')}
+ if(f.phase)line([f.takeoff,f.landing],'#eda2f8',3)
+ if(f.human>=0)dot(f.human_pos,'#d7a9ff','Human '+f.human)
+ for(const [key,frames] of Object.entries(data.tracks)){
+  const a=frames.find(v=>v.tick===f.tick)
+  if(a)dot(a.pos,a.slot===f.slot?'#65e9ef':'#b7c8d8','P'+key)
+ }
+ const plus=(p,v)=>v.map((n,j)=>p[j]+n)
+ line([f.pos,plus(f.pos,[f.forward*Math.cos(f.yaw)-f.left*Math.sin(f.yaw),f.forward*Math.sin(f.yaw)+f.left*Math.cos(f.yaw),0])],'#9eed90',4)
+ if(f.state&32){dot(f.obstacle,'#fe809b','probe');line([f.obstacle,plus(f.obstacle,f.obstacle_normal)],'#fe809b')}
+ $('time').textContent=' Tick '+f.tick+' ('+(f.tick-e.tick)+')'
+ $('stats').textContent=[
+ 'Position  '+xyz(f.pos),'Velocity  '+xyz(f.velocity),'Accel.    '+(f.acceleration?xyz(f.acceleration):'—'),
+ 'Stick     '+fmt(f.forward)+' '+fmt(f.left)+'  jump '+Number(!!(f.buttons&2)),
+ 'Ground    '+(f.state&1?xyz(f.ground_normal):'no probe hit'),
+ 'Movement  '+[[2,'hold'],[4,'vehicle'],[64,'travel'],[512,'dodge'],[1024,'retreat'],[2048,'brake'],[4096,'slow']].filter(([bit])=>f.state&bit).map(a=>a[1]).join(' '),
+ 'Intent    '+intent(f.intent)+'  task '+f.task+'  plan '+f.plan,
+ 'Focus     '+f.focus+'  branch '+f.branch+'  mode '+f.mode,
+ 'Leg       '+f.source+' → '+f.step+'  state '+f.route_state,
+ 'Crossing  '+f.kind+'  phase '+f.phase+'  '+f.src+' → '+f.dst,
+ 'Room      '+f.place+'  threat '+fmt(f.threat),
+ 'Goal      '+xyz(f.goal),'Route     '+f.route.join(' ')
+ ].join('\n')
+ $('options').replaceChildren()
+ for(const [kind,...scores] of f.options){
+   const row=$('options').insertRow()
+   for(const v of [intent(kind),...scores.map(fmt)])row.insertCell().textContent=v
+   if(kind===f.intent)row.style.color='#9eed90'
+ }
+ $('scores').textContent='Incident P'+e.slot+' · captured window\n'+Object.entries(data.metrics).map(([k,v])=>k+'  '+fmt(v)).join('\n')
+}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
+function reset(){
+ stop();track=data.tracks[$('player').value];$('slider').max=track.length-1
+ $('slider').value=track.reduce((j,f,i)=>Math.abs(f.tick-e.tick)<Math.abs(track[j].tick-e.tick)?i:j,0);draw()
+}
+function step(n){$('slider').value=idx()+n;draw()}
+$('next').onclick=()=>step(1);$('back').onclick=()=>step(-1)
+$('play').onclick=()=>{if(timer)return stop();if(idx()===track.length-1)step(-idx());$('play').textContent='Pause';timer=setInterval(()=>{if(idx()>=track.length-1)return stop();step(1)},1000/30)}
+$('player').onchange=$('event').onclick=reset;$('slider').oninput=$('heat').onchange=draw
+canvas.onpointerdown=v=>{drag=[v.clientX,v.clientY];canvas.setPointerCapture(v.pointerId)}
+canvas.onlostpointercapture=()=>drag=null
+canvas.onpointermove=v=>{if(drag){yaw+=(v.clientX-drag[0])/140;tilt=Math.max(0,Math.min(1.56,tilt+(v.clientY-drag[1])/140));drag=[v.clientX,v.clientY];draw()}}
+canvas.onwheel=v=>{v.preventDefault();zoom=Math.min(16,Math.max(.2,zoom*Math.exp(-v.deltaY*.001)));draw()}
+window.onresize=draw;reset()
+</script>

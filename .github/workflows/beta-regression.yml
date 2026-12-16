@@ -11,13 +11,25 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
-      - name: Check player colours, Guide layout, controls and graphics exits
+      - name: Check player colours, Guide layout, controls, geometry reuse and graphics exits
         shell: pwsh
         run: |
-          foreach ($test in 'extended_player_colors', 'player_color_wire', 'beta6_desktop', 'campaign_netcode', 'simulation_netstats') {
+          foreach ($test in 'extended_player_colors', 'player_color_wire', 'beta6_desktop', 'geometry_cache', 'campaign_netcode', 'simulation_netstats') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Iinclude "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             & ".\$test.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check bot navigation, decision making and local recording
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s port/tools/botsim -p 'test_*.py'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in 'bot_director', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
+            clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Wno-unused-function "port/tools/tests/$test.cpp" -o "$test.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if ($test -eq 'bot_recorder') { & ".\$test.exe" "$env:RUNNER_TEMP/bot.frames" }
+            else { & ".\$test.exe" }
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - name: Exercise setup and graphics recovery with fixture tools

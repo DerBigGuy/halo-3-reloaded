@@ -36,6 +36,30 @@ int main() {
     director_assign(a, v, item, 90);
     assert(count(a, _dir_screen) == 2 && count(a, _dir_support) == 1 && count(a, _dir_flank) == 2);
     assert(count(a, _dir_advance) == 2 && count(a, _dir_recover) == 0);
+    // A new report should not flip both screens in mid-crossing. Sustained
+    // risk on the left eventually shifts the first screen onto that approach.
+    {
+        auto team = a;
+        auto view = v;
+        const float initial = team.open;
+        view.reports[1] = {{-6.5f, 8, 0}, 100, 1};
+        director_assign(team, view, item, 100);
+        assert(team.open == initial);
+        view.reports[1].tick = 185;
+        director_assign(team, view, item, 185);
+        assert(team.open == -initial);
+        bool screened = false;
+        for (auto &order : team.orders) {
+            if (order.role == _dir_screen && order.slot == 0) {
+                assert(order.target.x < 0);
+                screened = true;
+            }
+        }
+        assert(screened);
+        view.reports[1] = {{6.5f, 8, 5}, 300, 1};
+        director_assign(team, view, item, 300);
+        assert(team.open == -initial);
+    }
     // Change the entire hidden side, keeping the same reports.
     for (int i = 1; i < 16; i += 2) {
         m[i].pos = { -18, 17, 9 };

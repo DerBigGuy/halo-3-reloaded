@@ -22,6 +22,8 @@
 //   Who it is up against          how many times each opponent has killed it, and it him. Someone who keeps coming
 //                                 out on top counts for more in the picture than someone it keeps beating: the
 //                                 careful keep further out of his way, and the bold go looking for him.
+//   Habits                        which rooms keep being fought over, which doors they come in by, what one opponent
+//                                 keeps doing, and where nobody was when it looked (mp_bots_patterns.inl).
 //
 // Nothing here reads where an enemy is unless the bot or its side has seen, heard or tracked him. Where players
 // are standing is read only for the bot itself, its teammates, and an enemy at the moment he is in view.
@@ -63,6 +65,8 @@ static bool g_pic_commit_hold[16];
 static bool g_pic_no_way_flag[16];
 static long g_pic_tick = -1, g_pic_fade_tick = 0, g_pic_places_built = -1, g_pic_where_tick = -1000;
 
+#include "mp_bots_patterns.inl"
+
 static int picture_place_of_pos(const real_point3d &pos)
 {
     if (!places_ready())
@@ -95,6 +99,7 @@ static void picture_reset(void)
     }
     g_pic_fade_tick = 0;
     g_pic_where_tick = -1000;
+    pattern_reset();
 }
 
 // The bot has learned where `enemy` is (or was, at `tick`).
@@ -120,18 +125,23 @@ static void picture_note(int bot, int enemy, const real_point3d &pos, long tick,
     k.tick = tick;
     k.place = (short)place;
     k.how = (unsigned char)how;
+    if (!bot_ab_off(bot, _bot_ab_patterns))
+        pattern_note(bot, enemy, place, tick, how);
 }
 
 // Once a tick for everyone: where the players are standing, who has just died, and the fading of what was learned.
 static void picture_shared_tick(long now_tick)
 {
-    if (now_tick < g_pic_tick || g_pic_places_built != g_places.built_tick || !places_ready()) {
+    // Reset once on loss of the room graph, not on every tick of a survey.
+    const long revision = places_ready() ? g_places.built_tick : -1;
+    if (g_pic_tick < 0 || now_tick < g_pic_tick || g_pic_places_built != revision) {
         picture_reset();
-        g_pic_places_built = g_places.built_tick;
+        g_pic_places_built = revision;
     }
     g_pic_tick = now_tick;
     if (!places_ready())
         return;
+    pattern_shared_tick(now_tick);
     if (now_tick - g_pic_where_tick >= 10) {
         g_pic_where_tick = now_tick;
         for (int p = 0; p < 16; p++) {
@@ -148,6 +158,7 @@ static void picture_shared_tick(long now_tick)
             // ended is somewhere to think twice about.
             for (int b = 0; b < 16; b++)
                 g_pic_know[b][p].tick = 0;
+            pattern_life_over(p, now_tick);
             // (And whatever he had set out to do is over: a new life starts with a fresh look.)
             g_pic_commit[p] = -1;
             g_pic_last_pick[p] = -1;
@@ -191,6 +202,8 @@ static void picture_refresh(int b, long now_tick, const real_point3d &my_pos, in
     float *thr = g_pic_threat[b];
     for (int x = 0; x < n; x++)
         pres[x] = 0.0f;
+    if (!bot_ab_off(b, _bot_ab_patterns))
+        pattern_look(b, now_tick, my_pos, my_place);
 
     float unknown = 0.0f;
     static float w[PLACE_MAX];
@@ -225,6 +238,13 @@ static void picture_refresh(int b, long now_tick, const real_point3d &my_pos, in
         float conf = (age < 60) ? 1.0f : clampf(1.0f - (float)(age - 60) / 720.0f, 0.25f, 1.0f);
         float reach = 2.0f + (float)age * (2.3f / 30.0f);
         float total = 0.0f;
+        // The way he, or they, have been known to go from there (mp_bots_patterns.inl). It moves the likelihood
+        // about; it does not add to it, as all this is shared out to one enemy below.
+        float lean[PLACE_MAX_LINKS];
+        const s_place &from = g_places.p[k.place];
+        for (int i = 0; i < from.link_count; i++)
+            lean[i] = (age > 20 && age < 300)
+                ? pattern_lean(b, e, k.place, from.links[i], now_tick) * (1.0f - (float)age / 300.0f) : 0.0f;
         for (int x = 0; x < n; x++) {
             float d = g_places.walk[k.place][x];
             if (d > reach) {
@@ -233,10 +253,22 @@ static void picture_refresh(int b, long now_tick, const real_point3d &my_pos, in
             }
             float v = 1.0f / (1.0f + d * 0.2f);
             // (Not where the bot is standing and looking: it would have seen him.)
+            float f = 1.0f;
             if (age > 30 && x == my_place)
-                v *= 0.1f;
+                f = 0.1f;
             else if (age > 45 && my_place >= 0 && g_places.sees[my_place][x] > 200)
-                v *= 0.5f;
+                f = 0.5f;
+            // (Nor where it looked a moment ago and found nobody. The stronger of the two, not both.)
+            if (k.tick < g_pat_empty_tick[b][x]) {
+                float looked = 1.0f - 0.7f * pattern_empty(b, x, now_tick);
+                if (looked < f)
+                    f = looked;
+            }
+            v *= f;
+            for (int i = 0; i < from.link_count; i++) {
+                if (from.links[i] == x)
+                    v *= 1.0f + 1.5f * lean[i];
+            }
             w[x] = v;
             total += v;
         }
@@ -261,11 +293,13 @@ static void picture_refresh(int b, long now_tick, const real_point3d &my_pos, in
         float total = 0.0f;
         for (int x = 0; x < n; x++) {
             float v = (0.3f + heat[x]) * (float)(g_places.p[x].count > 6 ? 6 : g_places.p[x].count);
+            float f = 1.0f;
             if (x == my_place)
-                v = 0.0f;
+                f = 0.0f;
             else if (my_place >= 0)
-                v *= 1.0f - 0.8f * (float)g_places.sees[my_place][x] * (1.0f / 255.0f);
-            w[x] = v;
+                f = 1.0f - 0.8f * (float)g_places.sees[my_place][x] * (1.0f / 255.0f);
+            float looked = 1.0f - 0.7f * pattern_empty(b, x, now_tick);
+            w[x] = v * (looked < f ? looked : f);
         }
         if (slot >= 0) {
             for (int m = 0; m < 16; m++) {
@@ -407,6 +441,7 @@ struct s_pic_choice {
     float score;
     float shoot;   // how much enemy it reckons to have in its sights from there, at the distance it likes
     float near;    // how much enemy it reckons to be right there
+    int play;      // the opening it saw in it, if any (_pat_*, mp_bots_patterns.inl)
 };
 
 // Where to go next, with nothing more pressing to do: every place on the map weighed by what the bot believes is
@@ -445,6 +480,7 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
 
     int best = -1;
     float best_score = -1e30f, best_shoot = 0.0f, best_near = 0.0f;
+    int best_play = _pat_none;
     // Still on its way to what it chose before: that, without thinking again.
     int commit = g_pic_commit[b];
     bool kept = false;
@@ -455,6 +491,10 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
         best_score = 0.0f;
         kept = true;
     }
+    static s_pat_focus focus;
+    const bool openings = !bot_ab_off(b, _bot_ab_patterns);
+    if (!kept && openings)
+        pattern_focus(b, my_place, now_tick, team_game, &focus);
     for (int x = 0; x < n && !kept; x++) {
         const s_place &pl = g_places.p[x];
         float travel = g_places.walk[my_place][x];
@@ -487,6 +527,13 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
             s -= (0.8f - 0.6f * bold) * (exposed > 2.0f ? 2.0f : exposed);
         s += patient_up * ((1.0f - pl.open) * 1.2f + vantage * 0.8f - 0.2f * (float)(pl.link_count > 3 ? pl.link_count - 3 : 0));
         s += positional * vantage * 0.8f;
+        // An opening the match has shown it. (Worth less where the enemy it reckons to meet there has already been
+        // counted above: that is the same knowledge.)
+        int play = _pat_none;
+        float met = near_c + shoot_c;
+        if (openings)
+            s += pattern_opening(b, x, my_place, now_tick, team_game, t, focus, &play) *
+                (1.0f - 0.5f * (met > 1.0f ? 1.0f : met));
         s -= travel * (0.045f + 0.025f * patient_up);
         s -= (2.6f - patient_up) * motion_recent_visit(b, x, now_tick);
         // Reward unexplored reachable loops on voluntary patrols. A dead end or a
@@ -541,6 +588,7 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
             best = x;
             best_shoot = shoot;
             best_near = near;
+            best_play = play;
         }
     }
     if (best < 0)
@@ -550,6 +598,8 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
         0.35f * (bold > 0.0f ? bold : 0.0f);
     if (best_near > 0.6f)
         hold_p *= 0.5f;
+    if (best_play == _pat_ambush || best_play == _pat_contain)
+        hold_p += 0.15f;
     out->hold = (best == home) || (bot_rand_float() < clampf(hold_p, 0.03f, 0.92f));
     if (kept) {
         out->hold = g_pic_commit_hold[b];
@@ -597,5 +647,6 @@ static bool picture_choose(int b, long now_tick, int my_node, const s_bot_temper
     out->score = best_score;
     out->shoot = best_shoot;
     out->near = best_near;
+    out->play = best_play;
     return true;
 }
