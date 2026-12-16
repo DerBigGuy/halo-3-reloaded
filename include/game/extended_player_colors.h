@@ -35,6 +35,13 @@ enum {
     k_extended_swatch_pitch = 33
 };
 
+// Received colours are independent of the local picker preference.
+static inline bool player_color_needs_custom_tint(long index)
+{
+    return index == k_mode_black || index == k_zombie ||
+           (index == k_player_black && port_config_extended_colors());
+}
+
 static inline bool extended_player_color(long index)
 {
     return (index == k_player_black || index == k_mode_black || index == k_zombie) && port_config_extended_colors();

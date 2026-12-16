@@ -177,7 +177,7 @@ real_argb_color *get_tint_color(int tint_type, int color_index, real_argb_color 
 #if !defined(_XBOX) || defined(__clang__)
     if ((tint_type == 0 || tint_type == 2) && color_index == k_old_white) color_index = 2;
     // Player text and plate backgrounds have separate tints. Keep team tints untouched.
-    if ((tint_type == 0 || tint_type == 2) && extended_player_color(color_index)) {
+    if ((tint_type == 0 || tint_type == 2) && player_color_needs_custom_tint(color_index)) {
         const bool text = tint_type == 0;
         if (text) {
             color->rgb.red = color->rgb.green = color->rgb.blue = color_index == k_zombie ? 0.0f : 1.0f;

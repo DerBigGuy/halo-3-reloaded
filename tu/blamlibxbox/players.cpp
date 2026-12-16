@@ -672,7 +672,7 @@ real_rgb_color *player_profile_get_rgb_color(real_rgb_color * __restrict color, 
     s_game_globals *globals = ((s_game_globals *)global_game_globals);
 #if !defined(_XBOX) || defined(__clang__)
     if (index == k_old_white) index = 2;
-    if (extended_player_color(index)) {
+    if (player_color_needs_custom_tint(index)) {
       color->red = color->green = color->blue = 0.0f;
       if (index != k_player_black && global_game_globals) {
         // Forced colours 10..13 follow the eight playable teams. Read the map's

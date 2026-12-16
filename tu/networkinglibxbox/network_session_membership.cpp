@@ -1,6 +1,7 @@
 // networkinglibxbox/network_session_membership.obj: from the records 0x3c95c8 0x3c96c8 0x3c9730 0x3c9868 0x3c9928 0x3c99d8 0x3c9c08 0x3c9c78 0x3c9d48 0x3c9e28 0x3c9ec8 0x3c9f90 0x3c9fe0 0x3ca038 0x3ca0e0 0x3ca298 0x3ca380 0x3ca410 0x3ca610 0x3ca6c8 0x3ca8a0 0x3ca988 0x3caa48 0x3caad8 0x3cabf8 0x3cac90 0x3cace0 0x3cad38 0x3cb3f0 0x3cbbb0 0x3cbc88 0x3cbd38 0x3cbda0 0x3cbfd8 0x3cc0b0 0x3cc438 0x3cc510 0x3cc5e0 0x3cc6c0 0x3cc748
 // @flags /TP /O2 /Oc
 #include "cseries/crt_xdk.h"
+#include "game/player_color_wire.h"
 #include "networking/session/network_session_peer_state_types.h"
 #include "networking/session/network_session_peer_properties_status_flags_types.h"
 #include "networking/session/network_game_countdown_delayed_reason_types.h"
@@ -791,8 +792,26 @@ long c_network_session_membership::find_player_in_player_add_queue(const s_playe
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+// Hash exactly what legacy peers decode, including for delta baselines.
+// Copy padding as well: the retail checksum covers every byte.
+static void membership_wire_copy(
+    const s_network_session_shared_membership *data, s_network_session_shared_membership &wire)
+{
+    memcpy(&wire, data, sizeof(wire));
+    for (int i = 0; i < 16; ++i)
+        if (BIT_VECTOR_TEST_FLAG(wire.valid_player_mask.m_storage, i))
+            player_colors_to_wire(wire.players[i].configuration.client.appearance, true);
+}
+#endif
+
 template <class T> unsigned long fast_checksum(unsigned long checksum, const T *data)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    s_network_session_shared_membership wire;
+    membership_wire_copy(data, wire);
+    data = &wire;
+#endif
     unsigned long a, b, c;
     const unsigned long *words = reinterpret_cast<const unsigned long *>(data);
     a = b = c = checksum + 0xdeadbeef + sizeof(T);
