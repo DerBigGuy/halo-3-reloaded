@@ -1,6 +1,13 @@
 #include "../../sdk/online/live.c"
 #include <assert.h>
 
+#if defined(__linux__) && defined(__x86_64__)
+// xlive_offline.cpp passes the player index using the Microsoft x64 ABI.
+typedef int __attribute__((ms_abi)) signin_query(unsigned int);
+_Static_assert(__builtin_types_compatible_p(__typeof__(port_live_user_signed_in), signin_query),
+    "Achievement sync must use the same sign-in calling convention as the game");
+#endif
+
 int main(void)
 {
     assert(selected_player_matches("Sk0rge", "sk0rge", "SK0RGE"));
