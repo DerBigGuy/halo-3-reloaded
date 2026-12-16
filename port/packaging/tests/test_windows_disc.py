@@ -32,7 +32,7 @@ class DiscLocation(unittest.TestCase):
         (self.root / "source").touch()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("HALO3_", "RECOMPLAUNCHER", "TEST_"))}
-        self.env.update(LOCALAPPDATA=str(self.user.parent), APPDATA=str(self.base / "Roaming"))
+        self.env.update(HALO3_XENOS_ABI="5", LOCALAPPDATA=str(self.user.parent), APPDATA=str(self.base / "Roaming"))
 
     def check(self, expected, *flags, **options):
         env = dict(self.env, TEST_DISC_ROOT=str(expected), **options)
@@ -82,6 +82,39 @@ class DiscLocation(unittest.TestCase):
         self.check(self.disc, "--play", TEST_ABI="6")
         self.assertEqual(pack.stat().st_mtime_ns, stamp)
         self.check(self.disc, "--play", TEST_ABI="5")
+
+    def renderer_install(self):
+        os.link(self.driver, self.root / "bin/halo3.exe")
+        (self.root / "bin/dxc").mkdir()
+        (self.root / "bin/dxc/dxc.exe").touch()
+        self.extract(self.disc)
+        return self.user / "shaders"
+
+    def test_renderer_switch(self):
+        shaders = self.renderer_install()
+        config = self.user / "halo3.ini"
+        config.write_text("[display]\nrenderer = d3d11\n[other]\nrenderer=auto\n", encoding="utf-8-sig")
+        self.check(self.disc, "--play", "--config", str(config), TEST_RENDERER="d3d11", TEST_DXBC="1")
+        stamp = (shaders / "halo3_shaders_dxbc.pack").stat().st_mtime_ns
+        self.check(self.disc, "--play", "--config", str(config), "--renderer", "d3d12",
+                   TEST_RENDERER="d3d12", TEST_DXIL="1", TEST_DXBC="1")
+        self.assertEqual(stamp, (shaders / "halo3_shaders_dxbc.pack").stat().st_mtime_ns)
+
+    def test_renderer_auto_request(self):
+        shaders = self.renderer_install()
+        self.assertFalse((shaders / "halo3_shaders_dxbc.pack").exists())
+        self.check(self.disc, "--play", TEST_RENDERER="auto", TEST_DXIL="1", TEST_DXBC="1")
+
+    def test_failed_direct_pack_keeps_vulkan(self):
+        shaders = self.renderer_install()
+        self.check(self.disc, "--play", "--renderer", "d3d11", TEST_RENDERER="d3d11", TEST_DX_FAIL="1")
+        self.assertTrue((shaders / "dxbc.txt").read_text().startswith("failed|"))
+        self.check(self.disc, "--play", "--renderer", "d3d11", TEST_RENDERER="d3d11")
+
+    def test_views_pack(self):
+        self.env["HALO3_XENOS_ABI"] = "7"
+        self.renderer_install()
+        self.check(self.disc, "--play", TEST_ABI="7")
 
     def test_installed(self):
         profile = self.user / "profiles" / "player"

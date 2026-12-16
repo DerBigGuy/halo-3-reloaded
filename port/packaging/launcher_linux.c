@@ -50,6 +50,7 @@
 #include "../sdk/d3d/renderer_exit.h"
 #include "launcher_log_output.h"
 #include "../shaders/xenos_spirv_abi.h"
+#include "launcher_vulkan_probe.h"
 
 #define PATH_CAP 2048
 #define GAMERTAG_MAX 15
@@ -652,6 +653,28 @@ static int has_vulkan_loader(void) {
     return 1;
 }
 
+// The ABI of the managed pack for this PC (launcher_vulkan_probe.h): HALO3_XENOS_ABI=5 / 7, else the probe; once.
+static int managed_pack_abi(void) {
+    static int abi;
+    if (abi) return abi;
+    const char *forced = getenv("HALO3_XENOS_ABI");
+    if (forced && (strcmp(forced, "5") == 0 || strcmp(forced, "7") == 0)) {
+        abi = forced[0] == '7' ? XE_ABI_VERSION_VIEWS : XE_ABI_VERSION;
+        return abi;
+    }
+    const char *device = getenv("HALO3_VULKAN_DEVICE");
+    abi = XE_ABI_VERSION;
+    void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (loader) {
+        PFN_vkGetInstanceProcAddr get_proc = NULL;
+        void *symbol = dlsym(loader, "vkGetInstanceProcAddr");
+        memcpy(&get_proc, &symbol, sizeof(symbol));
+        abi = launcher_vulkan_probe_abi(get_proc, device && *device ? atoi(device) : -1);
+        dlclose(loader);
+    }
+    return abi;
+}
+
 static int valid_pe(const char *path) {
     if (!file_exists(path)) return 0;
     FILE *f = fopen(path, "rb");
@@ -690,7 +713,8 @@ static int shader_pack_abi(const char *path) {
     int version_abi;
     if (header.v3.version == SHADER_PACK_VERSION_XENOS && header.v3.module_count && header.v3.xenos_count) {
         version_abi = (int)header.v3.abi_version;
-        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS) goto done;
+        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS &&
+            version_abi != XE_ABI_VERSION_VIEWS) goto done;
         header_size = version_abi == XE_ABI_VERSION_BINDLESS ? sizeof(struct s_shader_pack_file_header_v3_abi6)
                                                             : sizeof(header.v3);
         blob_offset = header.v3.blob_offset;
@@ -751,7 +775,8 @@ static const char *external_disc_path(const char *disc) {
 
 static int managed_pack_current(void) {
     int abi = shader_pack_abi(g_cfg.shader_pack);
-    if (abi != XE_ABI_VERSION && abi != XE_ABI_VERSION_BINDLESS) return 0;
+    if (abi != managed_pack_abi() &&
+        !(abi == XE_ABI_VERSION_BINDLESS && managed_pack_abi() == XE_ABI_VERSION)) return 0;
     char pack_dir[PATH_CAP], sidecar[PATH_CAP], text[64];
     parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
     if (g_cfg.shader_abi[0]) {
@@ -1289,8 +1314,8 @@ static void *setup_worker_proc(void *arg) {
     if (!g_cfg.custom_shader_pack && (need_pe || did_odst || g_cfg.rebuild_shaders || !managed_pack_current())) {
         int target_abi = g_cfg.requested_abi;
         if (!target_abi)
-            target_abi = shader_pack_abi(g_cfg.shader_pack) == XE_ABI_VERSION_BINDLESS ?
-                         XE_ABI_VERSION_BINDLESS : XE_ABI_VERSION;
+            target_abi = managed_pack_abi() == XE_ABI_VERSION && shader_pack_abi(g_cfg.shader_pack) == XE_ABI_VERSION_BINDLESS ?
+                         XE_ABI_VERSION_BINDLESS : managed_pack_abi();
         char pack_dir[PATH_CAP], maps[PATH_CAP], shaderpack[PATH_CAP], jobs[32], abi[8];
         parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
         ensure_dir_recursive(pack_dir);
@@ -3286,7 +3311,7 @@ static void print_help(void) {
         "Graphics, Input & Multiplayer:\n"
         "  --res WxH               Window resolution (e.g. 1920x1080, 3840x2160)\n"
         "  --window-mode MODE      windowed, borderless, fullscreen\n"
-        "  --renderer NAME         auto, vulkan, d3d12\n"
+        "  --renderer NAME         auto or vulkan\n"
 #ifndef HALO3_RELEASE_BUILD
         "  --scale 1|2|3           Internal render scale (1=720p, 2=1440p, 3=4K)\n"
 #endif
@@ -3563,9 +3588,9 @@ static int launch_game_once(int managed_abi) {
     else
         unsetenv("HALO3_RELEASE_VERSION");
     if (managed_abi && !g_cfg.requested_abi)
-        setenv("HALO3_MANAGED_SHADER_ABI", managed_abi == XE_ABI_VERSION_BINDLESS ? "6" : "5", 1);
+        setenv("HALO3_MANAGED_SHADER_ABI", managed_abi == XE_ABI_VERSION_VIEWS ? "7" : managed_abi == XE_ABI_VERSION_BINDLESS ? "6" : "5", 1);
     else unsetenv("HALO3_MANAGED_SHADER_ABI");
-    if (g_cfg.custom_shader_pack || managed_abi == XE_ABI_VERSION_BINDLESS)
+    if (g_cfg.custom_shader_pack || managed_abi == XE_ABI_VERSION_BINDLESS || managed_abi == XE_ABI_VERSION_VIEWS)
         setenv("HALO3_SHADER_PACK", g_cfg.shader_pack, 1);
     else unsetenv("HALO3_SHADER_PACK");
     setenv("HALO3_VULKAN", "1", 0);

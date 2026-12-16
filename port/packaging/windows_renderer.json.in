@@ -1,0 +1,13 @@
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "group": "Display",
+      "help": "Auto tries Vulkan first. The first launch with Direct3D may take a few minutes to build shaders.",
+      "choices": [
+        { "label": "Auto", "set": { "display/renderer": "auto" } },
+        { "label": "Vulkan", "set": { "display/renderer": "vulkan" } },
+        { "label": "Direct3D 12", "set": { "display/renderer": "d3d12" } },
+        { "label": "Direct3D 11", "set": { "display/renderer": "d3d11" } }
+      ],
+      "defaults": { "display/renderer": "auto" }
+    },

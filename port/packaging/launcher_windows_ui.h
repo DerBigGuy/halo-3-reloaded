@@ -459,6 +459,16 @@ static void ui_layout(void) {
     }
     if (count) add_link_row(links, count);
     if (screen == SCREEN_READY) {
+        // The Renderer box, above the maintenance links so the repair button remains accessible.
+        wchar_t *renderer_label = g_ui.renderer_label;
+        format_wide(renderer_label, 64, L"Renderer: %ls",
+                    g_cfg.renderer_from_env ? L"set by --renderer" : k_renderer_labels[g_cfg.renderer]);
+        double rw = text_width(g_ui.font_small, renderer_label) + 36;
+        Widget *box = add_widget(IDC_SEL_RENDERER, WIDGET_SELECT, UI_LEFT, 593, UI_LEFT + rw,
+                                 617, renderer_label,
+                                 L"Auto uses Vulkan. With Direct3D 12 or Direct3D 11, the game uses Vulkan when"
+                                 L" they cannot start.");
+        box->passive = g_cfg.renderer_from_env;
         double w = text_width(g_ui.font_small, L"Skip this screen");
         add_widget(IDC_CHK_SKIP, WIDGET_CHECK, UI_RIGHT - w, UI_LINKS_Y - 16, UI_RIGHT, UI_LINKS_Y + 16, L"Skip this screen",
                    L"Start the game straight away next time. Hold Shift while starting to see this screen again.");
@@ -898,6 +908,19 @@ static void start_update_check(int asked) {
 
 static int end_name_edit(int keep);
 
+// The Renderer box opens the list of renderers.
+static void show_renderer_menu(HWND hwnd) {
+    const Widget *box = find_widget(IDC_SEL_RENDERER);
+    HMENU menu = box && !g_cfg.renderer_from_env ? CreatePopupMenu() : NULL;
+    if (!menu) return;
+    for (int r = 0; r < RENDERER_COUNT; ++r)
+        AppendMenuW(menu, MF_STRING | (g_cfg.renderer == r ? MF_CHECKED : 0), IDM_RENDERER_BASE + r, k_renderer_labels[r]);
+    POINT at = { ui_px(box->x0), ui_px(box->y1) + 2 };
+    ClientToScreen(hwnd, &at);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, NULL);
+    DestroyMenu(menu);
+}
+
 // The Version box opens a list of what this copy can follow.
 static void show_version_menu(HWND hwnd) {
     const Widget *box = find_widget(IDC_SEL_VERSION);
@@ -1281,6 +1304,18 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             begin_name_edit();
             return 0;
         }
+        if (id >= IDM_RENDERER_BASE && id < IDM_RENDERER_BASE + RENDERER_COUNT) {
+            g_cfg.renderer = id - IDM_RENDERER_BASE;
+            save_launcher_prefs();
+            // Direct3D 12 and 11 have their own shaders: build them now, while the player is still in the launcher
+            if (!g_ui.busy && g_ui.ready_to_play && !g_cfg.renderer_from_env &&
+                (!dxil_pack_current() || !dxbc_pack_current())) {
+                start_setup_worker();
+                return 0;
+            }
+            ui_refresh();
+            return 0;
+        }
         if (id == IDM_CHAN_RELEASE || id == IDM_CHAN_BETA) {
             choose_version(id == IDM_CHAN_BETA);
             return 0;
@@ -1317,6 +1352,9 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         case IDC_SEL_VERSION:
             show_version_menu(hwnd);
+            return 0;
+        case IDC_SEL_RENDERER:
+            show_renderer_menu(hwnd);
             return 0;
         case IDC_BTN_UPDATE:
             start_update_install();

@@ -23,6 +23,10 @@ class ReportTests(unittest.TestCase):
         build = f"commit={self.commit}\nversion=v1.2.3\nbuild_type=Release\nsource_date_epoch=1\n"
         self.entries = {"BUILD_MANIFEST.txt": build.encode(), "VERSION": b"v1.2.3\n",
                         "Halo3.exe": b"launcher", "bin/halo3.exe": b"game", "bin/update.ps1": b"update"}
+        self.entries.update({f"bin/dxc/{name}": b"fixture" for name in ("dxc.exe", "dxcompiler.dll", "dxil.dll")})
+        self.entries["bin/shaderpack.exe"] = b"fixture"
+        fragment = Path(__file__).resolve().parents[2] / "packaging/windows_renderer.json.in"
+        self.entries["recomplauncher.json"] = ('{"settings": [' + fragment.read_text().strip().rstrip(",") + ']}').encode()
         manifest = "".join(f"{sha(data)}  {name}\n" for name, data in self.entries.items()).encode()
         (self.root / FILES).write_bytes(manifest)
         (self.root / BUILD).write_bytes(build.encode())
@@ -36,6 +40,12 @@ class ReportTests(unittest.TestCase):
         (self.root / SETUP).write_bytes(b"setup")
         for name in [SETUP, ZIP]:
             (self.root / (name + ".sha256")).write_text(sha((self.root / name).read_bytes()) + "  " + name)
+
+    def test_missing_shader_tool(self):
+        manifest = self.root / FILES
+        manifest.write_bytes(b"".join(row for row in manifest.read_bytes().splitlines(True) if b"dxc.exe" not in row))
+        with self.assertRaisesRegex(ValueError, "Missing Windows shader tools"):
+            generate(self.root, "release")
 
     def test_compare(self):
         generate(self.root, "release")

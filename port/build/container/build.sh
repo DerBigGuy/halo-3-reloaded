@@ -159,14 +159,14 @@ fi
       # remains the target architecture. The object-only step never opens it.
     elif [[ ! -f $retail_pe ]]; then
       mkdir -p /tmp/halo3-xex
-      odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed
+      odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed -microarch:x86-64
       /tmp/halo3-xex/xex2pe /retail/default.xex /tmp/halo3-xex/default.pe
       retail_pe=/tmp/halo3-xex/default.pe
     fi
     if [[ $target != desktop-release ]]; then echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"; fi
 
-    xe_abi=$(awk "/^#define XE_ABI_VERSION/ {print \$3}" /src/port/shaders/xenos_spirv_abi.h)
-    xenos_rev=$(LC_ALL=C cat /src/port/tools/xenos_spirv/*.odin /src/port/tools/shaderpack/xenos.odin | sha256sum | cut -c1-8)
+    xe_abi=$(awk "/^#define XE_ABI_VERSION[[:space:]]/ {print \$3}" /src/port/shaders/xenos_spirv_abi.h)
+    xenos_rev=$(LC_ALL=C cat /src/port/tools/xenos_spirv/*.odin /src/port/tools/shaderpack/*.odin | sha256sum | cut -c1-8)
     shader_abi="${xe_abi}-${xenos_rev}"
     iso_ts=$(date -u -d "@$SOURCE_DATE_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -181,7 +181,7 @@ fi
       for sz in 16 32 48 64 128 256 512; do
         rsvg-convert -w "$sz" -h "$sz" /src/port/packaging/halo3.svg -o "$ICON_DIR/halo3_${sz}.png"
       done
-      odin build /src/port/tools/png2ico -out:"$ICON_DIR/png2ico" -o:speed
+      odin build /src/port/tools/png2ico -out:"$ICON_DIR/png2ico" -o:speed -microarch:x86-64
       "$ICON_DIR/png2ico" "$ICON_DIR/halo3.ico" \
         "$ICON_DIR/halo3_16.png" "$ICON_DIR/halo3_32.png" \
         "$ICON_DIR/halo3_48.png" "$ICON_DIR/halo3_64.png" \
@@ -261,11 +261,11 @@ fi
         -fuse-ld=lld -Wl,--build-id=sha1 \
         /src/port/tools/extract-odst-dlc/extract_odst_dlc.c -o "$tdir/extract-odst-dlc"
       for t in xiso xex2pe; do
-        odin build "/src/port/tools/$t" -out:"$tdir/$t" -o:speed \
+        odin build "/src/port/tools/$t" -out:"$tdir/$t" -o:speed -microarch:x86-64 \
           -extra-linker-flags:"-fuse-ld=lld -Wl,--build-id=sha1"
       done
       # Link shaderpack against static /opt/static-zlib/linux/libz.a (zero libz.so.1 runtime dependency).
-      odin build /src/port/tools/shaderpack -build-mode:obj -out:"$tdir/shaderpack.o" -o:speed
+      odin build /src/port/tools/shaderpack -build-mode:obj -out:"$tdir/shaderpack.o" -o:speed -microarch:x86-64
       clang --target=x86_64-linux-gnu -fuse-ld=lld -Wl,--build-id=sha1 \
         -o "$tdir/shaderpack" "$tdir/shaderpack.o" "$HALO3_STATIC_ZLIB_LINUX" -lpthread -lm -ldl
     }
@@ -296,7 +296,7 @@ fi
         "$MINGW64_LIB/libkernel32.a"
 
       for t in xiso xex2pe shaderpack; do
-        odin build "/src/port/tools/$t" -target:windows_amd64 -build-mode:obj -out:"$wdir/$t.obj" -o:speed
+        odin build "/src/port/tools/$t" -target:windows_amd64 -build-mode:obj -out:"$wdir/$t.obj" -o:speed -microarch:x86-64
       done
       link_win64_tool() {
         local name=$1; shift
@@ -636,6 +636,11 @@ EOF
       cp "$wdir/shaderpack.exe"                   "$WIN_STAGE/bin/shaderpack.exe"
       cp "$wdir/extract-odst-dlc.exe"             "$WIN_STAGE/bin/extract-odst-dlc.exe"
       cp /src/port/packaging/update-windows.ps1   "$WIN_STAGE/bin/update.ps1"
+      # the DirectX Shader Compiler, used by the launcher to build the Direct3D 12 shader pack (Containerfile pins it)
+      mkdir -p "$WIN_STAGE/bin/dxc"
+      cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
+      chmod 0644 "$WIN_STAGE/bin/dxc/"*
+      chmod 0755 "$WIN_STAGE/bin/dxc" "$WIN_STAGE/bin/dxc/dxc.exe"
       if [[ -f /src/port/data/pipeline_keys.bin ]]; then
         cp /src/port/data/pipeline_keys.bin       "$WIN_STAGE/bin/pipeline_keys.bin"
         chmod 0644 "$WIN_STAGE/bin/pipeline_keys.bin"
@@ -652,7 +657,9 @@ EOF
         cat /etc/halo3-build-manifest
       } > "$WIN_STAGE/BUILD_MANIFEST.txt"
       install -m644 /src/LICENSE "$WIN_STAGE/bin/LICENSE.txt"
-      install -m644 /src/recomplauncher.json "$WIN_STAGE/recomplauncher.json"
+      # Only the Windows package exposes Direct3D to Halo Reloaded.
+      sed "/^  .settings.: /r /src/port/packaging/windows_renderer.json.in" /src/recomplauncher.json > "$WIN_STAGE/recomplauncher.json"
+      grep -q "display/renderer" "$WIN_STAGE/recomplauncher.json"
       # Both Windows distributions install these files. Leave portable.txt and
       # all player-created files out of the repair manifest.
       (cd "$WIN_STAGE" && {

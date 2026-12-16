@@ -37,6 +37,8 @@ def generate(folder, target, reference=None):
         files[name] = value
     require({"Halo3.exe", "bin/halo3.exe", "bin/update.ps1", "VERSION", "BUILD_MANIFEST.txt"} <= files.keys(),
             "Missing core Windows files")
+    require({"bin/dxc/dxc.exe", "bin/dxc/dxcompiler.dll", "bin/dxc/dxil.dll",
+             "bin/shaderpack.exe", "recomplauncher.json"} <= files.keys(), "Missing Windows shader tools or settings")
     build = (folder / BUILD).read_bytes()
     require(hashlib.sha256(build).hexdigest() == files["BUILD_MANIFEST.txt"], "Build metadata mismatch")
     metadata = dict(line.split("=", 1) for line in build.decode().splitlines()[:4])
@@ -59,6 +61,13 @@ def generate(folder, target, reference=None):
                 with archive.open(name) as stream:
                     require(digest(stream) == value, f"File mismatch: {name}")
             require(archive.read("VERSION").decode().strip() == metadata["version"], "Version mismatch")
+            settings = json.loads(archive.read("recomplauncher.json"))["settings"]
+            renderers = [field for field in settings if field.get("id") == "renderer"]
+            key = "display/renderer"
+            require(len(renderers) == 1 and renderers[0]["defaults"] == {key: "auto"} and
+                    [choice["set"][key] for choice in renderers[0]["choices"]] == ["auto", "vulkan", "d3d12", "d3d11"],
+                    "Invalid Windows renderer choices")
+            checks.append("Windows renderer choices and Direct3D compiler files")
             archive.read("portable.txt")  # Verify CRC for the untracked portable marker.
         checks.append("All portable archive entries and installed file hashes")
     comparison = "Not performed"

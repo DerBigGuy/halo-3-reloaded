@@ -30,13 +30,36 @@ int wmain(int argc, wchar_t **argv) {
             fprintf(stderr, "fixture graphics result %s", getenv("TEST_GAME_EXIT"));
             return atoi(getenv("TEST_GAME_EXIT"));
         }
+        if (getenv("TEST_RENDERER")) {
+            const char *renderer = getenv("HALO3_RENDERER");
+            assert(renderer && !strcmp(renderer, getenv("TEST_RENDERER")));
+            if (!strcmp(renderer, "auto") && getenv("HALO3_REQUEST_DIRECT_PACKS"))
+                return H3_REQUEST_DIRECT_PACKS;
+            assert(!!getenv("HALO3_SHADER_PACK_DXBC") == !!getenv("TEST_DXBC"));
+            assert(!!getenv("HALO3_SHADER_PACK_DXIL") == !!getenv("TEST_DXIL"));
+            return 0;
+        }
         assert(getenv("TEST_ABI"));
         const char *abi = getenv("HALO3_MANAGED_SHADER_ABI");
         if (abi && strcmp(abi, getenv("TEST_ABI"))) return *abi == '5' ? H3_REQUEST_ABI6 : H3_REQUEST_ABI5;
-        assert((getenv("HALO3_SHADER_PACK") != NULL) == (*getenv("TEST_ABI") == '6'));
+        assert((getenv("HALO3_SHADER_PACK") != NULL) == (*getenv("TEST_ABI") != '5'));
         return 0;
     }
     if (exe && !wcscmp(exe, L"\\shaderpack.exe")) {
+        if (argc > 1 && (!wcscmp(argv[1], L"--dxil") || !wcscmp(argv[1], L"--dxbc"))) {
+            int dxil = !wcscmp(argv[1], L"--dxil");
+            assert(argc >= 14 && !wcscmp(argv[8], L"--out") && !wcscmp(argv[13], L"1"));
+            assert(!dxil || getenv("DXC"));
+            if (getenv("TEST_DX_FAIL")) return 1;
+            struct s_shader_pack_file_header_v4 h = {0};
+            h.v3.magic = SHADER_PACK_MAGIC;
+            h.v3.version = SHADER_PACK_VERSION_XENOS_DXIL;
+            h.v3.module_count = h.v3.xenos_count = 1;
+            h.v3.file_size = sizeof(h);
+            h.module_format = dxil ? SHADER_PACK_MODULE_FORMAT_DXIL : SHADER_PACK_MODULE_FORMAT_DXBC;
+            fixture(argv[9], &h, sizeof(h));
+            return 0;
+        }
         if (getenv("TEST_PARTIAL")) {
             fputs("PROGRESS 50 reading maps\ncompiler stopped before newline", stderr);
             return 4;
@@ -56,7 +79,8 @@ int wmain(int argc, wchar_t **argv) {
             h.header_size = sizeof(struct s_shader_pack_file_header_v3_abi6);
             h.blob_offset = h.header_size + 1;
             h.file_size = h.header_size + 2;
-        } else assert(!wcscmp(argv[3], L"5"));
+        } else if (!wcscmp(argv[3], L"7")) h.abi_version = XE_ABI_VERSION_VIEWS;
+        else assert(!wcscmp(argv[3], L"5"));
         unsigned char bytes[sizeof(struct s_shader_pack_file_header_v3_abi6) + 2] = {0};
         memcpy(bytes, &h, sizeof(h));
         assert(argc >= 12 && dir_exists(argv[7]) && valid_pe(argv[9]));
@@ -80,6 +104,11 @@ int wmain(int argc, wchar_t **argv) {
         assert(check_setup_ready(NULL, 0));
         assert(launch_game() == atoi(getenv("TEST_GAME_EXIT")));
         return 0;
+    }
+    if (getenv("TEST_RENDERER")) {
+        g_cfg.headless = 1;
+        assert(check_base_ready(NULL, 0));
+        return launch_game();
     }
     if (getenv("TEST_ABI")) {
         assert(h3_legacy_layout_fits(192, 128, 6, 6, 2));
