@@ -33,7 +33,7 @@ Choose **Menu → Profiles → Repair profile** and select your gamertag. Halo R
 ### What you need
 
 - **Windows 10 or 11** (64-bit), **64-bit Linux**, or **macOS 14.4 or later**
-- **A graphics card that supports Vulkan 1.3** on Windows or Linux. The Mac app includes MoltenVK for rendering through Metal.
+- **Graphics:** Linux requires Vulkan 1.3. Vulkan 1.3 is recommended on Windows, where Direct3D 11 and 12 are also available for testing. The Mac app includes MoltenVK for rendering through Metal.
 - **Your Halo 3 disc image**: a `.iso` file, or a folder with the disc's files in it
 - **About 12 GB** of free space
 - *Optional:* the **Halo 3: ODST Disc 2** `.iso`. It adds the 13 extra multiplayer maps, which many online playlists need.
@@ -97,6 +97,7 @@ You can invite friends into your party too. You don't need to set up your router
 - **Steam Deck and other controllers** can use **Settings → Controls → Guide Shortcut** if the system takes the Guide button. Turn on **Back + Start**, then hold Back and press Start to open the in-game Guide. The shortcut is off by default. Select **Quit to Desktop** in the Guide to exit using only the controller.
 - **Keyboard and mouse** are fully supported, and every key can be changed.
 - **Settings:** press **F1** (or Start) and open **Settings** for graphics, controls and audio.
+- **Windows renderer:** In the launcher, open **Display** and select **Renderer**. **Auto** tries Vulkan first. Direct3D 12 and Direct3D 11 are experimental. Allow several minutes for shader setup on first use, especially on Direct3D 11. Both may stutter when you first encounter an effect or load a map. Return to Vulkan if performance is worse.
 - **Frame pacing** can be adjusted under **Settings → Display**. VSync Auto waits for the display only at 30 FPS. On Windows, choose **VSync On** and match **FPS Cap** to your monitor's refresh rate to let the display pace the game. A 60 FPS cap also matches a 59.94 Hz display. With VSync Off the game uses its own timer.
 
 ### Multiplayer colours
@@ -137,7 +138,7 @@ On Linux, reinstall the AppImage or Flatpak if the application itself is damaged
 
 | Problem | What to try |
 | --- | --- |
-| The game won't start or shows a graphics error | Update your graphics drivers. Your card must support Vulkan 1.3. |
+| The game won't start or shows a graphics error | Update your graphics drivers. On Windows, try another renderer in the launcher. Linux requires Vulkan 1.3. |
 | It says the disc is bad or not found | Make sure it's a full Halo 3 `.iso` copied from your own disc, not a partial download. |
 | Matchmaking doesn't find a game | Try a busier playlist, or invite a friend. Some playlists need the ODST extra maps. |
 | Where are my saves? | Zip download: in the `data` folder next to `Halo3.exe`. Installer: `%LOCALAPPDATA%\halo3`. Linux: `~/.local/share/halo3`. |
@@ -207,6 +208,7 @@ Most settings are in-game under **Start Menu → Settings** and saved to `halo3.
 | --- | --- |
 | `--iso PATH` / `--disc PATH` | Retail `.iso` (XGD2/Redump, XGD3, raw XISO) or extracted disc folder (`HALO3_DISC`) |
 | `--data PATH` | Saves, profiles, `dlc/` and caches (`%LOCALAPPDATA%\halo3` on Windows, `~/.local/share/halo3` on Linux) |
+| `--renderer auto\|vulkan\|d3d12\|d3d11` | Renderer (Windows) |
 | `--res WxH`, `--window-mode windowed\|borderless\|fullscreen`, `--fps N` | Display |
 | `--players 1..4`, `--coop-4p` | Local split-screen and 4-player Campaign co-op |
 | `--live URL`, `--lan` | Online server address, or System Link LAN |
