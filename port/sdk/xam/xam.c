@@ -9,6 +9,7 @@
 #include "../runtime/port_config.h"
 #include "../runtime/port_window.h"
 #include "guide.h"
+#include "guide_shortcut.h"
 #include "xam_profile.h"
 #include "xam_ui.h"
 
@@ -607,16 +608,10 @@ static int controller_state(port_dword user, port_input_gamepad *out)
     port_input_gamepad keyboard, pad;
     const int has_pad = port_input_hardware_state(user, &pad, 1);
     // Resolve this on one physical pad before merging keyboard or script input.
-    const unsigned chord = PORT_XINPUT_BACK | PORT_XINPUT_START;
-    if (!has_pad || !(pad.buttons & chord))
+    if (has_pad)
+        pad.buttons = guide_shortcut_buttons(pad.buttons, &g_controllers[user].shortcut_held);
+    else
         g_controllers[user].shortcut_held = 0;
-    else if (g_controllers[user].shortcut_held ||
-             ((pad.buttons & chord) == chord && port_config_guide_shortcut())) {
-        if (!g_controllers[user].shortcut_held)
-            pad.buttons |= PORT_XINPUT_GUIDE;
-        g_controllers[user].shortcut_held = 1;
-        pad.buttons &= (unsigned short)~chord; // wait for both releases before passing buttons to the title
-    }
     const int has_keyboard = user == 0 ? port_input_keyboard_state(&keyboard) : port_input_script_state(user, &keyboard, 1);
     if (user == 0) {
         g_keyboard_present = has_keyboard;

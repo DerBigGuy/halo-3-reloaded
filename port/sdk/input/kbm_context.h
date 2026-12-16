@@ -34,6 +34,17 @@ static inline int port_kbm_guide_context(enum e_kbm_context context)
     return context == k_kbm_guide || context == k_kbm_guide_text;
 }
 
+// The main menu remains visible under nested Settings and Guide pages.
+// Remember only its displayed key. Escape must still act as Back in the overlay.
+static inline int port_kbm_start_prompt(enum e_kbm_context context, int key, int *main_key)
+{
+    if (context == k_kbm_main_menu)
+        *main_key = key;
+    else if (!port_kbm_menu_context(context) && !port_kbm_guide_context(context))
+        *main_key = 0;
+    return *main_key ? *main_key : key;
+}
+
 static inline int port_kbm_has_camera(enum e_kbm_context context)
 {
     return !port_kbm_menu_context(context) && context != k_kbm_scoreboard && !port_kbm_guide_context(context);

@@ -1,0 +1,39 @@
+name: Desktop regression checks
+on:
+  push:
+    branches: [beta, master]
+  pull_request:
+    branches: [beta, master]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check player colours, Guide layout, controls and graphics exits
+        shell: pwsh
+        run: |
+          foreach ($test in 'extended_player_colors', 'player_color_wire', 'beta6_desktop') {
+            clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Iinclude "port/tools/tests/$test.cpp" -o "$test.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & ".\$test.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Exercise setup and graphics recovery with fixture tools
+        shell: pwsh
+        run: |
+          Get-Command gcc -ErrorAction Stop
+          python -B port/packaging/tests/test_windows_disc.py
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile Linux standalone launcher and check controller mappings
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev libfreetype-dev libx11-dev
+          clang -Wall -Wextra -DHALO3_RELEASE_BUILD=1 $(pkg-config --cflags freetype2 dbus-1 x11) \
+            port/packaging/launcher_linux.c -o "$RUNNER_TEMP/halo3-launcher" -lpthread -lm -ldl
+          clang -Wall -Wextra -Werror port/tools/tests/linux_pad.c -o "$RUNNER_TEMP/linux-pad"
+          "$RUNNER_TEMP/linux-pad"

@@ -1016,8 +1016,10 @@ static unsigned long achievements_earned(unsigned long *gamerscore, unsigned lon
 static const struct {
     const char *title, *text;
 } k_help_topics[] = {
+    { "Controller & Exit", "Press the Guide button to open this menu. If your system uses that button, enable "
+      "Guide Shortcut in Settings > Controls, then hold Back and press Start. Choose Quit to Desktop to leave the game." },
     { "Getting Started", "Choose Profile to sign in. Matchmaking finds a game for you. For a practice match, "
-      "host a Custom Game and pick a map and game type. Open the Start menu with F1 to change settings." },
+      "host a Custom Game and pick a map and game type. Open the Start menu to change settings." },
     { "How Bots Work", "Bots run on the host's PC. They use made-up gamertags, play objectives and have "
       "different play styles. A human joining can replace a bot. Only people appear in Recent Players." },
     { "Matchmaking Bots", "In the Matchmaking lobby, the party leader can select Bot Backfill above Start. "
@@ -1139,7 +1141,7 @@ static int build_level_items(int pane_index, const guide_level *level, guide_ite
         {
             guide_item *item = &items[count++];
             item->id = GUIDE_ITEM_CLOSE_GAME;
-            copy(item->text, GUIDE_LABEL, "Quit Game");
+            copy(item->text, GUIDE_LABEL, "Quit to Desktop");
             item->enabled = 1;
         }
         break;

@@ -94,10 +94,18 @@ You can invite friends into your party too. You don't need to set up your router
 ### Controls and settings
 
 - **Controllers** work out of the box. Up to 4 players can play split-screen on one PC.
-- **Steam Deck and other controllers** can use **Settings → Controls → Guide Shortcut** if the system takes the Guide button. Turn on **Back + Start**, then hold Back and press Start to open the in-game Guide. The shortcut is off by default.
+- **Steam Deck and other controllers** can use **Settings → Controls → Guide Shortcut** if the system takes the Guide button. Turn on **Back + Start**, then hold Back and press Start to open the in-game Guide. The shortcut is off by default. Select **Quit to Desktop** in the Guide to exit using only the controller.
 - **Keyboard and mouse** are fully supported, and every key can be changed.
 - **Settings:** press **F1** (or Start) and open **Settings** for graphics, controls and audio.
 - **Frame pacing** can be adjusted under **Settings → Display**. VSync Auto waits for the display only at 30 FPS. On Windows, choose **VSync On** and match **FPS Cap** to your monitor's refresh rate to let the display pace the game. A 60 FPS cap also matches a 59.94 Hz display. With VSync Off the game uses its own timer.
+
+### Multiplayer colours
+
+With Extended Colors enabled, Black and Zombie are shared with updated players in lobbies and games. Older players and compact session previews use Jet Black and White as fallbacks. A player can see the new colours without turning on the extended picker.
+
+### Graphics and crash logs
+
+On Windows and Linux, if a graphical launch fails, check `halo3.log` in your data folder. The launcher also saves up to the last 256 KiB as `last-failed-halo3.log` when it can, so a successful restart won't erase the previous failure. Exit 88 means graphics could not start. Exit 89 means the graphics device was lost during play.
 
 ### Compatible shaders
 

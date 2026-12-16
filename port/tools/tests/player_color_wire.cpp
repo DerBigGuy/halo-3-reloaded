@@ -3,8 +3,37 @@
 
 extern "C" int __cdecl port_config_extended_colors(void) { return 0; }
 
+// Exercise the appearance handoff across a legacy relay, a newly promoted
+// host and a returning peer. A new selection must replace the previous mask.
+static void check_relay()
+{
+    s_player_appearance player = {};
+    player.primary_color = k_mode_black;
+    player.secondary_color = k_zombie;
+    player.model_permutations[0][2] = 7;
+    s_player_appearance legacy_host = player;
+    player_colors_to_wire(legacy_host, true);
+    assert(legacy_host.primary_color == k_player_black && legacy_host.secondary_color == 2);
+
+    s_player_appearance new_host = legacy_host;
+    player_colors_from_wire(new_host);
+    assert(new_host.primary_color == k_mode_black && new_host.secondary_color == k_zombie);
+    s_player_appearance rejoin = new_host;
+    player_colors_to_wire(rejoin, true);
+    assert(!memcmp(&legacy_host, &rejoin, sizeof(rejoin)));
+    player_colors_from_wire(rejoin);
+    assert(rejoin.model_permutations[0][2] == 7 && rejoin.secondary_color == k_zombie);
+
+    rejoin.primary_color = k_player_black;
+    rejoin.secondary_color = 2;
+    player_colors_to_wire(rejoin, true);
+    player_colors_from_wire(rejoin);
+    assert(rejoin.primary_color == k_player_black && rejoin.secondary_color == 2);
+}
+
 int main()
 {
+    check_relay();
     assert(player_color_needs_custom_tint(k_mode_black));
     assert(player_color_needs_custom_tint(k_zombie));
     const signed char palette[] = { 2, k_player_black, k_mode_black, k_zombie };

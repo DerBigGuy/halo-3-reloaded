@@ -266,7 +266,7 @@ static void samples_run(void)
         switch (g_samples.entries[i].page) {
         case k_sample_message_box:
             request.kind = GUIDE_KIND_MESSAGE_BOX;
-            sample_copy(request.title, GUIDE_LABEL, "Quit Game");
+            sample_copy(request.title, GUIDE_LABEL, "Quit to Desktop");
             sample_copy(request.text, GUIDE_TEXT, "Are you sure you want to quit? Progress since the last checkpoint "
                                                   "will be lost, and the other players in this party will return to "
                                                   "the lobby.");

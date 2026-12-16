@@ -67,6 +67,7 @@
 #include "d3d/d3dx_decode.h"
 #include "runtime/port_config.h"
 #include "guide_controller_icon.h"
+#include "guide_layout.h"
 #include "slopbox_live_logo.h"
 #include "controls_controller_art.h"
 #include "input/kbm_glyph.h"
@@ -1328,10 +1329,7 @@ static void draw_guide(s_frame *frame, const guide_view *view, bool interactive,
     // the card
     float x0, x1, y0, y1;
     if (side) {
-        x0 = 5.0f - frame->x / frame->scale;
-        x1 = x0 + (home ? 338.0f : 580.0f);
-        y0 = 5.0f - frame->y / frame->scale;
-        y1 = (frame->height - frame->y) / frame->scale - 5.0f;
+        guide_side_bounds(frame->x, frame->y, frame->height, frame->scale, home, x0, y0, x1, y1);
     } else if (signin_grid) {
         x0 = (k_authored_width - k_grid_width) * 0.5f;
         x1 = x0 + k_grid_width;
@@ -2613,8 +2611,10 @@ extern "C" void guide_ingame_ui_render(void)
     s_frame frame;
     frame.width = (float)c_rasterizer::render_globals.width;
     frame.height = (float)c_rasterizer::render_globals.height;
-    const float scale_x = frame.width / k_authored_width, scale_y = frame.height / k_authored_height;
-    frame.scale = scale_x < scale_y ? scale_x : scale_y;
+    // A minimised window may briefly have no drawable area during a mode switch.
+    if (frame.width <= 0 || frame.height <= 0)
+        return;
+    frame.scale = guide_fit_scale(frame.width, frame.height, k_authored_width, k_authored_height);
     frame.x = (frame.width - k_authored_width * frame.scale) * 0.5f;
     frame.y = (frame.height - k_authored_height * frame.scale) * 0.5f;
     {
