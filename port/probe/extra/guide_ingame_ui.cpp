@@ -464,7 +464,7 @@ static void text(const s_frame *frame, const wchar_t *string, long font, float x
     viewport.y0 = 0;
     viewport.x1 = (short)frame->width;
     viewport.y1 = (short)frame->height;
-    user_interface_text_render(&data, &viewport);
+    port_overlay_text_render(&data, &viewport);
 }
 
 // One line, cut with "..." to fit; returns the width drawn.

@@ -1148,11 +1148,19 @@ static const wchar_t *rebrand_xbox_live_text(const wchar_t *src, wchar_t *dst, l
 // match: 0x4a9f00: inline_depth(0) keeps c_draw_string::set_shadow_color a call; default depth inlines it
 #pragma inline_depth(0)
 // @address 0x4a9f00 user_interface_text_render
+#if !defined(_XBOX) || defined(__clang__)
 extern "C" void user_interface_text_render(const s_user_interface_text_render_data *data, const rectangle2d *viewport)
 {
-#if !defined(_XBOX) || defined(__clang__)
     port_cui_widget_scissor scissor(*viewport, port_cui_canvas(*viewport));
+    port_overlay_text_render(data, viewport);
+}
+
+// Guide panels are positioned against the display edges, outside the centred CUI canvas.
+extern "C" void port_overlay_text_render(const s_user_interface_text_render_data *data, const rectangle2d *viewport)
+#else
+extern "C" void user_interface_text_render(const s_user_interface_text_render_data *data, const rectangle2d *viewport)
 #endif
+{
     const wchar_t *raw_text = static_cast<const s_gui_text_widget_extra_large_render_data *>(data)->text;
     wchar_t rebranded_text[1024];
     const wchar_t *text = rebrand_xbox_live_text(raw_text, rebranded_text, 1024);

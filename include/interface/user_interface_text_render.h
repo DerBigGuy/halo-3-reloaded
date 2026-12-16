@@ -47,6 +47,10 @@ void user_interface_text_fit_single_line(s_user_interface_text_render_data *data
 
 union rectangle2d;
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_overlay_text_render(const s_user_interface_text_render_data *data, const rectangle2d *viewport);
+#endif
+
 extern "C" void user_interface_text_render(const s_user_interface_text_render_data *render_data, const rectangle2d *window_bounds);
 
 #endif // INTERFACE_USER_INTERFACE_TEXT_RENDER_H
