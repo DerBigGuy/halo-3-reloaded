@@ -311,7 +311,7 @@ void c_gui_screen_pregame_lobby::update_start_widget()
             ? L"Turn off Modded Maps in Network settings and restart to play online."
             : !port_live_enabled() ? L"Check your Halo 3 Online server setting and restart."
             : L"Open the Guide and sign in to Halo 3 Online with each player profile.";
-        set_text_widget_text(_pregame_lobby_string_lobby_status, message);
+        gui_screen_widget_set_text_widget_text(this, _pregame_lobby_string_lobby_status, message);
     } else
 #endif
         set_text_widget_string_id(_pregame_lobby_string_lobby_status, label);
