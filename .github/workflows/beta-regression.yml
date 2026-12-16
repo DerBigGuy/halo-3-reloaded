@@ -25,6 +25,8 @@ jobs:
         run: |
           Get-Command gcc -ErrorAction Stop
           python -B port/packaging/tests/test_windows_disc.py
+      - name: Check virtual keyboard shutdown
+        run: python -B port/tools/tests/keyboard_disposal.py
   linux:
     runs-on: ubuntu-24.04
     steps:

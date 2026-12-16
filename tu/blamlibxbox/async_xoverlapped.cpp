@@ -60,6 +60,16 @@ s_overlapped_globals g_overlapped_globals;
 namespace {
 static __forceinline void virtual_keyboard_dispose_instance()
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // The host linker does not preserve the Xbox spacing between these globals.
+    c_overlapped_task *task = g_virtual_keyboard_task_instance;
+    if (task)
+    {
+        g_virtual_keyboard_task_instance = 0;
+        task->~c_overlapped_task();
+        overlapped_free(task);
+    }
+#else
     s_overlapped_dispose_globals *globals = (s_overlapped_dispose_globals *)&g_overlapped_memory_pool;
     if (globals->virtual_keyboard_task)
     {
@@ -68,6 +78,7 @@ static __forceinline void virtual_keyboard_dispose_instance()
         overlapped_free(task);
         globals->virtual_keyboard_task = 0;
     }
+#endif
 }
 static __forceinline void overlapped_memory_dispose()
 {
