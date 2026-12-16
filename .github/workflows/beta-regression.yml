@@ -32,6 +32,7 @@ jobs:
       - name: Check pose uploads, player selection and achievement retries
         run: |
           python3 -B port/tools/tests/pose_submission.py
+          python3 -B port/tools/tests/signin_recovery.py
           clang -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude \
             port/tools/tests/achievement_sync.c -o "$RUNNER_TEMP/achievement-sync"
           "$RUNNER_TEMP/achievement-sync"

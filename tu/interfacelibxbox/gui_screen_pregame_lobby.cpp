@@ -286,6 +286,11 @@ void c_gui_screen_pregame_lobby::stop_fade_during_countdown()
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" int __cdecl port_live_enabled(void);
+extern "C" int __cdecl port_config_modded_maps(void);
+#endif
+
 // sets the start label and the visibility of the start_game list item
 // TU2 (12070): was the free function gui_screen_pregame_lobby_update_start_widget; now a virtual method.
 void c_gui_screen_pregame_lobby::update_start_widget()
@@ -298,7 +303,18 @@ void c_gui_screen_pregame_lobby::update_start_widget()
             0);
     bool is_leader = ::network_life_cycle_squad_local_peer_is_leader();
     unsigned int label = gui_screen_pregame_lobby_get_start_label(is_leader);
-    set_text_widget_string_id(_pregame_lobby_string_lobby_status, label);
+#if !defined(_XBOX) || defined(__clang__)
+    if (label == _pregame_lobby_string_error_account_not_online_enabled ||
+        label == _pregame_lobby_string_match_error_must_have_online_enabled_profiles_for_match ||
+        label == _pregame_lobby_string_match_error_must_connect_to_live_for_match) {
+        const wchar_t *message = port_config_modded_maps()
+            ? L"Turn off Modded Maps in Network settings and restart to play online."
+            : !port_live_enabled() ? L"Check your Halo 3 Online server setting and restart."
+            : L"Open the Guide and sign in to Halo 3 Online with each player profile.";
+        set_text_widget_text(_pregame_lobby_string_lobby_status, message);
+    } else
+#endif
+        set_text_widget_string_id(_pregame_lobby_string_lobby_status, label);
     if (start_text != 0)
         gui_widget_set_alternate_state(start_text, start_status_is_seven);
     if (visible_widget != 0) {

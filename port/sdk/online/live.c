@@ -9,6 +9,7 @@
 #include "../kernel/storage_host.h"
 #include "../runtime/port_config.h"
 #include "../xam/guide_ingame.h"
+#include "../xam/xam_ui.h"
 #include "../xam/xam_profile.h"
 
 typedef unsigned char u8;
@@ -3469,6 +3470,37 @@ static PORT_MS_ABI void signin_job(const void *unused)
     port_live_startup();
 }
 
+static int signin_transient(port_live_auth_status status)
+{
+    return status == PORT_LIVE_AUTH_UNREACHABLE || status == PORT_LIVE_AUTH_RATE_LIMITED ||
+        status == PORT_LIVE_AUTH_SERVER_ERROR;
+}
+
+// Called with live_host_lock held. A failed Guide attempt otherwise disables
+// the startup retry path even when only the network was temporarily down.
+static int retry_guide_profile(live_user *user, u32 generation, const char *profile, const char *name,
+    const char *selected, u64 now)
+{
+    if (user->generation != generation || user->signed_in || user->connecting ||
+        !signin_transient(user->auth.status) || !same_text_ci(profile, name) ||
+        !selected_player_matches(selected, profile, name))
+        return 0;
+    sbuf startup;
+    sb_init(&startup, user->startup_name, sizeof(user->startup_name));
+    sb_str(&startup, profile);
+    user->auto_signin = LIVE_AUTO_CONFIGURED;
+    __atomic_store_n(&user->enabled, 1, __ATOMIC_RELEASE);
+    g_live.signin_failures = 1;
+    g_live.signin_retry_us = now + (u64)retry_delay_ms(1) * 1000u;
+    return 1;
+}
+
+static const char *launcher_player(void)
+{
+    const char *managed = lan_host_getenv("RECOMPLAUNCHER");
+    return managed && managed[0] == '1' && !managed[1] ? lan_host_getenv("HALO_RELOADED_PLAYER") : 0;
+}
+
 // XOnlineStartup and XAM on demand sign in the configured startup profiles. Only transient account failures retry
 // automatically. A profile switch or explicit sign-out disables automatic sign-in for that controller.
 PORT_MS_ABI int port_live_startup(void)
@@ -3505,6 +3537,7 @@ PORT_MS_ABI int port_live_startup(void)
         }
         return -1;
     }
+    const int recovering = g_live.signin_failures != 0;
     g_live.signin_running = 1;
     u32 generation[4];
     for (unsigned int u = 0; u < 4; u++)
@@ -3513,8 +3546,7 @@ PORT_MS_ABI int port_live_startup(void)
 
     int primary_ok = 0;
     unsigned int connected = 0;
-    const char *managed = lan_host_getenv("RECOMPLAUNCHER");
-    const char *selected = managed && managed[0] == '1' && !managed[1] ? lan_host_getenv("HALO_RELOADED_PLAYER") : 0;
+    const char *selected = launcher_player();
     for (unsigned int u = 0; u < 4; u++) {
         port_profile_user_info profile;
         if (!port_profile_user(u, &profile) || profile.kind != PORT_SIGNIN_PROFILE)
@@ -3553,14 +3585,17 @@ PORT_MS_ABI int port_live_startup(void)
     if (!primary_ok && primary->generation == generation[0] && primary->auth.status != PORT_LIVE_AUTH_NONE) {
         g_live.signin_failures++;
         const port_live_auth_status status = primary->auth.status;
-        const int retry = status == PORT_LIVE_AUTH_UNREACHABLE || status == PORT_LIVE_AUTH_RATE_LIMITED ||
-                          status == PORT_LIVE_AUTH_SERVER_ERROR;
+        const int retry = signin_transient(status);
         g_live.signin_retry_us = retry
             ? lan_host_microseconds() + (u64)retry_delay_ms(g_live.signin_failures) * 1000u : ~0ull;
     }
     g_live.signin_running = 0;
     live_host_wake_all();
     live_host_unlock();
+    // Initial sign-in is reported when XAM creates its listener. A later
+    // recovery needs a fresh event so the lobby stops showing local-only status.
+    if (recovering && connected)
+        port_xam_signin_changed(connected);
     if (connected)
         port_live_finish_signin(0);
     for (unsigned int u = 1; u < 4; ++u)
@@ -3653,6 +3688,13 @@ static PORT_MS_ABI void live_connect_job_run(const void *data)
 {
     const live_connect_job *job = (const live_connect_job *)data;
     const int ok = authenticate_user(job->user_index, job->generation, job->profile, job->gamertag, 0, 0) == 0;
+    if (!ok && job->user_index == 0) {
+        const char *selected = launcher_player();
+        live_host_lock();
+        retry_guide_profile(&g_live.users[0], job->generation, job->profile, job->gamertag,
+            selected, lan_host_microseconds());
+        live_host_unlock();
+    }
     if (job->done != 0 && job->generation == port_live_user_generation(job->user_index))
         job->done(job->user_index, job->generation, job->context);
     if (ok)

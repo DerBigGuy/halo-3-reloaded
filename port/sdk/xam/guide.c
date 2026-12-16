@@ -699,6 +699,8 @@ static int signin_room(void)
     return g_guide.request.kind != GUIDE_KIND_SIGNIN || signin_online_only() || g_guide.signins < g_guide.request.panes;
 }
 
+static const char *live_failure_notice(const port_live_auth_result *result);
+
 static void add_live_signin(unsigned long user, const port_profile_user_info *info, guide_item *items, int *count)
 {
     if (!port_live_enabled() || info->kind != PORT_SIGNIN_PROFILE || user_on_live(user, info))
@@ -709,7 +711,13 @@ static void add_live_signin(unsigned long user, const port_profile_user_info *in
     item->enabled = !port_live_user_connecting((unsigned int)user);
     copy(item->detail, GUIDE_LABEL, item->enabled ? "Play online with this profile" : "Signing in...");
     item->why = "Signing in to Halo 3 Online...";
-    copy(item->about, sizeof(item->about), "Link this profile to Halo 3 Online to play online with your gamertag.");
+    port_live_auth_result last;
+    if (item->enabled && port_live_user_auth_result(user, port_live_user_generation(user), &last) &&
+        last.status != PORT_LIVE_AUTH_NONE && last.status != PORT_LIVE_AUTH_OK &&
+        last.status != PORT_LIVE_AUTH_RENAMED_SUFFIX)
+        copy(item->about, sizeof(item->about), live_failure_notice(&last));
+    else
+        copy(item->about, sizeof(item->about), "Sign in to Halo 3 Online with this profile.");
 }
 
 static void signin_items(unsigned long user, guide_item *items, int *count)
