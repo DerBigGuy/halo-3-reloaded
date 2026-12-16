@@ -47,6 +47,8 @@
 
 #include "../shaders/shader_pack.h"
 #include "../shaders/managed_shader_abi.h"
+#include "../sdk/d3d/renderer_exit.h"
+#include "launcher_log_output.h"
 #include "../shaders/xenos_spirv_abi.h"
 
 #define PATH_CAP 2048
@@ -863,7 +865,8 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
         // Keep the pipe open on an interrupted read. Closing it can kill a
         // still-running compiler with SIGPIPE on its next progress update.
         if (nr < 0 && errno == EINTR) continue;
-        if (nr <= 0) break;
+        int eof = nr <= 0;
+        if (eof) nr = 0;
         if (log_file) {
             fwrite(chunk, 1, (size_t)nr, log_file);
             fflush(log_file);
@@ -871,6 +874,13 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
         if (g_cfg.headless) {
             fwrite(chunk, 1, (size_t)nr, stdout);
             fflush(stdout);
+        }
+        // Flush a final diagnostic even if the helper died before writing a newline.
+        // The synthetic delimiter never enters setup.log or stdout.
+        if (eof) {
+            if (!line_len) break;
+            chunk[0] = '\n';
+            nr = 1;
         }
         for (ssize_t i = 0; i < nr; ++i) {
             char c = chunk[i];
@@ -908,6 +918,7 @@ static int run_tool_with_progress(const char *const argv[], FILE *log_file,
                 line[line_len++] = c;
             }
         }
+        if (eof) break;
     }
     close(pfd[0]);
 
@@ -3588,16 +3599,19 @@ static int launch_game_once(int managed_abi) {
     }
 
     // Graphical launch (double-clicked AppImage / Flatpak menu): log output to $DATA_DIR/halo3.log
-    // and report immediate startup errors in a friendly GUI card.
+    // and report graphics failures or unexpected exits even after startup.
     char log_path[PATH_CAP];
     join_path(log_path, sizeof(log_path), g_cfg.data_dir, "halo3.log");
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
+    int fd = terminal ? -1 : open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     pid_t pid = fork();
-    if (pid < 0) return 1;
+    if (pid < 0) {
+        if (fd >= 0) close(fd);
+        return 1;
+    }
     if (pid == 0) {
-        int fd = terminal ? -1 : open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
             dup2(fd, STDERR_FILENO);
@@ -3608,21 +3622,39 @@ static int launch_game_once(int managed_abi) {
         _exit(127);
     }
 
+    const int logged = fd >= 0;
+    if (logged) close(fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return 1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
 
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    if (terminal || h3_shader_retry(code, managed_abi, g_cfg.requested_abi)) return code;
-    if (code != 0 && elapsed < 5.0) {
-        char msg[PATH_CAP + 256];
-        snprintf(msg, sizeof(msg),
-                 "Halo 3 exited immediately (exit code %d).\n"
-                 "Ensure your GPU supports Vulkan 1.3 and check the log:\n%s",
-                 code, log_path);
-        show_fatal_error("Halo 3 - Launch Error", msg);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+    if (h3_shader_retry(code, managed_abi, g_cfg.requested_abi)) return code;
+    if (code != 0) {
+        char saved[PATH_CAP], tmp[PATH_CAP];
+        if (logged && join_path(saved, sizeof(saved), g_cfg.data_dir, "last-failed-halo3.log") &&
+            join_path(tmp, sizeof(tmp), g_cfg.data_dir, "halo3.log.XXXXXX")) {
+            int snapshot = mkstemp(tmp);
+            if (snapshot >= 0) {
+                FILE *src = fopen(log_path, "rb"), *dst = fdopen(snapshot, "wb");
+                int ok = h3_copy_failure_tail(src, dst);
+                if (src) fclose(src);
+                if (!dst) close(snapshot);
+                else if (fclose(dst)) ok = 0;
+                if (!ok || rename(tmp, saved)) unlink(tmp);
+            }
+        }
+        const char *reason = code == H3_EXIT_RENDERER_INIT
+            ? "Halo 3 could not start graphics. Check your display, graphics driver and shader pack."
+            : code == H3_EXIT_DEVICE_LOST
+            ? "The graphics device stopped responding. Close other graphics applications and check your driver before restarting."
+            : elapsed < 5.0 ? "Halo 3 closed during startup." : "Halo 3 closed unexpectedly.";
+        char msg[PATH_CAP + 320];
+        snprintf(msg, sizeof(msg), "%s (exit %d)%s%s", reason, code, logged ? " Log: " : "", logged ? log_path : "");
+        if (terminal) fprintf(stderr, "%s\n", msg);
+        else show_fatal_error("Halo 3 - Game Error", msg);
     }
     return code;
 }

@@ -41,6 +41,22 @@ class DiscLocation(unittest.TestCase):
     def extract(self, expected, *flags, **options):
         self.check(expected, "--iso", "source", *flags, TEST_SETUP="1", **options)
 
+    def test_graphics_exit_messages_and_recovery(self):
+        os.link(self.driver, self.root / "bin/halo3.exe")
+        self.extract(self.disc)
+        saved = self.user / "last-failed-halo3.log"
+        for code, message in [(88, "could not start graphics"), (89, "device stopped responding"),
+                              (6, "during startup"), (0, "")]:
+            result = subprocess.run([str(self.root / "test.exe"), "--play"], cwd=self.root,
+                                    env=dict(self.env, TEST_DISC_ROOT=str(self.disc), TEST_GAME_EXIT=str(code)),
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn(message, result.stdout)
+            self.assertEqual(saved.read_text(), f"fixture graphics result {code or 6}")
+
+    def test_partial_helper_diagnostic(self):
+        self.extract(self.disc, TEST_PARTIAL="1")
+
     def test_compatible_shader_retry(self):
         os.link(self.driver, self.root / "bin/halo3.exe")
         self.extract(self.disc)

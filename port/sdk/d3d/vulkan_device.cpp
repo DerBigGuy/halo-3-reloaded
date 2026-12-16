@@ -5,6 +5,7 @@
 // Vulkan or Direct3D 12. Vulkan supplies the native graphics bind and cropped depth resolve paths.
 #include "vulkan_device.h"
 #include "frame_pacing.h"
+#include "renderer_exit.h"
 #include "ui_atlas_upload.h"
 
 #include "gpu_backend.h"
@@ -6343,13 +6344,9 @@ bool desktop_window_required()
 {
 #ifdef __APPLE__
     const char *app = getenv("HALO3_MAC_APP");
-    const char *window = getenv("HALO3_WINDOW");
-    const char *headless = getenv("HALO3_HEADLESS");
-    return app && strcmp(app, "1") == 0 && window && strcmp(window, "1") == 0 &&
-           (!headless || strcmp(headless, "1") != 0);
-#else
-    return false;
+    if (!app || strcmp(app, "1") != 0) return false;
 #endif
+    return h3_requires_display(getenv("HALO3_WINDOW"), getenv("HALO3_HEADLESS"));
 }
 
 int fail(const char *what, const char *why)
@@ -6362,12 +6359,12 @@ int fail(const char *what, const char *why)
     port_write_error(desktop ? "\n" : "; staying on the null device\n");
     port_vulkan_device_shutdown();
     __atomic_store_n(&g_started, -1, __ATOMIC_RELEASE);
-#ifdef __APPLE__
     if (desktop) {
+#ifdef __APPLE__
         port_macos_show_renderer_error(what, why);
-        port_exit(1);
-    }
 #endif
+        port_exit(H3_EXIT_RENDERER_INIT);
+    }
     return 0;
 }
 
@@ -6688,7 +6685,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     g_window = window != 0 && window[0] == '1' && window[1] == '\0';
     if (g_window && !port_window_open("Halo 3 Reloaded", g_window_width, g_window_height)) {
         if (desktop)
-            return fail("Game window", "macOS could not open the game window");
+            return fail("Game window", "could not open the game window");
         log_text("no window (see above); rendering offscreen\n");
         g_window = 0;
     }
@@ -10329,7 +10326,7 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     // shutdown path on its next present, even if frame begin can no longer succeed.
     if (gpu_fp_device_lost(g_vk)) {
         if (!g_record_worker && g_window)
-            window_close_and_exit("Vulkan device lost, closing the game.\n", 1);
+            window_close_and_exit("Graphics device lost, closing the game.\n", H3_EXIT_DEVICE_LOST);
         return;
     }
     if (record_remote()) {

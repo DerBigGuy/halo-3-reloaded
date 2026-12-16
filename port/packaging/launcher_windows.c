@@ -71,6 +71,8 @@ enum { UPDATE_IDLE, UPDATE_STARTING, UPDATE_DOWNLOADING, UPDATE_INSTALLING };
 
 #include "../shaders/shader_pack.h"
 #include "../shaders/managed_shader_abi.h"
+#include "../sdk/d3d/renderer_exit.h"
+#include "launcher_log_output.h"
 #include "../shaders/xenos_spirv_abi.h"
 
 #define PATH_CAP 2048
@@ -1054,7 +1056,9 @@ static int run_tool_with_progress(const wchar_t *const argv[], HANDLE log_file,
     char line[1024];
     size_t line_len = 0;
     DWORD nread = 0;
-    while (ReadFile(read_pipe, chunk, sizeof(chunk), &nread, NULL) && nread > 0) {
+    for (;;) {
+        int eof = !ReadFile(read_pipe, chunk, sizeof(chunk), &nread, NULL) || !nread;
+        if (eof) nread = 0;
         if (log_file && log_file != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
             WriteFile(log_file, chunk, nread, &written, NULL);
@@ -1065,6 +1069,13 @@ static int run_tool_with_progress(const wchar_t *const argv[], HANDLE log_file,
                 DWORD w = 0;
                 WriteFile(hOut, chunk, nread, &w, NULL);
             }
+        }
+        // Flush a final diagnostic even if the helper died before writing a newline.
+        // The synthetic delimiter never enters setup.log or stdout.
+        if (eof) {
+            if (!line_len) break;
+            chunk[0] = '\n';
+            nread = 1;
         }
         for (DWORD i = 0; i < nread; ++i) {
             char c = chunk[i];
@@ -1094,8 +1105,8 @@ static int run_tool_with_progress(const wchar_t *const argv[], HANDLE log_file,
                         ui_set_status(mapped, 0, stage_label, L"Extracting 79 Halo 3 achievements & icons (1,750 G)...");
                     }
                 } else if (line_len > 0) {
-                    wchar_t wline[512] = {0};
-                    MultiByteToWideChar(CP_UTF8, 0, line, -1, wline, 511);
+                    wchar_t wline[sizeof(line)] = {0};
+                    MultiByteToWideChar(CP_UTF8, 0, line, -1, wline, sizeof(line));
                     wcsncpy(last_err, wline, last_err_cap - 1);
                     last_err[last_err_cap - 1] = 0;
                 }
@@ -1104,6 +1115,7 @@ static int run_tool_with_progress(const wchar_t *const argv[], HANDLE log_file,
                 line[line_len++] = c;
             }
         }
+        if (eof) break;
     }
     CloseHandle(read_pipe);
 
@@ -2120,9 +2132,9 @@ static int launch_game_once(int managed_abi) {
     si.cb = sizeof(si);
     HANDLE log_file = INVALID_HANDLE_VALUE;
     DWORD flags = 0;
+    wchar_t log_path[PATH_CAP] = {0};
 
     if (!g_cfg.headless) {
-        wchar_t log_path[PATH_CAP];
         join_path(log_path, PATH_CAP, g_cfg.data_dir, L"halo3.log");
         SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
         log_file = CreateFileW(log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
@@ -2160,14 +2172,27 @@ static int launch_game_once(int managed_abi) {
 
     if (h3_shader_retry((int)exit_code, managed_abi, g_cfg.requested_abi)) return (int)exit_code;
     ULONGLONG elapsed = GetTickCount64() - t0;
-    if (!g_cfg.headless && exit_code != 0 && elapsed < 5000) {
-        wchar_t msg[PATH_CAP + 256];
-        format_wide(msg, PATH_CAP + 256,
-                   L"Halo 3 exited immediately (code %lu).\n\n"
-                   L"If this is your first launch, ensure your GPU drivers support Vulkan 1.3.\n\n"
-                   L"Log file:\n%ls\\halo3.log",
-                   exit_code, g_cfg.data_dir);
-        launcher_error(msg, L"Halo 3 - Launch Error");
+    if (!g_cfg.headless && exit_code != 0) {
+        wchar_t saved[PATH_CAP], tmp[PATH_CAP];
+        if (log_file != INVALID_HANDLE_VALUE &&
+            join_path(saved, PATH_CAP, g_cfg.data_dir, L"last-failed-halo3.log") &&
+            wcslen(g_cfg.data_dir) < MAX_PATH - 14 && GetTempFileNameW(g_cfg.data_dir, L"h3l", 0, tmp)) {
+            FILE *src = _wfopen(log_path, L"rb"), *dst = _wfopen(tmp, L"wb");
+            int ok = h3_copy_failure_tail(src, dst);
+            if (src) fclose(src);
+            if (dst && fclose(dst)) ok = 0;
+            if (!ok || !MoveFileExW(tmp, saved, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp);
+        }
+        const wchar_t *reason = exit_code == H3_EXIT_RENDERER_INIT
+            ? L"Halo 3 could not start graphics. Check your display, graphics driver and shader pack."
+            : exit_code == H3_EXIT_DEVICE_LOST
+            ? L"The graphics device stopped responding. Close other graphics applications and check your driver before restarting."
+            : elapsed < 5000 ? L"Halo 3 closed during startup." : L"Halo 3 closed unexpectedly.";
+        wchar_t msg[PATH_CAP + 320];
+        format_wide(msg, PATH_CAP + 320, L"%ls (exit %lu)%ls%ls", reason, exit_code,
+                    log_file != INVALID_HANDLE_VALUE ? L" Log: " : L"",
+                    log_file != INVALID_HANDLE_VALUE ? log_path : L"");
+        launcher_error(msg, L"Halo 3 - Game Error");
     }
     return (int)exit_code;
 }

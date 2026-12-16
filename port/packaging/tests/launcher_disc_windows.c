@@ -26,6 +26,10 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
     if (exe && !wcscmp(exe, L"\\halo3.exe")) {
+        if (getenv("TEST_GAME_EXIT")) {
+            fprintf(stderr, "fixture graphics result %s", getenv("TEST_GAME_EXIT"));
+            return atoi(getenv("TEST_GAME_EXIT"));
+        }
         assert(getenv("TEST_ABI"));
         const char *abi = getenv("HALO3_MANAGED_SHADER_ABI");
         if (abi && strcmp(abi, getenv("TEST_ABI"))) return *abi == '5' ? H3_REQUEST_ABI6 : H3_REQUEST_ABI5;
@@ -33,6 +37,10 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
     if (exe && !wcscmp(exe, L"\\shaderpack.exe")) {
+        if (getenv("TEST_PARTIAL")) {
+            fputs("PROGRESS 50 reading maps\ncompiler stopped before newline", stderr);
+            return 4;
+        }
         struct s_shader_pack_file_header_v3 h = {
             .magic = SHADER_PACK_MAGIC, .version = SHADER_PACK_VERSION_XENOS,
             .header_size = sizeof(h), .file_size = sizeof(h) + 2, .abi_version = XE_ABI_VERSION,
@@ -66,6 +74,13 @@ int wmain(int argc, wchar_t **argv) {
         assert(check_odst_dlc_installed() == (getenv("TEST_DISC_TWO") != NULL));
         return 0;
     }
+    if (getenv("TEST_GAME_EXIT")) {
+        direct_play = 1;
+        g_cfg.headless = 0;
+        assert(check_setup_ready(NULL, 0));
+        assert(launch_game() == atoi(getenv("TEST_GAME_EXIT")));
+        return 0;
+    }
     if (getenv("TEST_ABI")) {
         assert(h3_legacy_layout_fits(192, 128, 6, 6, 2));
         assert(!h3_legacy_layout_fits(64, 200, 6, 6, 2));
@@ -88,6 +103,10 @@ int wmain(int argc, wchar_t **argv) {
         assert(setup_worker_proc(NULL) && repair_request == REPAIR_DISC);
     } else if (getenv("TEST_SETUP")) {
         DWORD rc = setup_worker_proc(NULL);
+        if (getenv("TEST_PARTIAL")) {
+            assert(rc && wcsstr(g_ui.detail_text, L"compiler stopped before newline"));
+            return 0;
+        }
         if (getenv("TEST_FAIL")) return rc ? 0 : 1;
         if (rc) { fwprintf(stderr, L"%ls\n", g_ui.detail_text); return 1; }
         if (getenv("TEST_FALLBACK")) assert(wcsstr(g_ui.detail_text, L"AppData"));
