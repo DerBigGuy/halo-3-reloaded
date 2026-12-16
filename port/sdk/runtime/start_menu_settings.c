@@ -155,7 +155,7 @@ static const port_setting_descriptor k_kbm_rows[] = {
 };
 static const port_setting_descriptor k_privacy_rows[] = {
     { PORT_SETTING_BOT_TELEMETRY, "Bot Training Telemetry",
-      "Share anonymous gameplay data after matches to improve bots. Off sends nothing. Match Summary sends stats (~15 KB). Full Recording includes match playback (~400 KB).",
+      "Match Summary (default) shares gameplay and bot stats linked by player hash for bot research. Off sends nothing. Full Recording adds match playback.",
       { "off", "summary", "full" }, { "Off", "Match Summary", "Full Recording" } },
 };
 
@@ -714,6 +714,8 @@ PORT_MS_ABI void port_settings_reset_defaults(void)
         for (int i = 0; i < k_categories[c].row_count; ++i) {
             const int setting = k_categories[c].rows[i].setting;
             if (setting < 0) continue; // game preferences have their own defaults
+            if (setting == PORT_SETTING_BOT_TELEMETRY && !port_config_bot_telemetry())
+                continue; // Resetting gameplay preferences must preserve a privacy opt-out.
             if (!port_config_locked(setting) && port_config_set(setting, port_config_default(setting)) > 0) {
                 changed = 1;
                 if (setting == PORT_SETTING_MIC_DEVICE) xhv_voice_refresh();

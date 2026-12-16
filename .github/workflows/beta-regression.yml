@@ -25,7 +25,7 @@ jobs:
         run: |
           python -B -m unittest discover -s port/tools/botsim -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'bot_director', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
+          foreach ($test in 'bot_research', 'bot_director', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Wno-unused-function "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($test -eq 'bot_recorder') { & ".\$test.exe" "$env:RUNNER_TEMP/bot.frames" }
@@ -37,6 +37,11 @@ jobs:
         run: |
           Get-Command gcc -ErrorAction Stop
           python -B port/packaging/tests/test_windows_disc.py
+      - name: Verify telemetry defaults and saved opt-outs
+        run: |
+          clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\display_settings.exe
       - name: Check virtual keyboard shutdown
         run: python -B port/tools/tests/keyboard_disposal.py
   linux:

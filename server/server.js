@@ -2003,7 +2003,7 @@ function careerRecord(c) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
+// community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
 
 const BOT_TELEMETRY_DIR = path.join(DATA_DIR, 'bot_telemetry');
 const BOT_SUMMARIES_DIR = path.join(BOT_TELEMETRY_DIR, 'summaries');

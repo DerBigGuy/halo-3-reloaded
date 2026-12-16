@@ -1338,7 +1338,8 @@ async function main() {
     [st, body] = await call('POST', '/xlive/v1/bots/telemetry', {
         version: 1, mapId: 380, layoutHash: 123456, engine: 2, durationSec: 420, teamGame: true, authority: true,
         players: 8, humans: 2, bots: 6, trueskill: { highestSkill: 50, effectiveSkill: 50 },
-        combat: { kills: 18, deaths: 9, assists: 4, distBuckets: [12, 40, 31, 10], zoomPct: 24, disengageShield: 0.28 },
+        combat: { kills: 18, deaths: 9, assists: 4, distBuckets: [12, 40, 31, 10], zoomPct: 24, disengageShield: 0.28,
+            botMovement: { version: 1, researchVersion: 1, crossLanded: 4, landingTicks: 108, travelGains: 2 } },
         topNodes: [{ id: 42, x: 1.5, y: -2.0, z: 0.5, visits: 11, dwell: 18, kills: 5, deaths: 1 }],
         usedLinks: [{ from: 42, to: 43, uses: 4, jumped: 1, added: 1 }],
         hotspots: { falls: [[3.2, -4.1, -1.0, 2]], stuck: [[0.5, 1.0, 0.2, 3]], flips: [], doubts: [[10, 11, 2]] },
@@ -1348,6 +1349,8 @@ async function main() {
     const sumFile = path.join(dir, 'data', 'bot_telemetry', 'summaries', 'm380_e2.ndjson');
     const savedLine = JSON.parse(fs.readFileSync(sumFile, 'utf8').trim());
     assert.strictEqual(savedLine.mapId, 380);
+    assert.deepStrictEqual(savedLine.combat.botMovement,
+        { version: 1, researchVersion: 1, crossLanded: 4, landingTicks: 108, travelGains: 2 });
     assert.ok(savedLine.playerHash && savedLine.playerHash.length === 16 && !JSON.stringify(savedLine).includes(a.xuid));
     assert.ok(savedLine.trueskill.bestMu > 3.1 && savedLine.trueskill.highestSkill !== 50, 'server-stamped TrueSkill ignores forged client skill');
     [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 }, a.token);

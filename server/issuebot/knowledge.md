@@ -390,9 +390,8 @@ Defaults are listed first. The `halo3.ini` key is given in brackets.
 
 **Privacy**
 
-- **Bot Training Telemetry** is off by default. Match Summary sends about 15 KB, and Full Recording sends about 400 KB including match playback. Older builds have this under Network.
-  - This is opt-in anonymous match data that helps improve the bots.
-  - It never uploads chat, gamertags or raw account ids.
+- **Bot Training Telemetry** defaults to **Match Summary** from beta.9. To opt out, select **Settings > Privacy > Bot Training Telemetry > Off** before playing. Existing saved choices are respected.
+  - After eligible signed-in matches, summaries include match details, combat statistics, map positions and routes. Hosts also report bot navigation outcomes, including failed crossings, landing times and recovery attempts. The server links reports using a stable player hash and adds skill information. These reports help improve bot behaviour. **Full Recording** also shares match playback and requires a separate selection. High-resolution local diagnostic files stay on your PC.
 
 **Keyboard & Mouse**
 
@@ -791,7 +790,7 @@ First steps that fix a lot:
 
 **Bots behave oddly** (for example stuck in tight spots, or can't reach the bomb on Sandtrap's Elephant top deck)
 - These are known rough edges. Bots are still being improved.
-- Report the map, mode and what happened. **Settings → Privacy → Bot Training Telemetry** helps the devs if you choose to turn it on.
+- Report the map, mode and what happened. **Settings → Privacy → Bot Training Telemetry** lets you change what you share.
 
 **Is that player a bot?**
 - Real players have the Bungie.net mark next to their name in the lobby and on the scoreboard. Bots don't. Bots have no "[BOT]" tag.

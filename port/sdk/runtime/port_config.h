@@ -184,7 +184,7 @@ PORT_MS_ABI int port_config_modded_maps(void);
 PORT_MS_ABI int port_config_custom_bots(void); // 0..15 bots in Custom Games lobbies
 PORT_MS_ABI int port_config_custom_bots_locked(void);
 PORT_MS_ABI void port_config_set_custom_bots(int count);
-PORT_MS_ABI int port_config_bot_telemetry(void); // 0 off (default), 1 summary, 2 full recording
+PORT_MS_ABI int port_config_bot_telemetry(void); // 0 off, 1 summary (default), 2 full recording
 // [audio] bot_voice_commands: 1 when the host's bots take spoken squad commands from the microphone (default 0).
 PORT_MS_ABI int port_config_bot_voice(void);
 PORT_MS_ABI int port_config_bot_voice_feedback(void);

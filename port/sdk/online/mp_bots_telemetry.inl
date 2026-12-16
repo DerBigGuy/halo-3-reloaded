@@ -1,8 +1,8 @@
-// port/sdk/online/mp_bots_telemetry.inl: Opt-in per-match community bot telemetry (Tier 1 JSON summary).
+// port/sdk/online/mp_bots_telemetry.inl: Per-match community bot telemetry (Tier 1 JSON summary).
 //
-// Strictly opt-in (Start Menu > Settings > Network > Bot Training Telemetry, default Off).
+// Settings > Privacy > Bot Training Telemetry defaults to Match Summary.
 // Read-only with respect to simulation state: observes the local human player and host bot failure hotspots,
-// then serializes a compact anonymous JSON summary (~5-20 KB) and posts it asynchronously on the Live worker
+// then serializes a compact pseudonymous JSON summary (~5-20 KB) and posts it asynchronously on the Live worker
 // thread at match end via port_live_bot_telemetry_upload().
 
 #define BOT_TELE_MAX_LINKS 512
@@ -12,7 +12,7 @@
 #define BOT_TELE_MAX_DOUBTS 64
 #define BOT_TELE_JSON_CAP (56 * 1024)
 
-// Local botsim/play-log only. Keep an episode open through a sidestep or
+// Local diagnostics and host summary counters. Keep an episode open through a sidestep or
 // replanning the same leg. Moving sideways alone is not evidence of progress.
 static void travel_finish(s_bot_brain &brain, long now, long player, const char *reason)
 {
@@ -81,7 +81,10 @@ struct s_bt_doubt {
 
 // One sample per live bot per second on the host. Scratch data used
 // between samples stays local, including unit handles and room indices.
+#include "bot_research.h"
+
 struct s_bot_movement_summary {
+    s_bot_research research;
     long live, assigned, followed, reached, searches, hunting, support, nearby;
     long carries, closer, farther, comparisons, idle, no_route, recoveries;
     long visited, rooms, map_tick;
@@ -161,6 +164,12 @@ struct s_bot_match_telemetry {
 };
 
 static s_bot_match_telemetry g_bt;
+
+static void bot_research_event(const char *what, long a, long b)
+{
+    if (g_bt.active && g_bt.authority)
+        g_bt.movement.research.note(what, a, b);
+}
 
 static void bot_telemetry_movement(long now, const s_director_member *members)
 {
@@ -497,6 +506,23 @@ static void bot_telemetry_flush_and_reset(void)
             field("recoveries", m.recoveries);
             field("roomsVisited", m.visited);
             field("roomsMapped", m.rooms);
+            field("researchVersion", 1);
+            field("crossStarts", m.research.crossStarts);
+            field("crossLanded", m.research.crossLanded);
+            field("landingTicks", m.research.landingTicks);
+            field("crossMissed", m.research.crossMissed);
+            field("crossTimeout", m.research.crossTimeout);
+            field("crossGroundStall", m.research.crossGroundStall);
+            field("crossExhausted", m.research.crossExhausted);
+            field("entryStalls", m.research.entryStalls);
+            field("travelStarts", m.research.travelStarts);
+            field("travelGains", m.research.travelGains);
+            field("travelTimeouts", m.research.travelTimeouts);
+            field("travelInterrupted", m.research.travelInterrupted);
+            field("travelDeaths", m.research.travelDeaths);
+            field("travelRetries", m.research.travelRetries);
+            field("gainTicks", m.research.gainTicks);
+            field("pacingEpisodes", m.research.pacingEpisodes);
             bt_j_str(&jb, "}");
         }
         // Shots fired and landed on an enemy, by the game's kind of shot (mp_bots_shots.inl), when this machine

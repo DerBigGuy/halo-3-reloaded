@@ -97,6 +97,10 @@ You can invite friends into your party too. You don't need to set up your router
 - **Steam Deck and other controllers** can use **Settings → Controls → Guide Shortcut** if the system takes the Guide button. Turn on **Back + Start**, then hold Back and press Start to open the in-game Guide. The shortcut is off by default. Select **Quit to Desktop** in the Guide to exit using only the controller.
 - **Keyboard and mouse** are fully supported, and every key can be changed.
 - **Settings:** press **F1** (or Start) and open **Settings** for graphics, controls and audio.
+**Bot Training Telemetry** defaults to **Match Summary** from beta.9. To opt out, select **Settings > Privacy > Bot Training Telemetry > Off** before playing. Existing saved choices are respected.
+
+After eligible signed-in matches, summaries include match details, combat statistics, map positions and routes. Hosts also report bot navigation outcomes, including failed crossings, landing times and recovery attempts. The server links reports using a stable player hash and adds skill information. These reports help improve bot behaviour. **Full Recording** also shares match playback and requires a separate selection. High-resolution local diagnostic files stay on your PC.
+
 - **Windows renderer:** In the launcher, open **Display** and select **Renderer**. **Auto** tries Vulkan first. Direct3D 12 and Direct3D 11 are experimental. Allow several minutes for shader setup on first use, especially on Direct3D 11. Both may stutter when you first encounter an effect or load a map. Return to Vulkan if performance is worse.
 - **Frame pacing** can be adjusted under **Settings → Display**. VSync Auto waits for the display only at 30 FPS. On Windows, choose **VSync On** and match **FPS Cap** to your monitor's refresh rate to let the display pace the game. A 60 FPS cap also matches a 59.94 Hz display. With VSync Off the game uses its own timer.
 

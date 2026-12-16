@@ -168,7 +168,7 @@ PORT_MS_ABI int port_config_bot_voice_feedback(void);
 PORT_MS_ABI unsigned int port_input_function_presses(int number);
 char *getenv(const char *name);
 void port_write_error(const char *text);
-// live.h (cross-play & opt-in community bot telemetry)
+// live.h (cross-play & community bot telemetry)
 PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, unsigned int count);
 PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count);
 PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len);
@@ -6650,8 +6650,10 @@ static bool bot_ab_off(long player_abs, int feature)
 #include "mp_bots_recorder.inl"
 
 // One thing a bot did: "botsim E t=<tick> p=<player> ev=<what> a=<n> b=<n>".
+static void bot_research_event(const char *what, long a, long b);
 static void tele_event(long tick, long player_abs, const char *what, long a, long b)
 {
+    bot_research_event(what, a, b);
     if (!bot_tele_on())
         return;
     char line[160];
@@ -12777,7 +12779,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     }
     if (trying_to_travel && !dodging && !waiting_screen && !on_portal_ride)
         brain.stuck_travel_ticks++;
-    if (bot_tele_on())
+    if (bot_tele_on() || (g_bt.active && g_bt.authority))
         travel_observe(brain, now_tick, player_absolute_index, my_pos, intent_kind, on_ground, in_vehicle);
     if (pacing || now_tick - brain.stuck_check_tick >= 26) {
         float moved = vec_dist(my_pos, brain.stuck_check_pos);
@@ -12797,7 +12799,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (pacing || (tried_throughout && moved < 0.42f && !on_portal_ride && !in_vehicle && !holding && !dodging)) {
             brain.motion.foot.last_tick = 0;
             bot_telemetry_note_stuck(my_pos);
-            if (bot_tele_on())
+            if (bot_tele_on() || (g_bt.active && g_bt.authority))
                 travel_stall(brain, now_tick, player_absolute_index, my_pos, nav_target, intent_kind, pacing);
             if (pacing)
                 tele_event(now_tick, player_absolute_index, "pacing", brain.route_from_node, brain.route_step_node);

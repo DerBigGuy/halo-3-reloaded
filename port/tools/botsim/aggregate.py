@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Aggregate opt-in community bot telemetry collected by server/server.js.
+"""Aggregate community bot telemetry collected by server/server.js.
 
 Reads Tier 1 JSON summaries (DATA_DIR/bot_telemetry/summaries/*.ndjson) and
 Tier 2 gzipped BREC recordings (DATA_DIR/bot_telemetry/recordings/*.rec.gz + .meta.json)
 to produce:
-  1. Dataset & TrueSkill-band overview (unique anonymized players, map/mode coverage)
+  1. Dataset & TrueSkill-band overview (unique player hashes, map/mode coverage)
   2. TrueSkill-banded human combat calibration metrics
   3. High-skill map power nodes & human-discovered nav links missing from shipped graphs
   4. Ranked community bot failure hotspots (falls, stuck spots, vehicle flips, nav doubts)
@@ -128,6 +128,29 @@ def cluster_spots(spot_list, radius=2.2):
             hit["players"].add(ph)
     clusters.sort(key=lambda c: (-len(c["players"]), -c["w"]))
     return clusters
+
+
+def traversal_report(records):
+    """Only compare hosts reporting this schema. Missing beta.8 values are unknown."""
+    groups = {}
+    for record in records:
+        combat = record.get("combat")
+        if not record.get("authority") or not isinstance(combat, dict):
+            continue
+        m = combat.get("botMovement")
+        if not isinstance(m, dict) or m.get("researchVersion") != 1:
+            continue
+        key = (record.get("mapId"), record.get("engine"), record.get("layoutHash"))
+        row = groups.setdefault(key, dict(mapId=key[0], engine=key[1], layoutHash=key[2], matches=0))
+        row["matches"] += 1
+        for name in ("liveSeconds", "crossStarts", "crossLanded", "landingTicks", "crossMissed",
+                     "crossTimeout", "crossGroundStall", "crossExhausted", "entryStalls", "travelStarts",
+                     "travelGains", "travelTimeouts", "travelInterrupted", "travelDeaths", "travelRetries",
+                     "gainTicks", "pacingEpisodes"):
+            value = m.get(name)
+            if type(value) is int and 0 <= value <= 2147483647:
+                row[name] = row.get(name, 0) + value
+    return list(groups.values())
 
 
 def summarize(records, rec_metas, min_skill=0, min_players=1):
@@ -285,12 +308,15 @@ def summarize(records, rec_metas, min_skill=0, min_players=1):
             "recordingsMB": round(sum(m.get("compressedBytes", 0) for m in rec_metas) / 1048576.0, 2),
             "byMode": {engine_label(k): v for k, v in by_mode.most_common()},
         },
+        "traversal": traversal_report(records),
         "combatBySkill": combat_bands,
         "maps": maps_out,
     }
 
 
 def print_report(report, min_skill):
+    for row in report["traversal"]:
+        print("Bot traversal", json.dumps(row, sort_keys=True))
     ov = report["overview"]
     print("=== Community Bot Telemetry Overview ===")
     print(f"Summaries : {ov['matches']} matches | {ov['uniquePlayers']} unique players | {ov['totalHours']:.2f} hours")

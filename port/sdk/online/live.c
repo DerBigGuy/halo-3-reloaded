@@ -2897,7 +2897,7 @@ PORT_MS_ABI void port_live_achievements_upload(unsigned int user_index, unsigned
     port_live_post(achievements_upload_job, &job, sizeof(job));
 }
 
-// ---- opt-in community bot telemetry (Tier 1 JSON summary + Tier 2 gzipped BREC recording) ----
+// ---- community bot telemetry (Tier 1 JSON summary + Tier 2 gzipped BREC recording) ----
 
 #define LIVE_BOT_TELEMETRY_MAX_JSON 60000u
 #define LIVE_BOT_REC_MAX_RAW (6u * 1024u * 1024u)
@@ -3104,7 +3104,7 @@ static PORT_MS_ABI void bot_telemetry_upload_job(const void *data)
     const int current = !unsupported && g_live.users[0].generation == job->generation &&
         snapshot_account_locked(0, &account);
     live_host_unlock();
-    if (current && account.token[0] != 0 && job->buf != 0 && job->len > 0) {
+    if (current && account.token[0] != 0 && job->buf != 0 && job->len > 0 && port_config_bot_telemetry() >= 1) {
         char response[256];
         const int status = live_http_request_raw("POST", "/xlive/v1/bots/telemetry", job->buf, job->len,
             "application/json", 0, 0, account.token, response, sizeof(response));
@@ -3181,7 +3181,8 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
         snapshot_account_locked(0, &account);
     live_host_unlock();
 
-    if (current && account.token[0] != 0 && job->chunk_count > 0 && job->chunk_count <= 64) {
+    if (current && account.token[0] != 0 && job->chunk_count > 0 && job->chunk_count <= 64 &&
+        port_config_bot_telemetry() == 2) {
         u8 *raw = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_RAW);
         u8 *gz = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_GZ);
         if (raw != 0 && gz != 0) {
@@ -3200,7 +3201,8 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
                 total += got;
             }
             u32 gz_len = 0;
-            if (read_ok && total >= 44u && live_gzip_compress(raw, total, gz, LIVE_BOT_REC_MAX_GZ, &gz_len)) {
+            if (read_ok && total >= 44u && live_gzip_compress(raw, total, gz, LIVE_BOT_REC_MAX_GZ, &gz_len) &&
+                port_config_bot_telemetry() == 2) {
                 char extra[64];
                 sbuf eh;
                 sb_init(&eh, extra, sizeof(extra));
