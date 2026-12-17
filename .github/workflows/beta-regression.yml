@@ -38,6 +38,13 @@ jobs:
         run: |
           Get-Command gcc -ErrorAction Stop
           python -B port/packaging/tests/test_windows_disc.py
+      - name: Check precision rounds and moving player contacts
+        run: |
+          clang++ -std=c++17 -O1 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -DHALO3_64BIT -Iinclude -isystem port/sdk/include -idirafter port/sdk/xbox-api/include port/tools/tests/hit_registration.cpp -o hit_registration.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\hit_registration.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/hit_registration_trace.py
       - name: Verify telemetry defaults and saved opt-outs
         run: |
           clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe

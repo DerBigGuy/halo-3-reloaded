@@ -20,6 +20,9 @@
 #include "game/aim_assist.h"
 #include "game/game_engine_notifications.h"
 #include "items/weapons.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "items/hit_registration.h"
+#endif
 #include "motor/motor_system.h"
 #include "networking/replication/replication_encoding.h"
 #include "simulation/game_interface/simulation_game_entities.h"
@@ -1482,7 +1485,15 @@ bool c_simulation_weapon_fire_event_definition::apply_game_event(
                         fired = true;
                     if (fired)
                     {
-                        weapon_barrel_add_fire_error(weapon_index, weapon_fire_data->barrel_index);
+#if !defined(_XBOX) || defined(__clang__)
+                        const s_weapon_barrel_definition *firing_barrel =
+                            simulation_game_weapons_fire_barrel_definition_get(definition, barrel_index);
+                        const game_options &options = tls_game_globals()->options;
+                        if (!hit_registration::barrel_already_updated(options.game_mode, options.game_simulation,
+                                weapon_fire_data->generated_from_host_live_fire, firing_barrel->prediction_type,
+                                firing_barrel->damage_reporting_type))
+#endif
+                            weapon_barrel_add_fire_error(weapon_index, weapon_fire_data->barrel_index);
                         long forced_barrel_index = -1;
                         if (weapon_fire_data->generated_from_host_live_fire)
                             forced_barrel_index = weapon_fire_data->barrel_index;

@@ -77,6 +77,7 @@ static const char *const k_bot_telemetry_modes[] = { "off", "summary", "full", 0
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 static const char *const k_controller_aimings[] = { "original", "modern", 0 };
 static const char *const k_crosshair_positions[] = { "lowered", "centered", 0 };
+static const char *const k_multiplayer_motion[] = { "smooth", "current", 0 };
 static const char *const k_audio_channels[] = { "2", "6", 0 };
 
 #ifdef __APPLE__
@@ -131,6 +132,9 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "crosshair_position", "HALO3_CROSSHAIR_POSITION", k_kind_choice, 1, 0, 0,
       k_crosshair_positions, "lowered",
       "first-person crosshair position: lowered (Halo 3's own) or centered" },
+    { k_section_display, "multiplayer_motion", "HALO3_MULTIPLAYER_MOTION", k_kind_choice, 1, 0, 0,
+      k_multiplayer_motion, "smooth",
+      "live multiplayer above 30 FPS: smooth (blend frames) or current (show the latest tick with less smoothing)" },
     { k_section_audio, "backend", "HALO3_AUDIO_BACKEND", k_kind_text, 0, 0, 0, 0, "auto",
       "auto (the system's sound), null (no sound), pulse, alsa or pipe (Linux), wasapi or winmm (Windows)" },
     { k_section_audio, "speakers", "HALO3_AUDIO_CHANNELS", k_kind_choice, 0, 0, 0, k_audio_channels, "2",
@@ -248,6 +252,7 @@ static int exported(int setting)
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
            setting != PORT_SETTING_EXTENDED_COLORS &&
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
+           setting != PORT_SETTING_MULTIPLAYER_MOTION &&
            setting != PORT_SETTING_BOT_VOICE_FEEDBACK &&
            setting != PORT_SETTING_BOT_VOICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
@@ -1602,6 +1607,15 @@ PORT_MS_ABI int port_config_centered_crosshair(void)
     current(PORT_SETTING_CROSSHAIR_POSITION, value);
     config_unlock();
     return same(value, "centered") ? 1 : 0;
+}
+
+PORT_MS_ABI int port_config_current_multiplayer_motion(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_MULTIPLAYER_MOTION, value);
+    config_unlock();
+    return same(value, "current");
 }
 
 PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P, 1); }

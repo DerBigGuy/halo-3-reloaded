@@ -182,6 +182,14 @@ int main(void)
     CHECK(port_settings_change(display, subs, 1));
     CHECK(port_settings_read(display, subs, 0, 0, 0, &row) && !strcmp(row.detail, "On"));
     CHECK(writes == 0);
+    const int motion = find_row(PORT_SETTING_MULTIPLAYER_MOTION);
+    CHECK(motion >= 0 && port_config_live(PORT_SETTING_MULTIPLAYER_MOTION));
+    CHECK(!port_config_current_multiplayer_motion());
+    CHECK(port_settings_read(display, motion, 0, 0, 0, &row) && !strcmp(row.detail, "Smooth"));
+    CHECK(port_settings_change(display, motion, 1) && port_config_current_multiplayer_motion());
+    CHECK(port_settings_read(display, motion, 0, 0, 0, &row) && !strcmp(row.detail, "Current Tick"));
+    CHECK(port_settings_change(display, motion, -1) && !port_config_current_multiplayer_motion());
+    CHECK(port_settings_change(display, motion, 1) && port_config_current_multiplayer_motion());
     CHECK(port_settings_read(display, scale, 0, 0, 0, &row) && row.enabled && !strcmp(row.detail, "2x"));
     CHECK(port_config_set(PORT_SETTING_RESOLUTION, "1920x1080") > 0);
     CHECK(port_settings_read(display, scale, 0, 0, 0, &row) && !row.enabled && strstr(row.hint, "Original"));
@@ -190,6 +198,7 @@ int main(void)
     CHECK(port_settings_read(display, scale, 0, 0, 0, &row) && row.enabled && !strcmp(row.detail, "2x"));
     port_settings_reset_defaults();
     CHECK(brightness == 3 && subtitles == 1);
+    CHECK(!port_config_current_multiplayer_motion());
     CHECK(port_settings_read(display, scale, 0, 0, 0, &row) && !strcmp(row.detail, "1x (Original)"));
     CHECK(!check_binding_edits());
     return check_context_settings();

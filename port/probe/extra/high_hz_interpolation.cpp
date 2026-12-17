@@ -63,6 +63,8 @@
 #include "cutscene/cinematic_globals_types.h"
 #include "cutscene/cinematic_new_globals_types.h"
 #include "camera/camera_effect_interpolation.h"
+#include "camera/camera_motion_setting.h"
+#include "game/game_globals_storage.h"
 #include "objects/objects.h"
 #include "interface/first_person_weapon_tls.h"
 #include "interface/chud/chud_user_data_types.h"
@@ -1784,7 +1786,11 @@ void render_interpolation_apply()
     const unsigned long flags = g_main_render_timing_data != 0 ? (unsigned long)g_main_render_timing_data->count : 0;
     const bool advancing = (flags & ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5))) == 0;
     float t = 1.0f;
-    if (enabled && advancing && previous->time >= 0 && previous->time < time) {
+    // Keep recording both poses while displaying the current one. Switching
+    // smoothing back on must never blend from an old frame or another match.
+    const bool current_tick = enabled && game_globals && game_globals->map_active &&
+        camera_show_current_multiplayer_tick(game_globals->options.game_mode, game_globals->options.game_playback);
+    if (enabled && !current_tick && advancing && previous->time >= 0 && previous->time < time) {
         // In online co-op (synchronous lockstep, match_remote_time == true in game_time_update), sub-30 Hz frames
         // often hit `clamped = true` and wipe game_time_globals->leftover_ticks back to 0.0f, which makes tick-driven
         // cinematic cameras snap backwards on every clamped frame. Fall back to wall-clock sub-tick progress whenever

@@ -74,6 +74,12 @@
 #include "physics/collision_model_types.h"
 #include "structures/cluster_partition_types.h"
 #include "physics/collision_bsp.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "physics/projectile_contact.h"
+#include "game/player_data.h"
+#include "game/player_types.h"
+#include "memory/data.h"
+#endif
 #include "physics/collision_instanced_geometry.h"
 #include <ppcintrinsics.h>
 #include <vectorintrinsics.h>
@@ -2120,6 +2126,29 @@ extern "C" bool collision_test_vector(s_collision_test_flags flags, bool test_ex
     return hit;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+static bool projectile_player_contact(const s_collision_test_flags &flags, const s_object_header *header,
+    const object_datum *object, const collision_model_instance *instance, unsigned long model_flags,
+    const real_point3d *point, const real_vector3d *vector, collision_model_test_vector_result *hit)
+{
+    if (flags.object_flags != (k_projectiles_collision_test_flags.object_flags |
+            k_collision_test_all_objects.object_flags | hit_registration::continuing_round) ||
+        flags.collision_flags != k_projectiles_collision_test_flags.collision_flags ||
+        header->object_type != 0 || object->parent_object_index != NONE ||
+        object->m_damage_flags.test(_object_damage_body_depleted_bit) ||
+        ((const unit_datum *)object)->unit.player_index == NONE)
+        return false;
+
+    const float radius = object->bounding_sphere_radius;
+    if (distance_squared3d(point, &object->bounding_sphere_center) > radius * radius || !player_data)
+        return false;
+    const player_datum *player = (const player_datum *)datum_try_and_get(player_data, ((const unit_datum *)object)->unit.player_index);
+    return player && hit_registration::continuous_target(instance->object_index, player->unit_index,
+        player->ticks_with_unit, player->flags) &&
+        hit_registration::embedded_contact(instance, model_flags, point, vector, hit);
+}
+#endif
+
 // @address 0xaef50 ?object_test_vector_internal@@YA_NJ_NUs_collision_test_flags@@KPBTreal_point3d@@PBTreal_vector3d@@JJJPAUcollision_result@@@Z
 bool object_test_vector_internal(long object_index, bool test_children, s_collision_test_flags flags,
     unsigned long collision_model_flags, const real_point3d *point, const real_vector3d *vector,
@@ -2136,7 +2165,12 @@ bool object_test_vector_internal(long object_index, bool test_children, s_collis
                 first_ignore_object_index, second_ignore_object_index, ignore_index)
             && fast_vector_intersects_sphere(point, vector, &object->bounding_sphere_center, object->bounding_sphere_radius)
             && collision_model_instance_new(&instance, object_index)
+#if !defined(_XBOX) || defined(__clang__)
+            && (projectile_player_contact(flags, header, object, &instance, collision_model_flags, point, vector, &model_result)
+                || collision_model_test_vector(&instance, collision_model_flags, point, vector, &model_result))
+#else
             && collision_model_test_vector(&instance, collision_model_flags, point, vector, &model_result)
+#endif
             && !(collision->fraction <= model_result.bsp_result.fraction))
         {
             collision->type = 4;

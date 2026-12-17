@@ -50,6 +50,9 @@
 #include "game/player_machine.h"
 #include "items/projectiles.h"
 #include "items/weapons.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "items/hit_registration_trace.h"
+#endif
 #include "math/periodic_functions.h"
 #include "math/random_math.h"
 #include "motor/motor_system.h"
@@ -4980,6 +4983,23 @@ void weapon_barrel_create_projectiles(
             shot_id = game_engine_notify_shot_fired(owner->unit.player_index, reporting_info);
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    const unsigned char trace_report = barrel_definition->damage_reporting_type;
+    const bool trace_round = hit_registration::tracing(trace_report) && game_globals->options.game_mode == 2;
+    long trace_user = NONE;
+    if (trace_round)
+    {
+        if (projectile_owner_unit_index != NONE)
+        {
+            const long player = ((const unit_datum *)weapon_get(projectile_owner_unit_index))->unit.player_index;
+            if (player != NONE)
+                trace_user = player_get_first_output_user(player);
+        }
+        HITREG_TRACE("fire tick=%ld weapon=%ld owner=%ld user=%ld barrel=%d kind=%d shot=%d create=%d forced=%d predicted=%d error=%.7f\n",
+            game_time_globals->time, weapon_index, owner_unit_index, trace_user, (int)barrel_index, (int)trace_report, (int)shot_id,
+            (int)create_projectiles, (int)force, (int)game_simulation_predicted(), barrel->firing_error_fraction);
+    }
+#endif
     for (short marker_index = 0; marker_index < marker_count; marker_index++)
     {
         barrel = weapon_barrel_get(weapon, barrel_index);
@@ -5205,6 +5225,10 @@ void weapon_barrel_create_projectiles(
                     float upper = dual_error * dual_upper + (1.0f - dual_error) * barrel_definition->error_upper;
                     error = lower + (upper - lower) * error_fraction;
                 }
+#if !defined(_XBOX) || defined(__clang__)
+                const real_vector3d trace_aim = placement.forward;
+                const bool trace_zoom = bit_test(weapon->control_flags, 7);
+#endif
                 if (!(bit_test(barrel_definition->flags, 5) && bit_test(weapon->control_flags, 7)))
                 {
                     float minimum = dual_error * barrel_definition->dual_error_minimum + (1.0f - dual_error) * barrel_definition->error_minimum;
@@ -5289,6 +5313,15 @@ void weapon_barrel_create_projectiles(
                     else
                     {
                         projectile_index = object_new(&placement);
+#if !defined(_XBOX) || defined(__clang__)
+                        if (trace_round)
+                            HITREG_TRACE("launch tick=%ld weapon=%ld owner=%ld user=%ld kind=%d shot=%d projectile=%ld zoom=%d "
+                                "origin=%.7f,%.7f,%.7f aim=%.8f,%.8f,%.8f ray=%.8f,%.8f,%.8f velocity=%.6f,%.6f,%.6f\n",
+                                game_time_globals->time, weapon_index, owner_unit_index, trace_user, (int)trace_report, (int)shot_id,
+                                projectile_index, (int)trace_zoom, placement.position.x, placement.position.y, placement.position.z,
+                                trace_aim.i, trace_aim.j, trace_aim.k, placement.forward.i, placement.forward.j, placement.forward.k,
+                                placement.linear_velocity.i, placement.linear_velocity.j, placement.linear_velocity.k);
+#endif
                     }
                     if (projectile_index != NONE)
                     {
