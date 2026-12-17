@@ -91,6 +91,9 @@
 #include "phys/phys_math.h"
 #include "physics/havok_component_class.h"
 #include "items/projectile_collision_queries.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "items/hit_registration_trace.h"
+#endif
 #include "models/model_damage_info.h"
 #include "tag_files/tag_groups.h"
 #include "effects/material_effect_enums.h"
@@ -1709,7 +1712,17 @@ extern "C" unsigned char projectile_test_collision(long object_index, const real
     const projectile_definition *definition =
         (const projectile_definition *)tag_get(0, projectile->definition_index);
     bool result = false;
+#if !defined(_XBOX) || defined(__clang__)
+    s_collision_test_flags shot_flags = k_projectiles_collision_test_flags;
+    if (game_globals->options.game_mode == 2 && projectile->parent == NONE &&
+        hit_registration::can_check_entry(definition->reporting_type, projectile->time,
+            projectile->flags.test(_projectile_collided_bit), projectile->damage_owner.player_index != NONE,
+            definition->collision_radius, definition->air_gravity_scale))
+        shot_flags.object_flags |= hit_registration::continuing_round;
+    bool collided = collision_test_vector_from_points(shot_flags, true, &projectile->position, point,
+#else
     bool collided = collision_test_vector_from_points(k_projectiles_collision_test_flags, true, &projectile->position, point,
+#endif
         projectile->parent_unit_index, projectile->team, object_index, collision);
     if (projectile_flag_test(definition->targeting_flags, 11))
     {
@@ -1775,6 +1788,21 @@ extern "C" unsigned char projectile_test_collision(long object_index, const real
             result = false;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (hit_registration::tracing(definition->reporting_type) && game_globals->options.game_mode == 2)
+    {
+        const bool object_hit = result && collision->type == 4;
+        const bool biped = object_hit && collision->object_index != NONE &&
+            object_try_and_get_and_verify_type(collision->object_index, 1) != 0;
+        HITREG_TRACE("step tick=%ld projectile=%ld shot=%d kind=%d start=%.7f,%.7f,%.7f end=%.7f,%.7f,%.7f "
+            "continuing=%d type=%ld fraction=%.8f target=%ld node=%d biped=%d\n",
+            game_time_globals->time, object_index, (int)projectile->shot_id, (int)definition->reporting_type,
+            projectile->position.x, projectile->position.y, projectile->position.z, point->x, point->y, point->z,
+            (int)((shot_flags.object_flags & hit_registration::continuing_round) != 0),
+            result ? collision->type : 0L, result ? collision->fraction : 1.0f,
+            object_hit ? collision->object_index : -1L, object_hit ? (int)collision->node_index : -1, (int)biped);
+    }
+#endif
     return result;
 }
 static inline float projectiles_material_normalize(real_vector3d *vector, const real_vector3d *fallback)
@@ -2113,8 +2141,29 @@ bool projectile_collision(long projectile_index, collision_result *collision, re
                     damage.origin = *point;
                     damage.direction = *velocity;
                     normalize3d(&damage.direction);
+#if !defined(_XBOX) || defined(__clang__)
+                    const long trace_target = collision->object_index;
+                    const object_datum *before = hit_registration::tracing(definition->reporting_type) &&
+                        game_globals->options.game_mode == 2 ?
+                        (const object_datum *)object_try_and_get_and_verify_type(trace_target, 1) : 0;
+                    const bool trace_damage = before != 0;
+                    const float shields = before ? before->shield_vitality : 0.0f;
+                    const float health = before ? before->body_vitality : 0.0f;
+                    const int trace_shot = damage.shot_id;
+#endif
                     object_cause_damage(&damage, collision->object_index, collision->node_index, collision->region_index, collision->material_index,
                         &collision->plane.n);
+#if !defined(_XBOX) || defined(__clang__)
+                    if (trace_damage)
+                    {
+                        // Damage can remove the biped. Recheck the salted index before reading its state again.
+                        const object_datum *after = (const object_datum *)object_try_and_get_and_verify_type(trace_target, 1);
+                        HITREG_TRACE("damage tick=%ld projectile=%ld shot=%d target=%ld node=%d removed=%d "
+                            "shield=%.7f,%.7f body=%.7f,%.7f\n", game_time_globals->time, projectile_index, trace_shot,
+                            trace_target, (int)collision->node_index, (int)(after == 0), shields,
+                            after ? after->shield_vitality : -1.0f, health, after ? after->body_vitality : -1.0f);
+                    }
+#endif
                     if (projectile_global_get_material(damage.material_type))
                         material = damage.material_type;
                     shield_vitality = damage.shield_vitality;
@@ -3002,6 +3051,12 @@ void projectile_translate(long projectile_index, real_vector3d *unswept_velocity
             for (long index = 0; index < effect_definition->barrel_count; ++index)
                 effect_set_location_vector(object->barrels[index].firing_effect_index, (const real_vector3d *)&origin);
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (hit_registration::tracing(definition->reporting_type) && game_globals->options.game_mode == 2 &&
+            !projectile->flags.test(_projectile_distributing_bit))
+            HITREG_TRACE("end tick=%ld projectile=%ld shot=%d predicted=%d\n", game_time_globals->time,
+                projectile_index, (int)projectile->shot_id, (int)projectiles_translate_is_predicted(projectile_index));
+#endif
         if (projectiles_translate_is_predicted(projectile_index))
             object_set_hidden(projectile_index, true);
         else if (!projectile->flags.test(_projectile_distributing_bit))
