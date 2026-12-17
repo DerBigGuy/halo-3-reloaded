@@ -111,17 +111,19 @@ const testWindows = [[filetime('2010-09-02T18:00:00Z'), filetime('2010-09-06T09:
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'matchmaking_hopper_011.bin'), buildTestHopperBlf(10, 10, testWindows));
 fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'manifest_001.bin'),
     buildTestManifestBlf(['/default_hoppers/matchmaking_hopper_011.bin', '/default_hoppers/dynamic_hopper_statistics.bin',
+        '/default_hoppers/en/motd.bin', '/default_hoppers/jpn/blue_motd_image.jpg',
         '/default_hoppers/network_configuration_125.bin']));
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', API_PORT: API, RELAY_PORT: RELAY,
         STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'), STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1',
+        MOTD_ORIGINS: 'https://halo3online.net',
         BETA_GITHUB_API: 'http://127.0.0.1:' + GITHUB, BETA_GITHUB_TOKEN: 'smoke-github-token', BETA_REPO: 'tester/builds' },
     stdio: ['ignore', 'inherit', 'inherit'],
 });
 let server = start();
 
-function call(method, p, body, token, extraHeaders = {}) {
+function call(method, p, body, token, extraHeaders = {}, includeHeaders = false) {
     return new Promise((resolve, reject) => {
         const text = body === undefined ? '' : JSON.stringify(body);
         const headers = { 'X-Halo3-Protocol-Version': '1', Accept: 'application/json', ...extraHeaders };
@@ -134,7 +136,7 @@ function call(method, p, body, token, extraHeaders = {}) {
         const req = http.request({ host: '127.0.0.1', port: API, method, path: p, headers }, (res) => {
             let data = '';
             res.on('data', (c) => (data += c));
-            res.on('end', () => resolve([res.statusCode, data ? JSON.parse(data) : null]));
+            res.on('end', () => resolve([res.statusCode, data ? JSON.parse(data) : null, ...(includeHeaders ? [res.headers] : [])]));
         });
         req.on('error', reject);
         req.end(text);
@@ -763,6 +765,8 @@ async function main() {
     [st] = await call('POST', '/xlive/v1/relay/ticket', {}, 'bogus');
     assert.strictEqual(st, 401);
 
+    const checkMotdRestart = await require('./motd')({ call, rawStorageBytes, dir, storageDir, a, guest });
+
     // a result that arrives after its session is gone still counts, also across a restart of the server
     const quit = await read(b.xuid);
     await write(a.token, b.xuid, 1, 0, 1, 1);
@@ -794,6 +798,7 @@ async function main() {
         [4, 17, 34, 4], 'the corrected career kept across a restart');
     assert.deepStrictEqual((await friends(b)).friends, [{ xuid: a.xuid, gamertag: a.name, online: false, state: 'offline' }],
         'friends are kept across a restart (nobody has signed in again yet)');
+    await checkMotdRestart(); // the startup popup test registers a signed-in player
     assert.deepStrictEqual((await read(a.xuid))[0], { 4: 0, 5: 1, 7: 1, 13: 1, 12: 0, 14: 0, 6: 1700000000, 8: 1700000000 });
     for (const t of [a.token, b.token])
         [st] = await write(t, a.xuid, 1, 0, 1, 1); // and ends after the restart

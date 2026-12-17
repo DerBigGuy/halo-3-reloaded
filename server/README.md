@@ -7,9 +7,9 @@ One file (`server.js`), no dependencies beyond Node.js 18+.
 
 | Listener | Port | Purpose |
 |---|---|---|
-| API (HTTP, behind HTTPS) | 8080 local, 443 public via Caddy | `/xlive/v1/...` accounts, friends, invites, sessions, search, statistics |
+| API (HTTP, behind HTTPS) | 8080 local, 443 public via Caddy | `/xlive/v1/...` accounts, friends, invites, sessions, search, statistics and `/admin/v1/motd` announcement management |
 | Relay | UDP 3075 | public-address discovery, hole-punch introductions, relayed game traffic |
-| Title storage | TCP 8000 | playlists (`title_storage/default_hoppers/...`), served to the game's own HTTP/1.0 client |
+| Title storage | TCP 8000 | playlists and the Service Record MOTD, served to the game's HTTP/1.0 client |
 
 The game uses the relay only when the server URL is `https://`, so the API must be behind HTTPS on the same IPv4
 address as the relay.
@@ -136,6 +136,83 @@ or ODST Reloaded, set to this server's address. A request is ODST's when its pat
 manifest, network configuration, map signature list, playlist list and descriptions, and one folder per playlist
 with its game set, game variants and map variants. Files are Bungie BLF files; the game checks variant hashes against
 the game set and playlist files, not signatures. It is not kept in git.
+
+## Community announcements
+
+The **Admin** link in the News footer on halo3online.net opens `admin.html` in the separate `halo3online-site`
+repo. It manages the Service Record, the full-screen startup message and short in-game notifications.
+The startup popup requires one updated Halo 3 client build. After that, the manager can change the text and
+artwork on the server without shipping a game update. Existing Service Record and notification clients still
+work. The multiplayer protocol is unchanged.
+
+### Give a manager access
+
+Deploy the updated `server.js` and restart the server once. Deploy the matching website with its Cloudflare
+Pages Function. The server operator reserves each email address. There is no public registration, email
+service or connection to game accounts. On a standard installation, replace the example address with the
+manager's email and run this command on the server.
+
+```sh
+sudo -u halo3 node /opt/halo3-server/server.js motd-manager add manager@example.com
+```
+
+Give that person the generated password privately. It is printed once. They can sign in at
+[halo3online.net/admin](https://halo3online.net/admin) and publish immediately. **Change password** is optional.
+The server stores the normalised email address, salt and scrypt hash in `DATA_DIR/motd-accounts.json`.
+Never put passwords in the site, repository, links or command arguments. If the server uses a custom
+`DATA_DIR`, use that same directory for the account commands. Old manager keys grant no access.
+
+| Command after `server.js motd-manager` | Effect |
+| --- | --- |
+| `list` | Show reserved email addresses. |
+| `add manager@example.com` | Add one manager. Existing accounts are left alone. |
+| `reset manager@example.com` | Print a new password and invalidate all previous sign-ins for this manager. |
+| `revoke manager@example.com` | Remove just this manager and invalidate their sign-ins. |
+
+The site relays `/admin/v1/` requests to the HTTPS game API. The server accepts `https://halo3online.net`
+and `https://www.halo3online.net` by default. For another host, update the Pages Function allowlist and set
+`MOTD_ORIGINS` to a comma-separated list of exact website origins, including scheme and port without trailing
+slashes. Only use HTTP loopback origins with a separate local test instance.
+
+Sign-ins use a first-party HttpOnly cookie and a separate session value on writes. A sign-in lasts up to seven
+days or until the server restarts. Sign-out ends the current session. Changing a password signs out the
+manager's other devices. The operator can reset a forgotten password without restarting the server.
+
+### What players receive
+
+- Publish now or schedule one replacement. A scheduled announcement takes over permanently at its start, even
+  if the server was offline. Once the new message ends the previous one does not come back. Clearing the live
+  message leaves the schedule in place. Cancelling a schedule leaves the live message alone.
+- The Service Record requests `<language>/motd.bin` and `motd_image.jpg` (also `blue_` on the alternate title).
+  A publication overrides all languages and builds. The title and body share 511 UTF-8 bytes including the line
+  break. Literal pipes take two bytes in the game. The optional image is a 476 × 190 baseline JPEG up to 60 KiB.
+  Without an image, or after clearance or expiry, the corresponding files revert to the installed title storage.
+  The game can cache them for ten minutes.
+- **Show full screen at startup** is off by default. It uses the same title, body and optional banner. Use at
+  most six lines of text, letting the game wrap long lines. Without an upload the popup is text only. The
+  first online player to sign in on an updated client requests the current snapshot on registration. The
+  popup waits for the intro, loading screen and other Guide dialogs to finish. Dismiss it with Continue
+  (A, Enter or a click), B or Escape. It appears at most once per game launch, even with split-screen users.
+  A late response after the first main menu closes cannot open the popup. Editing or clearing an announcement
+  affects future requests. A message already on screen stays readable until dismissed.
+- **Send an in-game notification** adds a short title, line and optional hint (63, 127 and 63 UTF-8 bytes).
+  Compatible signed-in clients get it on `POST /xlive/v1/players`, normally within 15 seconds, including new
+  arrivals during the chosen window. The client suppresses repeats of its last notice ID. Publishing with the
+  box ticked again sends a new ID. **Stop broadcast** keeps the full message. The operator's `deploy/notice.js`
+  maintenance alert takes precedence. A community broadcast can resume if it is still active afterwards.
+  When both delivery options are enabled, a player who sees the startup popup skips its matching notification.
+  Players already in the game can still receive the broadcast.
+
+`DATA_DIR/motd.json` holds the current and queued content. Changes use an atomic replacement and are logged by
+manager and action. The editor reads and writes `/admin/v1/motd` with a manager session and sends the last
+revision on every write. A stale edit gets HTTP 409. Refresh and review the new state before publishing again.
+Only the active short notification appears on `/status`. The full text and image go through title storage.
+For a publication with `startupPopup: true`, a signed-in Halo 3 client sending both `newInstance: true` and
+`startupMotd: true` to `POST /xlive/v1/players` also receives `startupMotd` with the title, a base64 UTF-8
+body (`body64`), optional base64 JPEG (`image`), matching `broadcastId` and remaining `validForMs` when
+applicable. Regular heartbeats, guest sign-ins and older clients receive no additional data.
+Run `node server/test/smoke.js` and `python -B port/tools/tests/startup_motd.py` from the repository root
+to check delivery and the client startup flow without launching the game.
 
 ## Beta builds
 

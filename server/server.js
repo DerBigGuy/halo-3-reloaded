@@ -19,6 +19,7 @@
 //   STORAGE_DIR_12070  title storage for Title Update 2 games (build 12070; default ./title_storage_12070). Only used
 //                 when it has a default_hoppers folder; until then every build is served STORAGE_DIR.
 //   API_HOST      address the API listens on (default 127.0.0.1: behind the HTTPS proxy)
+//   MOTD_ORIGINS  comma-separated origins for the private manager API (node server.js motd-manager list)
 //   MONTHLY_MB    outgoing data allowed a calendar month (0 = no limit). Past it the relay stops carrying game
 //                 traffic (only players who cannot connect directly need that); everything else keeps working.
 //   RANKED_SKILL_MATCH_DELTA  minimum ranked maximum_skill_level_match_delta served in matchmaking_hopper_011.bin
@@ -38,6 +39,8 @@ const zlib = require('zlib');
 
 const API_PORT = +(process.env.API_PORT || 8080);
 const API_HOST = process.env.API_HOST || '127.0.0.1';
+const MOTD_ORIGINS = new Set((process.env.MOTD_ORIGINS || 'https://halo3online.net,https://www.halo3online.net')
+    .split(',').map((s) => s.trim()).filter(Boolean));
 const RELAY_PORT = +(process.env.RELAY_PORT || 3075);
 const STORAGE_PORT = +(process.env.STORAGE_PORT || 8000);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
@@ -75,6 +78,93 @@ const RANKED_SKILL_MATCH_DELTA = process.env.RANKED_SKILL_MATCH_DELTA === undefi
     ? 50 : Math.min(50, Math.max(0, Math.trunc(+process.env.RANKED_SKILL_MATCH_DELTA) || 0));
 
 function log(...args) { console.log(new Date().toISOString(), ...args); }
+
+// Private website accounts. These are separate from the game's players. Keep the account tool in this
+// file so the single-file server deployment and the CLI always use the same storage and password format.
+const MOTD_ACCOUNTS = path.join(DATA_DIR, 'motd-accounts.json');
+const managerScrypt = require('util').promisify(crypto.scrypt);
+const managerCost = { N: 16384, r: 8, p: 5 }; // 16 MiB per hash, with only one verification in flight
+
+function managerEmail(value) {
+    const email = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return email.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_{}|~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(email) ? email : '';
+}
+
+async function managerPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await managerScrypt(password, salt, 32, managerCost);
+    return { salt, hash: hash.toString('hex') };
+}
+
+function managerAccounts() {
+    try {
+        const list = JSON.parse(fs.readFileSync(MOTD_ACCOUNTS, 'utf8'));
+        if (!list || typeof list !== 'object' || Array.isArray(list) ||
+            Object.entries(list).some(([email, entry]) => !email || managerEmail(email) !== email ||
+                !/^[a-f0-9]{32}$/.test(entry?.salt) || !/^[a-f0-9]{64}$/.test(entry?.hash)))
+            throw new Error('Invalid manager accounts file.');
+        return list;
+    } catch (e) {
+        if (e.code === 'ENOENT') return {};
+        throw e;
+    }
+}
+
+// The exclusive temporary file serializes CLI and website updates. Recheck the old credential after
+// hashing so an in-flight change can never undo a reset or restore a revoked manager.
+function updateManager(email, previous, replacement) {
+    const tmp = MOTD_ACCOUNTS + '.tmp';
+    let fd = fs.openSync(tmp, 'wx', 0o600);
+    let committed = false;
+    try {
+        const accounts = managerAccounts();
+        if (accounts[email]?.salt !== previous?.salt) return false;
+        if (replacement) accounts[email] = replacement;
+        else delete accounts[email];
+        fs.writeFileSync(fd, JSON.stringify(accounts, null, 2) + '\n');
+        fs.closeSync(fd);
+        fd = undefined;
+        fs.renameSync(tmp, MOTD_ACCOUNTS);
+        committed = true;
+        return true;
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+        if (!committed) fs.rmSync(tmp, { force: true });
+    }
+}
+
+async function manageMotdAccounts([command, address, ...extra]) {
+    const email = managerEmail(address);
+    if (extra.length || (command === 'list' ? address !== undefined :
+        !['add', 'reset', 'revoke'].includes(command) || !email))
+        throw new Error('Usage: node server.js motd-manager list | add <email> | reset <email> | revoke <email>');
+    const accounts = managerAccounts();
+    if (command === 'list') {
+        console.log(Object.keys(accounts).sort().join('\n') || 'No MOTD managers.');
+        return;
+    }
+    const previous = accounts[email];
+    if (command === 'add' && previous) throw new Error('Account already exists. Use reset to replace the password.');
+    if (command !== 'add' && !previous) throw new Error('Unknown manager.');
+    const password = command === 'revoke' ? null : crypto.randomBytes(18).toString('base64url');
+    const replacement = password && await managerPassword(password);
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!updateManager(email, previous, replacement)) throw new Error('Account changed. Try again.');
+    if (password) {
+        console.error('Give this password privately to ' + email + '. It is shown only once. Changing it is optional.');
+        console.log(password);
+    } else {
+        console.log('Revoked MOTD access for ' + email + '.');
+    }
+}
+
+if (require.main === module && process.argv[2] === 'motd-manager') {
+    manageMotdAccounts(process.argv.slice(3)).catch((e) => {
+        console.error(e.message);
+        process.exitCode = 1;
+    });
+    return; // no listeners or game data initialization in account management mode
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // persistent state: accounts and the relay ticket key
@@ -595,7 +685,7 @@ let noticeCache = { mtimeMs: -1, size: -1, data: null };
 
 // Active server-wide announcement/maintenance notice (from DATA_DIR/notice.json, managed via deploy/notice.js).
 // Returns { id, title, text, hint, expiresAt } while active, or null when missing/cleared/expired.
-function activeNotice() {
+function maintenanceNotice() {
     let st;
     try {
         st = fs.statSync(NOTICE_FILE);
@@ -625,6 +715,278 @@ function activeNotice() {
     if (n.expiresAt > 0 && now() >= n.expiresAt)
         return null;
     return { id: n.id, title: n.title, text: n.text, ...(n.hint ? { hint: n.hint } : {}), ...(n.expiresAt > 0 ? { expiresAt: n.expiresAt } : {}) };
+}
+
+// One live Service Record announcement and one optional successor. Resolve both on read, so the same boundaries
+// apply to storage and heartbeats even if a start or expiry passed while the server was down.
+const MOTD_FILE = path.join(DATA_DIR, 'motd.json');
+const MANAGER_ROUTE = /^\/admin\/v1\/(motd|login|logout|password)$/;
+let motd = { current: null, scheduled: null, revision: 'empty' };
+try {
+    const saved = JSON.parse(fs.readFileSync(MOTD_FILE, 'utf8'));
+    if (typeof saved?.revision !== 'string') invalidMotd('Missing revision.');
+    for (const item of [saved.current, saved.scheduled]) {
+        if (item === null) continue;
+        if (!Number.isSafeInteger(item?.startsAt) || !Number.isSafeInteger(item.expiresAt) ||
+            typeof item.title !== 'string' || typeof item.body !== 'string' || (item.image && !validMotdImage(item.image)))
+            invalidMotd('Invalid stored announcement.');
+    }
+    motd = saved;
+} catch (e) {
+    // Corrupt optional content must not stop online play. The next successful publication replaces it.
+    if (e.code !== 'ENOENT') log('Ignoring invalid motd.json:', e.message);
+}
+
+function motdAt(time) {
+    let { current, scheduled } = motd;
+    if (scheduled && time >= scheduled.startsAt) {
+        current = scheduled;
+        scheduled = null;
+    }
+    if (current && current.expiresAt && time >= current.expiresAt)
+        current = null;
+    if (current?.broadcast?.expiresAt && time >= current.broadcast.expiresAt)
+        current = { ...current, broadcast: null };
+    return { current, scheduled };
+}
+
+function activeNotice(current = motdAt(now()).current) {
+    // The operator's maintenance warning always takes precedence. The editor cannot change or clear it.
+    return maintenanceNotice() || current?.broadcast || null;
+}
+
+// Sessions survive a browser restart, but not a game server restart. The browser gets an opaque, HttpOnly
+// cookie. A separate per-session value on writes also guards against a stale tab publishing as a new user.
+const managerSessions = new Map();
+const MANAGER_LIFETIME = 7 * 24 * 60 * 60;
+const managerFailures = new Map();
+let failureWindow = 0, failedChecks = 0, checkingPassword = false;
+
+function managerCookie(req) {
+    // This exception applies only to explicitly allowed loopback origins in a development deployment.
+    return /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(req.headers.origin || '')
+        ? 'h3_motd_local' : '__Host-h3_motd';
+}
+
+function setManagerCookie(req, res, token) {
+    const name = managerCookie(req);
+    res.setHeader('Set-Cookie', name + '=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' +
+        (token ? MANAGER_LIFETIME : 0) + (name.startsWith('__Host-') ? '; Secure' : ''));
+}
+
+function managerSessionId(req) {
+    const prefix = managerCookie(req) + '=';
+    const cookie = (req.headers.cookie || '').split(';').map((s) => s.trim()).find((s) => s.startsWith(prefix));
+    return cookie && sha256(cookie.slice(prefix.length));
+}
+
+function beginManagerSession(req, res, email, entry) {
+    const time = now();
+    managerSessions.delete(managerSessionId(req));
+    const mine = [];
+    for (const [id, s] of managerSessions) {
+        if (s.expires <= time || (s.email === email && s.salt !== entry.salt)) managerSessions.delete(id);
+        else if (s.email === email) mine.push(id);
+    }
+    if (mine.length >= 5) managerSessions.delete(mine[0]);
+    const token = crypto.randomBytes(32).toString('base64url');
+    const session = { email, salt: entry.salt, csrf: crypto.randomBytes(24).toString('base64url'),
+        expires: time + MANAGER_LIFETIME * 1000 };
+    managerSessions.set(sha256(token), session);
+    setManagerCookie(req, res, token);
+    return session;
+}
+
+function requireManager(req) {
+    const id = managerSessionId(req);
+    const session = managerSessions.get(id);
+    if (!session || session.expires <= now() || managerAccounts()[session.email]?.salt !== session.salt) {
+        managerSessions.delete(id);
+        throw new HttpError(401, 'signed_out', 'Please sign in again.');
+    }
+    if (req.method === 'POST' && req.headers['x-motd-csrf'] !== session.csrf)
+        throw new HttpError(403, 'session_changed', 'Your sign-in has changed. Reload the editor before continuing.');
+    return session;
+}
+
+async function checkManagerPassword(req, res, input, current) {
+    const email = current ? current.email : managerEmail(input.email);
+    const password = input.password;
+    const invalid = current ? new HttpError(400, 'wrong_password', 'Check your current password.') :
+        new HttpError(401, 'invalid_login', 'Check your email and password.');
+    if (!email || typeof password !== 'string' || !password || password.length > 256) throw invalid;
+    if (current && (typeof input.newPassword !== 'string' || [...input.newPassword].length < 15 ||
+            input.newPassword.length > 256 || !input.newPassword.trim() || input.newPassword === password))
+        throw new HttpError(400, 'invalid_password', 'Choose a different password with 15 to 256 characters.');
+
+    // Limit expensive operations independently of forwarded client IPs. Unknown accounts incur the same work.
+    if (now() - failureWindow >= 60000) {
+        managerFailures.clear();
+        failureWindow = now();
+        failedChecks = 0;
+    }
+    const failures = managerFailures.get(email) || 0;
+    if (checkingPassword || failedChecks >= 20 || failures >= 5) {
+        const wait = checkingPassword ? 2 : Math.max(1, Math.ceil((failureWindow + 60000 - now()) / 1000));
+        res.setHeader('Retry-After', wait);
+        throw new HttpError(429, 'try_later', 'Please try again in ' + wait + ' seconds.');
+    }
+    checkingPassword = true;
+    try {
+        const entry = managerAccounts()[email];
+        const hash = await managerScrypt(password, entry?.salt || '0'.repeat(32), 32, managerCost);
+        if (!entry || !crypto.timingSafeEqual(hash, Buffer.from(entry.hash, 'hex'))) {
+            managerFailures.set(email, failures + 1);
+            failedChecks++;
+            throw invalid;
+        }
+        managerFailures.delete(email);
+        const replacement = current ? await managerPassword(input.newPassword) : entry;
+        if (current) requireManager(req); // logout, reset or revocation while the hash ran
+        if (current ? !updateManager(email, entry, replacement) : managerAccounts()[email]?.salt !== entry.salt)
+            throw new HttpError(401, 'signed_out', 'This account changed. Please sign in again.');
+        return beginManagerSession(req, res, email, replacement);
+    } finally {
+        checkingPassword = false;
+    }
+}
+
+async function routeManager(req, res, input) {
+    if (req.managerAction === 'login')
+        return routeMotd(await checkManagerPassword(req, res, input, null));
+    const session = requireManager(req);
+    if (req.managerAction === 'logout') {
+        managerSessions.delete(managerSessionId(req));
+        setManagerCookie(req, res, '');
+        return [200, { signedOut: true }];
+    }
+    if (req.managerAction === 'password')
+        return routeMotd(await checkManagerPassword(req, res, input, session));
+    return routeMotd(session, req.method === 'POST' ? input : null);
+}
+
+function invalidMotd(detail) {
+    throw new HttpError(400, 'invalid_motd', detail);
+}
+
+// draw_string.cpp consumes CR as a line break and skips LF. In k_unicode_escape_table, || is a literal pipe.
+function motdPayload(title, body) {
+    return Buffer.from((title + '\n' + body).replace(/\n/g, '\r').replace(/\|/g, '||'));
+}
+
+function motdText(value, field, limit, multiline = false) {
+    if (typeof value !== 'string' || !value.trim())
+        invalidMotd(field + ' is required.');
+    const text = value.trim().replace(/\r\n?/g, '\n');
+    // Both game renderers take one 16-bit character per code point. Private-use characters control UI formatting.
+    if (/[<\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\ud800-\uf8ff]/.test(text) || (!multiline && text.includes('\n')))
+        invalidMotd(field + ' must be plain text without markup, control characters or emoji.');
+    if (Buffer.byteLength(text) > limit)
+        invalidMotd(field + ' exceeds ' + limit + ' UTF-8 bytes.');
+    return text;
+}
+
+// The Service Record uses a 0xf000-byte downloader. Accept only the baseline, 3-channel JPEG size produced by
+// the editor. Walk segment boundaries rather than looking for dimensions inside arbitrary metadata.
+function validMotdImage(data) {
+    if (typeof data !== 'string' || data.length > 81920) return false;
+    const jpg = Buffer.from(data, 'base64');
+    if (jpg.length < 4 || jpg.toString('base64') !== data || jpg.readUInt16BE(0) !== 0xffd8 ||
+        jpg.readUInt16BE(jpg.length - 2) !== 0xffd9) return false;
+    let frame = false, quant = false, huffman = false;
+    for (let pos = 2; pos + 4 <= jpg.length;) {
+        if (jpg[pos++] !== 0xff) return false;
+        const marker = jpg[pos++];
+        const len = jpg.readUInt16BE(pos);
+        if (len < 2 || pos + len >= jpg.length - 2) return false;
+        if (marker === 0xc0) {
+            if (frame || len !== 17 || jpg[pos + 2] !== 8 || jpg.readUInt16BE(pos + 3) !== 190 ||
+                jpg.readUInt16BE(pos + 5) !== 476 || jpg[pos + 7] !== 3) return false;
+            frame = true;
+        } else if (marker === 0xdb) {
+            quant = true;
+        } else if (marker === 0xc4) {
+            huffman = true;
+        } else if (marker === 0xda) {
+            if (!frame || !quant || !huffman || len !== 12 || jpg[pos + 2] !== 3) return false;
+            for (let i = pos + len; i < jpg.length - 2; i++) {
+                if (jpg[i] !== 0xff) continue;
+                const next = jpg[++i];
+                if (next !== 0 && (next < 0xd0 || next > 0xd7)) return false;
+            }
+            return true;
+        } else if (marker !== 0xdd && marker !== 0xfe && (marker < 0xe0 || marker > 0xef)) {
+            return false;
+        }
+        pos += len;
+    }
+    return false;
+}
+
+function makeMotd(input, manager, time) {
+    const title = motdText(input.title, 'Title', 63);
+    const body = motdText(input.body, 'Message', 511, true);
+    if (input.startupPopup !== undefined && typeof input.startupPopup !== 'boolean')
+        invalidMotd('Choose whether to show the message at startup.');
+    if (input.startupPopup && body.split('\n').length > 6)
+        invalidMotd('Use at most six lines for the startup popup. Text wraps automatically.');
+    if (motdPayload(title, body).length > 511)
+        invalidMotd('The title and message together must fit in 511 UTF-8 bytes, including the line break.');
+    const image = input.image ?? null;
+    if (image !== null && !validMotdImage(image))
+        invalidMotd('Use a 476 × 190 baseline JPEG up to 60 KiB.');
+    const scheduled = input.action === 'schedule';
+    const startsAt = scheduled ? input.startsAt : time;
+    const expiresAt = input.expiresAt ?? 0;
+    if (!Number.isSafeInteger(startsAt) || startsAt > 8640000000000000 ||
+        (scheduled && startsAt <= time) || (!scheduled && input.startsAt))
+        invalidMotd('Choose a start time in the future or publish now.');
+    if (!Number.isSafeInteger(expiresAt) || expiresAt > 8640000000000000 || (expiresAt && expiresAt <= startsAt))
+        invalidMotd('Expiry must be after the start time.');
+    let broadcast = null;
+    if (input.broadcast != null) {
+        const { text, hint, minutes } = input.broadcast;
+        if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080)
+            invalidMotd('Use a broadcast duration of 1 to 10080 minutes, or 0 for the life of the MOTD.');
+        const end = minutes ? startsAt + minutes * 60000 : expiresAt;
+        broadcast = { id: 'motd-' + crypto.randomUUID(), title, text: motdText(text, 'Broadcast', 127),
+            ...(hint ? { hint: motdText(hint, 'Hint', 63) } : {}),
+            ...(end ? { expiresAt: expiresAt ? Math.min(end, expiresAt) : end } : {}) };
+    }
+    return { title, body, image, startsAt, expiresAt, startupPopup: input.startupPopup === true, broadcast, manager, updatedAt: time };
+}
+
+// A stale tab must not clear a successor that has since gone live, even if nobody wrote to the file.
+function motdRevision({ current, scheduled }) {
+    return [motd.revision, current?.startsAt, current?.broadcast?.id, scheduled?.startsAt].join('.');
+}
+
+function routeMotd(session, input) {
+    const manager = session.email;
+    const time = now();
+    const state = motdAt(time);
+    if (input) {
+        if (input.revision !== motdRevision(state))
+            throw new HttpError(409, 'conflict', 'The announcement changed. Refresh and review it before saving.');
+        switch (input.action) {
+        case 'publish': state.current = makeMotd(input, manager, time); break;
+        case 'schedule': state.scheduled = makeMotd(input, manager, time); break;
+        case 'clear': state.current = null; break;
+        case 'cancel': state.scheduled = null; break;
+        case 'stop':
+            if (!state.current?.broadcast) invalidMotd('There is no broadcast to stop.');
+            state.current = { ...state.current, broadcast: null };
+            break;
+        default: invalidMotd('Unknown announcement action.');
+        }
+        const next = { ...state, revision: crypto.randomUUID() };
+        fs.writeFileSync(MOTD_FILE + '.tmp', JSON.stringify(next) + '\n', { mode: 0o600 });
+        fs.renameSync(MOTD_FILE + '.tmp', MOTD_FILE);
+        motd = next;
+        log('motd', manager, input.action, next.revision);
+    }
+    return [200, { ...state, revision: motdRevision(state), manager, csrf: session.csrf, serverTime: time,
+        maintenance: !!maintenanceNotice() }];
 }
 
 // What a player is doing, as their game says with each heartbeat ("activity": {"text": "FFA Slayer on Construct",
@@ -693,8 +1055,25 @@ function routePlayers(req, body) {
         sponsor: guest === 0 ? null : sponsorOf(xuid), ip: plainIp(req.clientIp),
         ...(guest === 0 ? playerActivity(body.activity, players.get(xuid)) : {}),
     });
-    const notice = guest === 0 ? activeNotice() : null;
-    return [200, notice ? { notice } : {}];
+    if (guest !== 0) return [200, {}];
+    const time = now();
+    const { current, scheduled } = motdAt(time);
+    const notice = activeNotice(current);
+    const reply = notice ? { notice } : {};
+    // Old clients have a 1 KiB response buffer. Only a new, explicitly capable Halo 3 client gets the larger
+    // reply, once at registration. Send one consistent snapshot of the copy and art, independent of the
+    // Service Record's ten-minute cache. Base64 keeps actual line breaks intact in the game's small JSON reader.
+    if (req.title === TITLE && body.newInstance === true && body.startupMotd === true && current?.startupPopup === true) {
+        const until = Math.min(current.expiresAt || Infinity, scheduled?.startsAt || Infinity);
+        reply.startupMotd = {
+            title: current.title,
+            body64: Buffer.from(current.body).toString('base64'),
+            ...(current.image ? { image: current.image } : {}),
+            ...(current.broadcast ? { broadcastId: current.broadcast.id } : {}),
+            ...(Number.isFinite(until) ? { validForMs: Math.min(until - time, 0x7fffffff) } : {}),
+        };
+    }
+    return [200, reply];
 }
 
 function relayTicket(xuid) {
@@ -2703,6 +3082,8 @@ async function handleApi(req, res, raw) {
         if (!body || typeof body !== 'object')
             body = {};
     }
+    if (req.managerAction)
+        return routeManager(req, res, body);
     const version = +(req.headers['x-halo3-protocol-version'] || PROTOCOL_VERSION);
     req.title = requestTitle(req, p, body);
     const T = `/xlive/v1/titles/${req.title}`;
@@ -2808,8 +3189,28 @@ async function handleApi(req, res, raw) {
 
 const apiHandler = (req, res) => {
     const path0 = String(req.url || '').split('?')[0];
+    req.managerAction = MANAGER_ROUTE.exec(path0)?.[1];
+    if (req.managerAction) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Vary', 'Origin');
+        const origin = req.headers.origin;
+        if ((origin && !MOTD_ORIGINS.has(origin)) || (!origin && req.method !== 'GET')) {
+            res.writeHead(403).end();
+            return;
+        }
+        if (origin) {
+            res.setHeader('Access-Control-Allow-Origin', origin);
+            res.setHeader('Access-Control-Allow-Credentials', 'true');
+        }
+        if (req.method === 'OPTIONS') {
+            res.writeHead(204, { 'Access-Control-Allow-Methods': req.managerAction === 'motd' ? 'GET, POST' : 'POST',
+                'Access-Control-Allow-Headers': 'Content-Type, X-MOTD-CSRF' }).end();
+            return;
+        }
+    }
     const isBotRecording = req.method === 'POST' && path0 === '/xlive/v1/bots/recordings';
-    const maxBytes = isBotRecording ? BOT_RECORDING_MAX_BYTES : 65536;
+    const maxBytes = isBotRecording ? BOT_RECORDING_MAX_BYTES : req.managerAction === 'motd' ? 88 * 1024 :
+        req.managerAction ? 4096 : 65536;
     const chunks = [];
     let size = 0;
     let tooLarge = false;
@@ -2817,7 +3218,7 @@ const apiHandler = (req, res) => {
         size += c.length;
         if (size > maxBytes) {
             tooLarge = true;
-            if (!isBotRecording || size > maxBytes * 2)
+            if ((!isBotRecording && !req.managerAction) || size > maxBytes * 2)
                 req.destroy();
         } else if (!tooLarge) {
             chunks.push(c);
@@ -2827,6 +3228,12 @@ const apiHandler = (req, res) => {
         req.clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
         let status, body;
         try {
+            if (req.managerAction) {
+                if (req.method !== 'POST' && !(req.method === 'GET' && req.managerAction === 'motd'))
+                    throw new HttpError(405, 'method_not_allowed', 'Unsupported admin request.');
+                if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || ''))
+                    throw new HttpError(415, 'invalid', 'Send JSON.');
+            }
             if (tooLarge)
                 throw new HttpError(413, 'payload_too_large', 'Request body exceeds limit.');
             if (isBotRecording)
@@ -3549,10 +3956,9 @@ function patchHopperFile(buf, targetDelta, nowMs = Date.now()) {
     return { data: out, changed: true, widened, rolled, nextChangeMs, ids };
 }
 
-// When matchmaking_hopper_011.bin is patched in memory, remove its entry from manifest_001.bin ('onfm' v1) so clients
-// do not reject the patched file against the old salted SHA-1 hash; untracked files are still cached normally (the
-// game fetches the playlist file again every 10 minutes, s_hopper_http_url).
-function stripManifestEntry(buf, suffix) {
+// The on-disk hashes in manifest_001.bin ('onfm' v1) are stale for dynamic files. The game still caches untracked
+// files for their normal lifetime, including the 10 minutes requested by the Service Record.
+function stripManifestEntries(buf, suffixes) {
     const loc = blfLocateChunk(buf, 'onfm', 1);
     if (!loc || loc.eofAuth !== 0)
         return buf;
@@ -3562,14 +3968,13 @@ function stripManifestEntry(buf, suffix) {
     const count = loc.le ? buf.readInt32LE(loc.payloadStart) : buf.readInt32BE(loc.payloadStart);
     if (count <= 0 || count > 512 || 4 + count * 100 > payloadLen)
         return buf;
-    const lowerSuffix = suffix.toLowerCase();
     const kept = [];
     for (let i = 0; i < count; i++) {
         const start = loc.payloadStart + 4 + i * 100;
         const raw = buf.subarray(start, start + 80);
         const nul = raw.indexOf(0);
         const p = raw.subarray(0, nul >= 0 ? nul : 80).toString('latin1').toLowerCase();
-        if (!p.endsWith(lowerSuffix))
+        if (!suffixes.some((suffix) => p.endsWith(suffix)))
             kept.push(buf.subarray(start, start + 100));
     }
     if (kept.length === count)
@@ -3582,6 +3987,33 @@ function stripManifestEntry(buf, suffix) {
     for (let i = 0; i < kept.length; i++)
         kept[i].copy(out, loc.payloadStart + 4 + i * 100);
     out.fill(0, loc.payloadStart + 4 + kept.length * 100, loc.payloadStart + 4 + count * 100);
+    return out;
+}
+
+// Single-chunk, unauthenticated, big-endian BLF. Payload begins at byte 60. _eof records its own offset.
+function titleStorageBlf(type, major, payloadLength) {
+    const end = 60 + payloadLength;
+    const out = Buffer.alloc(end + 17);
+    function header(at, tag, size, version, minor) {
+        out.write(tag, at, 'ascii');
+        out.writeUInt32BE(size, at + 4);
+        out.writeUInt16BE(version, at + 8);
+        out.writeUInt16BE(minor, at + 10);
+    }
+    header(0, '_blf', 48, 1, 2);
+    out.writeUInt16BE(0xfffe, 12);
+    header(48, type, 12 + payloadLength, major, 1);
+    header(end, '_eof', 17, 1, 1);
+    out.writeUInt32BE(end, end + 12);
+    return out;
+}
+
+// c_gui_start_menu_hq_service_record reads a byte count followed by UTF-8 and supplies the terminating NUL.
+function serviceRecordMotd(message) {
+    const text = motdPayload(message.title, message.body);
+    const out = titleStorageBlf('motd', 1, 4 + text.length);
+    out.writeUInt32BE(text.length, 60);
+    text.copy(out, 64);
     return out;
 }
 
@@ -3631,6 +4063,12 @@ function liveHopperStatistics(root) {
 function storageFile(rel, root = STORAGE_DIR) {
     if (rel.toLowerCase() === 'dynamic_hopper_statistics.bin')
         return liveHopperStatistics(root);
+    // Check before the static cache, including cached 404s. No active override restores each locale's own files.
+    if (/^[a-z]{2,3}\/(?:blue_)?motd(?:\.bin|_image\.jpg)$/i.test(rel)) {
+        const { current } = motdAt(now());
+        if (current && rel.toLowerCase().endsWith('.bin')) return serviceRecordMotd(current);
+        if (current?.image) return Buffer.from(current.image, 'base64');
+    }
     const key = root + '|' + rel;
     if (storageCache.has(key) && !(storageExpiry.get(key) <= Date.now()))
         return storageCache.get(key);
@@ -3657,10 +4095,11 @@ function storageFile(rel, root = STORAGE_DIR) {
             else
                 storageExpiry.delete(key);
         } else if (lowerRel === 'manifest_001.bin') {
-            data = stripManifestEntry(data, 'dynamic_hopper_statistics.bin');
+            const dynamic = ['dynamic_hopper_statistics.bin', '/motd.bin', '/motd_image.jpg', '/blue_motd.bin', '/blue_motd_image.jpg'];
             storageFile('matchmaking_hopper_011.bin', root);
             if (hopperFilePatched.get(root))
-                data = stripManifestEntry(data, 'matchmaking_hopper_011.bin');
+                dynamic.push('matchmaking_hopper_011.bin');
+            data = stripManifestEntries(data, dynamic);
         }
     }
     storageCache.set(key, data);
