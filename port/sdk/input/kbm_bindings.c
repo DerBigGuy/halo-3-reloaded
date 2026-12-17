@@ -227,9 +227,16 @@ unsigned short port_kbm_action_controller_button(int action)
     return valid_action(action) ? k_meaning[action].controller_button : 0;
 }
 
+// port_kbm_build_layout resolves this pair for the current seat.
+static int shared_pair(int a, int b)
+{
+    return (a == PORT_KBM_ZOOM && b == PORT_KBM_VEHICLE_BOOST) || (a == PORT_KBM_VEHICLE_BOOST && b == PORT_KBM_ZOOM);
+}
+
 int port_kbm_compatible(int a, int b)
 {
-    return valid_action(a) && valid_action(b) && a != b && (k_meaning[a].contexts & k_meaning[b].contexts) == 0;
+    return valid_action(a) && valid_action(b) && a != b &&
+           ((k_meaning[a].contexts & k_meaning[b].contexts) == 0 || shared_pair(a, b));
 }
 
 // ---- a set of bindings ----

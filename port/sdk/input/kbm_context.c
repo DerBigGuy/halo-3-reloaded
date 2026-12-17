@@ -255,13 +255,26 @@ void port_kbm_build_layout(enum e_kbm_context context, unsigned weapon_context, 
             || (context == k_kbm_scoreboard && a == PORT_KBM_SCOREBOARD);
         if (!inherit || !(port_kbm_action_contexts(a) & weapon_context))
             continue;
+        // Zoom and Vehicle Boost on one input: only the one this context wants presses it
+        // Resolve only shared inputs. A driver's seat gets Boost, a passenger holding a weapon gets Zoom.
+        int preferred = -1;
+        if (a == PORT_KBM_ZOOM && weapon_context == PORT_KBM_CONTEXT_SEAT)
+            preferred = PORT_KBM_VEHICLE_BOOST;
+        else if (a == PORT_KBM_VEHICLE_BOOST && weapon_context == PORT_KBM_CONTEXT_SEAT_ARMED)
+            preferred = PORT_KBM_ZOOM;
         for (int i = 0; i < PORT_KBM_BINDS; ++i) {
             int code = bindings->codes[a][i];
-            if (code == PORT_KBM_WHEEL) {
-                bind_code(&layout[PORT_KBM_WHEEL_UP], a);
-                bind_code(&layout[PORT_KBM_WHEEL_DOWN], a);
-            } else if (code > 0 && code < PORT_KBM_CODE_COUNT)
-                bind_code(&layout[code], a);
+            if (code <= PORT_KBM_NONE || code >= PORT_KBM_CODE_COUNT)
+                continue;
+            // A whole-wheel binding can overlap just one direction of the other action.
+            int first = code == PORT_KBM_WHEEL ? PORT_KBM_WHEEL_UP : code;
+            int last = code == PORT_KBM_WHEEL ? PORT_KBM_WHEEL_DOWN : code;
+            for (int input = first; input <= last; ++input) {
+                if (preferred >= 0 && (port_kbm_codes_overlap(input, bindings->codes[preferred][0]) ||
+                                       port_kbm_codes_overlap(input, bindings->codes[preferred][1])))
+                    continue;
+                bind_code(&layout[input], a);
+            }
         }
     }
     for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i) {

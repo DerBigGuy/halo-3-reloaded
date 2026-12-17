@@ -43,6 +43,11 @@ jobs:
           clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\display_settings.exe
+      - name: Check shared Zoom and Vehicle Boost inputs
+        run: |
+          clang -Wall -Wextra -Werror port/tools/tests/kbm_shared.c port/sdk/input/kbm_bindings.c port/sdk/input/kbm_context.c -o kbm_shared.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\kbm_shared.exe
       - name: Check direct map loading and offline replacements
         run: python -B port/tools/tests/map_sources.py
       - name: Check virtual keyboard shutdown
