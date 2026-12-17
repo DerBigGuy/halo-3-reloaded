@@ -952,6 +952,49 @@ static __forceinline void animation_compute_orientations_clear_flags(s_node_flag
 }
 
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "animations/animation_codec_bounds.h"
+extern "C" void __cdecl port_write_error(const char *text);
+
+static bool animation_pose_data_valid(long graph_index, c_animation_id id, const c_model_animation *animation,
+    const c_animation_data &data)
+{
+    const c_animation_data_sizes &sizes = *data.m_sizes;
+    const unsigned fixed = (unsigned)sizes.m_default_data_size;
+    const unsigned compressed = (unsigned)sizes.m_compressed_data_size;
+    const unsigned char *flags = data.m_data + fixed + compressed;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!i && animation->animation_type != 0) continue;
+        animation_codec_bounds::section section = {
+            data.m_data + (i ? fixed : 0), i ? compressed : fixed, false
+        };
+        animation_codec_bounds::failure error;
+        if (section.validate_pose(data.m_frame_count, data.m_node_count,
+                flags + (i ? sizes.m_static_node_flags_data_size : 0),
+                i ? sizes.m_animated_node_flags_data_size : sizes.m_static_node_flags_data_size, error))
+            continue;
+
+        // Never repair shared page bytes from a pose reader. Leave the input
+        // pose intact and report whether disc order explains the rejected data.
+        static unsigned reports;
+        if (__atomic_load_n(&reports, __ATOMIC_RELAXED) < 8 && __atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 8) {
+            section.big_endian = true;
+            animation_codec_bounds::failure other;
+            char message[256];
+            csnzprintf(message, sizeof(message),
+                "animation:reject:pose graph=%08x animation=%d group=%d member=%d frames=%d section=%s codec=%u bytes=%u field=%s value=%08x disc_layout=%d\n",
+                (unsigned)graph_index, (int)id.m_animation_index, (int)animation->resource_group,
+                (int)animation->resource_group_member, (int)data.m_frame_count, i ? "animated" : "static",
+                (unsigned)section.data[0], section.bytes, error.field, error.value,
+                (int)section.validate(data.m_frame_count, other));
+            port_write_error(message);
+        }
+        return false;
+    }
+    return true;
+}
+#endif
+
 extern "C" void animation_compute_node_orientations(long graph_index, c_animation_id animation_id, long node_count, real frame,
  real weight, const flags256 *node_flags, real_orientation *orientations, c_flags<e_anim_computation_flags,
      unsigned long, 1> computation_flags, bool blend,
@@ -961,6 +1004,9 @@ extern "C" void animation_compute_node_orientations(long graph_index, c_animatio
   return;
  const c_model_animation_graph *definition = (const c_model_animation_graph
      *)global_tag_instances[datum_index_to_absolute_index(graph_index)].definition;
+#if !defined(_XBOX) || defined(__clang__)
+ if (!definition) return;
+#endif
  const c_model_animation *animation = definition->get_animation(animation_id);
  if (!definition || !animation)
   return;
@@ -971,6 +1017,9 @@ extern "C" void animation_compute_node_orientations(long graph_index, c_animatio
  data.m_movement_data_type = 0;
  if (!definition->get_animation_data(animation_id, &data))
   return;
+#if !defined(_XBOX) || defined(__clang__)
+ if (!animation_pose_data_valid(graph_index, animation_id, animation, data)) return;
+#endif
  int workspace_index = get_current_thread_index();
  s_compute_node_orientations_workspace *workspace = &g_compute_node_orientations_workspaces[0];
  if (workspace_index == 2)

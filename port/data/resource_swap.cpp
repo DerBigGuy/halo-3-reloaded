@@ -3,6 +3,7 @@
 #include "cache_swap_internal.h"
 #include "data_crt.h"
 #include "geometry_swap.h"
+#include "../../include/animations/animation_codec_bounds.h"
 
 #ifndef PORT_DATA_HAVE_LIBC_HEADERS
 extern "C" void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
@@ -171,6 +172,7 @@ struct s_resource_walk {
     uint32_t resource_index;
     uint32_t depth;
     s_port_resource_swap_stats *stats;
+    bool animation_failed;
 };
 
 inline int test_and_mark(uint8_t *bitmap, uint32_t bit)
@@ -355,8 +357,11 @@ void convert_paged_data(s_resource_walk *w, const uint8_t *owner, uint32_t owner
         }
     } else if (owner_idx == g_known.animation_member) {
         const uint32_t errors = stats ? stats->bounds_errors + stats->layout_errors : 0;
-        if (!port_resource_swap_animation_data(owner, data, size, w->from_be, stats) && stats && errors == 0)
-            stats->first_error_resource = w->resource_index; // the member recorded the error without it
+        if (!port_resource_swap_animation_data(owner, data, size, w->from_be, stats)) {
+            w->animation_failed = true;
+            if (stats && errors == 0)
+                stats->first_error_resource = w->resource_index; // the member recorded the error without it
+        }
     } else if (stats) {
         stats->opaque_data++;
         stats->opaque_bytes += size;
@@ -368,7 +373,8 @@ void walk_control_struct(s_resource_walk *w, const uint8_t *base, uint32_t struc
 void walk_control_array(s_resource_walk *w, const uint8_t *base, uint32_t struct_idx, uint32_t count)
 {
     const s_tag_swap_struct &s = w->t->structs[struct_idx];
-    for (uint32_t i = 0; i < count; i++) walk_control_struct(w, base + (size_t)i * s.size, struct_idx);
+    for (uint32_t i = 0; i < count && !w->animation_failed; i++)
+        walk_control_struct(w, base + (size_t)i * s.size, struct_idx);
 }
 
 void walk_control_struct(s_resource_walk *w, const uint8_t *base, uint32_t struct_idx)
@@ -398,8 +404,13 @@ void walk_control_struct(s_resource_walk *w, const uint8_t *base, uint32_t struc
                 if (target == k_target_paged) {
                     if (uint8_t *data = claim_paged(w, which, offset))
                         convert_paged_data(w, base, struct_idx, op.arg, data, (uint32_t)size);
+                } else if (target == k_target_error && struct_idx == g_known.animation_member) {
+                    w->animation_failed = true;
                 }
                 // control data (type 1) was converted with the tag section
+            } else if (size < 0 && struct_idx == g_known.animation_member) {
+                record_error(w->stats, w->resource_index, k_port_resource_swap_error_bounds, (uint32_t)size);
+                w->animation_failed = true;
             }
             p += 20;
             break;
@@ -414,6 +425,8 @@ void walk_control_struct(s_resource_walk *w, const uint8_t *base, uint32_t struc
                 if (target == k_target_control) {
                     if (!test_and_mark(w->control_walked, offset))
                         walk_control_array(w, w->control + offset, op.arg, (uint32_t)count);
+                } else if (target == k_target_error && op.arg == g_known.animation_member) {
+                    w->animation_failed = true;
                 } else if (target == k_target_paged) {
                     if (uint8_t *data = claim_paged(w, which, offset)) {
                         swap_flat_array(w, data, op.arg, (uint32_t)count, 0);
@@ -425,6 +438,7 @@ void walk_control_struct(s_resource_walk *w, const uint8_t *base, uint32_t struc
                 }
             } else if (count < 0) {
                 record_error(w->stats, w->resource_index, k_port_resource_swap_error_bounds, (uint32_t)count);
+                if (op.arg == g_known.animation_member) w->animation_failed = true;
             }
             p += 12;
             break;
@@ -470,6 +484,13 @@ const uint8_t *zone_resource(const s_port_resource_zone_view *view, uint32_t ind
     return view_at(view, load_u32(view->zone + 0x5c) + index * 0x40u, 0x40);
 }
 
+const uint8_t *resource_type_id(const s_port_resource_zone_view *view, const uint8_t *entry)
+{
+    const uint32_t type = entry[0x12];
+    return type < load_u32(view->zone + 0x04)
+        ? view_at(view, load_u32(view->zone + 0x08) + type * 0x1cu, 0x1c) : nullptr;
+}
+
 int swap_resource(const s_port_resource_zone_view *view, uint32_t resource_index, const s_paged_buffer paged[2],
                   int from_be, s_port_resource_swap_stats *stats)
 {
@@ -484,9 +505,7 @@ int swap_resource(const s_port_resource_zone_view *view, uint32_t resource_index
     if (type_index < 0 || data_size <= 0) return 1; // no control data (sound): its pages are plain data
     const uint32_t before = stats ? stats->bounds_errors + stats->layout_errors : 0;
 
-    const uint8_t *type = (uint32_t)type_index < load_u32(view->zone + 0x04)
-                              ? view_at(view, load_u32(view->zone + 0x08) + (uint32_t)type_index * 0x1cu, 0x1c)
-                              : NULL;
+    const uint8_t *type = resource_type_id(view, entry);
     const s_tag_resource_swap_type *swap_type = type ? find_resource_type(type) : NULL;
     if (!swap_type) {
         record_error(stats, resource_index, k_port_resource_swap_error_unknown_type, type ? load_u32(type) : 0);
@@ -533,12 +552,13 @@ int swap_resource(const s_port_resource_zone_view *view, uint32_t resource_index
     w.resource_index = resource_index;
     w.depth = 0;
     w.stats = stats;
+    w.animation_failed = false;
     walk_control_struct(&w, w.control + (root & 0x1fffffffu), swap_type->struct_idx);
     if (stats) stats->resources++;
 
     free(fixups);
     free(control_walked);
-    return !stats || stats->bounds_errors + stats->layout_errors == before;
+    return !w.animation_failed && (!stats || stats->bounds_errors + stats->layout_errors == before);
 }
 
 // ---- the page -> resource index for port_resource_swap_page ----
@@ -654,124 +674,13 @@ const s_page_index *page_index_for_view(const s_port_resource_zone_view *view)
 
 namespace {
 
-struct s_animation_section {
-    uint8_t *data;
-    uint32_t size;
-    int from_be;
-    s_port_resource_swap_stats *stats;
-    int ok;
-};
-
-// Converts `count` units of `unit` bytes at section offset `offset`.
-void section_swap(s_animation_section *s, uint32_t offset, uint64_t count, uint32_t unit)
+void convert_codec(uint8_t *data, const animation_codec_bounds::conversion &plan)
 {
-    const uint64_t bytes = count * unit;
-    if ((uint64_t)offset + bytes > s->size) {
-        record_error(s->stats, 0xffffffffu, k_port_resource_swap_error_bounds, offset);
-        s->ok = 0;
-        return;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const auto &span = plan.spans[i];
+        if (span.unit == 2) swap16_n(data + span.offset, span.bytes / 2);
+        if (span.unit == 4) swap32_n(data + span.offset, span.bytes / 4);
     }
-    if (unit == 2) swap16_n(s->data + offset, (uint32_t)count);
-    else if (unit == 4) swap32_n(s->data + offset, (uint32_t)count);
-}
-
-// Reads the 32-bit header word at `offset` of a section being converted (its words are converted in one pass).
-uint32_t section_word(const s_animation_section *s, uint32_t offset)
-{
-    const uint32_t value = load_u32(s->data + offset);
-    return s->from_be ? bswap32(value) : value;
-}
-
-// The largest first + count of a keyframe channel table (count in bits 0..11, first key in bits 12..31), read before
-// the table is converted. Zero (and an error) if the table is out of bounds.
-uint32_t keyframe_total(s_animation_section *s, uint32_t offset, uint32_t channels)
-{
-    if ((uint64_t)offset + (uint64_t)channels * 4u > s->size) {
-        record_error(s->stats, 0xffffffffu, k_port_resource_swap_error_bounds, offset);
-        s->ok = 0;
-        return 0;
-    }
-    uint32_t total = 0;
-    for (uint32_t c = 0; c < channels; c++) {
-        const uint32_t info = section_word(s, offset + c * 4u);
-        const uint32_t end = (info >> 12) + (info & 0xfffu);
-        if (end > total) total = end;
-    }
-    return total;
-}
-
-/*
- * One codec section (tu/blamlibxbox/animation_codecs.cpp, animation_codec_types.h). The 12-byte
- * s_animation_codec_header (codec type, rotation / translation / scale node counts: bytes; error percentage and
- * playback rate: floats) is followed by:
- *   1 uncompressed static, 2 uncompressed animated, 3 8-byte quantized rotations, 8 blend screen
- *     (s_fullframe_codec_header / s_static_codec_header): translation offset, scale offset, rotation / translation /
- *     scale strides; rotations from +0x20: four 16-bit components per key (1, 3) or a float quaternion (2, 8);
- *     translations three floats, scales one float. Static data holds one key per node, the others frame_count.
- *   4..7 byte / word keyframes, plain and reverse (s_keyframe_codec_header): eight offsets, 4 bytes of padding, the
- *     rotation channel table from +0x30 and the translation and scale tables at their offsets (one word per node:
- *     key count | first key << 12); key times of 8 bits (4, 6) or 16 (5, 7); rotation keys of four 16-bit
- *     components, translation keys of three floats, scale keys one float.
- */
-void swap_codec(s_animation_section *s)
-{
-    if (s->size < 12) {
-        record_error(s->stats, 0xffffffffu, k_port_resource_swap_error_codec, s->size);
-        s->ok = 0;
-        return;
-    }
-    const uint32_t codec = s->data[0];
-    const uint32_t rotations = s->data[1], translations = s->data[2], scales = s->data[3];
-    swap32_n(s->data + 4, 2); // error percentage, playback rate
-    switch (codec) {
-    case 1: case 2: case 3: case 8: {
-        if (s->size < 0x20) break;
-        const uint32_t translation_offset = section_word(s, 0x0c), scale_offset = section_word(s, 0x10);
-        uint32_t rotation_stride = section_word(s, 0x14), translation_stride = section_word(s, 0x18),
-                 scale_stride = section_word(s, 0x1c);
-        swap32_n(s->data + 0x0c, 5);
-        const uint32_t rotation_size = codec == 1 || codec == 3 ? 8u : 16u;
-        if (codec == 1) { // one key per node: the strides are unused
-            rotation_stride = rotation_size;
-            translation_stride = 12;
-            scale_stride = 4;
-        }
-        if (rotation_size == 8) section_swap(s, 0x20, (uint64_t)rotations * rotation_stride / 2u, 2);
-        else section_swap(s, 0x20, (uint64_t)rotations * rotation_stride / 4u, 4);
-        section_swap(s, translation_offset, (uint64_t)translations * translation_stride / 4u, 4);
-        section_swap(s, scale_offset, (uint64_t)scales * scale_stride / 4u, 4);
-        if (s->stats) s->stats->animation_codecs++;
-        return;
-    }
-    case 4: case 5: case 6: case 7: {
-        if (s->size < 0x30 + rotations * 4u) break;
-        uint32_t offsets[8];
-        for (uint32_t i = 0; i < 8; i++) offsets[i] = section_word(s, 0x0c + i * 4u);
-        swap32_n(s->data + 0x0c, 8); // the offsets; +0x2c is padding
-        // offsets: translation channels, scale channels, rotation / translation / scale times, rotation /
-        // translation / scale values
-        const uint32_t rotation_keys = keyframe_total(s, 0x30, rotations);
-        const uint32_t translation_keys = keyframe_total(s, offsets[0], translations);
-        const uint32_t scale_keys = keyframe_total(s, offsets[1], scales);
-        if (!s->ok) return;
-        section_swap(s, 0x30, rotations, 4);
-        section_swap(s, offsets[0], translations, 4);
-        section_swap(s, offsets[1], scales, 4);
-        const uint32_t time_size = codec == 4 || codec == 6 ? 1u : 2u;
-        section_swap(s, offsets[2], rotation_keys, time_size);
-        section_swap(s, offsets[3], translation_keys, time_size);
-        section_swap(s, offsets[4], scale_keys, time_size);
-        section_swap(s, offsets[5], (uint64_t)rotation_keys * 4u, 2);
-        section_swap(s, offsets[6], (uint64_t)translation_keys * 3u, 4);
-        section_swap(s, offsets[7], scale_keys, 4);
-        if (s->stats) s->stats->animation_codecs++;
-        return;
-    }
-    default:
-        break;
-    }
-    record_error(s->stats, 0xffffffffu, k_port_resource_swap_error_codec, codec | s->size << 8);
-    s->ok = 0;
 }
 
 } // namespace
@@ -795,23 +704,29 @@ extern "C" int port_resource_swap_animation_data(const void *member_, void *data
         record_error(stats, 0xffffffffu, k_port_resource_swap_error_animation_sizes, (uint32_t)total);
         return 0;
     }
-    int ok = 1;
-    // c_animation_data_sizes order: default (static) codec data, compressed (animated) codec data, static node
-    // flags, animated node flags, movement data, pill offset data
-    uint32_t offset = 0;
-    const uint32_t codec_sizes[2] = { default_size, compressed };
-    for (uint32_t c = 0; c < 2; c++) {
-        if (codec_sizes[c]) {
-            s_animation_section section = { data + offset, codec_sizes[c], from_be, stats, 1 };
-            swap_codec(&section);
-            ok &= section.ok;
+    // A duplicate conversion can otherwise change a valid static header before a
+    // bad animated stride is noticed, or leave the flags in a different order.
+    const unsigned frames = load_u16(member + 8);
+    const animation_codec_bounds::section sections[] = {
+        {data, default_size, from_be != 0}, {data + default_size, compressed, from_be != 0}
+    };
+    animation_codec_bounds::conversion plans[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        animation_codec_bounds::failure error;
+        if (!sections[i].validate(frames, error, &plans[i])) {
+            const bool codec_error = sections[i].bytes < 12 || !sections[i].data[0] || sections[i].data[0] > 8;
+            record_error(stats, 0xffffffffu, codec_error ? k_port_resource_swap_error_codec :
+                         k_port_resource_swap_error_bounds, error.value);
+            return 0;
         }
-        offset += codec_sizes[c];
     }
+    convert_codec(data, plans[0]);
+    convert_codec(data + default_size, plans[1]);
+    if (stats) stats->animation_codecs += (default_size != 0) + (compressed != 0);
     // node flags (32-bit words, three components), movement data (floats per frame: dx dy [dz] [dyaw]), pill offsets
     // (a real_point3d per frame): all 32-bit
-    swap32_n(data + offset, (static_flags + animated_flags + movement + pill) / 4u);
-    return ok;
+    swap32_n(data + default_size + compressed, (static_flags + animated_flags + movement + pill) / 4u);
+    return 1;
 }
 
 extern "C" int PORT_MS_ABI port_resource_zone_view_init(const void *swapped_header, const void *tag_buffer,
@@ -891,8 +806,8 @@ extern "C" int port_resource_swap_paged_data(const s_port_resource_zone_view *vi
     return result;
 }
 
-extern "C" int PORT_MS_ABI port_resource_swap_page(const s_port_resource_zone_view *view, uint32_t page_index, void *page_data,
-                                       uint32_t page_size, int from_be, s_port_resource_swap_stats *stats)
+static int swap_page(const s_port_resource_zone_view *view, uint32_t page_index, void *page_data,
+                     uint32_t page_size, int from_be, s_port_resource_swap_stats *stats, unsigned *failed_animation_resource)
 {
     g_pages_swapped = 1;
     const s_page_index *index = page_index_for_view(view);
@@ -912,36 +827,61 @@ extern "C" int PORT_MS_ABI port_resource_swap_page(const s_port_resource_zone_vi
     for (uint32_t i = lo; i < index->count && index->entries[i].page == page_index;) {
         const uint32_t resource = index->entries[i].resource;
         s_paged_buffer paged[2] = { { NULL, 0, visited, 0 }, { NULL, 0, visited, 0 } };
-        const uint8_t *segment = resource_segment(view, zone_resource(view, resource));
+        const uint8_t *entry = zone_resource(view, resource);
+        const uint8_t *segment = entry ? resource_segment(view, entry) : nullptr;
+        bool valid_segment = segment != nullptr;
         for (; i < index->count && index->entries[i].page == page_index &&
                index->entries[i].resource == resource;
              i++) {
             const uint32_t which = index->entries[i].which;
-            const int32_t offset = (int32_t)load_u32(segment + 4u + which * 4u);
+            const int32_t offset = segment ? (int32_t)load_u32(segment + 4u + which * 4u) : -1;
             if (offset < 0 || (uint32_t)offset > page_size) {
                 record_error(stats, resource, k_port_resource_swap_error_bounds, (uint32_t)offset);
-                ok = 0;
+                valid_segment = false;
                 continue;
             }
             paged[which].data = page + offset;
             paged[which].size = page_size - (uint32_t)offset;
             paged[which].visited_origin = (uint32_t)offset;
         }
-        ok &= swap_resource(view, resource, paged, from_be, stats);
+        if (!valid_segment || !swap_resource(view, resource, paged, from_be, stats)) {
+            ok = 0;
+            // A bad segment, control block or fixup can prevent the walk from
+            // ever reaching the member. Reject those failures at the same boundary.
+            const uint8_t *type = entry ? resource_type_id(view, entry) : nullptr;
+            const auto *kind = type ? find_resource_type(type) : nullptr;
+            if (failed_animation_resource && kind && kind == find_type_by_name("model_animation_tag_resource")) {
+                *failed_animation_resource = resource;
+                break;
+            }
+        }
     }
     free(visited);
     // what a later map's page table takes over need not be converted again (port_resource_page_is_host_order)
-    if (from_be) port_resource_page_mark_host_order(page_data, page_size);
+    if (from_be && ok) port_resource_page_mark_host_order(page_data, page_size);
     return ok;
+}
+
+extern "C" int PORT_MS_ABI port_resource_swap_page(const s_port_resource_zone_view *view, uint32_t page_index, void *page_data,
+                                       uint32_t page_size, int from_be, s_port_resource_swap_stats *stats)
+{
+    return swap_page(view, page_index, page_data, page_size, from_be, stats, nullptr);
+}
+
+extern "C" int PORT_MS_ABI port_cache_convert_page_checked(const void *header, const void *tags, unsigned index,
+    void *data, unsigned bytes, enum port_page_order direction, unsigned *failed_animation_resource)
+{
+    if (failed_animation_resource) *failed_animation_resource = 0xffffffffu;
+    s_port_resource_zone_view view;
+    if (!port_resource_zone_view_init(header, tags, &view))
+        return 0;
+    return swap_page(&view, index, data, bytes, direction == port_page_to_host, nullptr, failed_animation_resource);
 }
 
 extern "C" int PORT_MS_ABI port_cache_convert_page(const void *header, const void *tags, unsigned index,
     void *data, unsigned bytes, enum port_page_order direction)
 {
-    s_port_resource_zone_view view;
-    if (!port_resource_zone_view_init(header, tags, &view))
-        return 0;
-    return port_resource_swap_page(&view, index, data, bytes, direction == port_page_to_host, nullptr);
+    return port_cache_convert_page_checked(header, tags, index, data, bytes, direction, nullptr);
 }
 
 extern "C" int PORT_MS_ABI port_resource_paged_data_is_host_order(void)
@@ -1016,8 +956,23 @@ bool host_order_insert(uint64_t *slots, uint32_t capacity, uint64_t hash)
 
 } // namespace
 
+static int g_trace_pages;
+
+extern "C" int PORT_MS_ABI port_resource_trace_enabled(void)
+{
+    return __atomic_load_n(&g_trace_pages, __ATOMIC_RELAXED);
+}
+
 extern "C" void PORT_MS_ABI port_resource_begin_map(void)
 {
+#if defined(_MSC_VER) && defined(PORT_DATA_HAVE_LIBC_HEADERS)
+    char value[2];
+    size_t length;
+    const char *trace = getenv_s(&length, value, sizeof(value), "HALO3_TRACE_PAGES") == 0 && length == 2 ? value : nullptr;
+#else
+    const char *trace = getenv("HALO3_TRACE_PAGES");
+#endif
+    __atomic_store_n(&g_trace_pages, trace && trace[0] == '1' && !trace[1], __ATOMIC_RELAXED);
     host_order_lock();
     uint64_t *expired = g_relocating_pages.slots;
     g_relocating_pages = g_host_order_pages;

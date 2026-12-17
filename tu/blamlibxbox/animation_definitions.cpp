@@ -151,6 +151,13 @@ static __forceinline const s_animation_resource_data *animation_resource_get(lon
     s_geometry_storage_member *member = &g_geometry_globals.manager->m_resource_cache.m_geometry_storage;
     s_geometry_second_base *base = member;
     const c_tag_resource_cache_file_access_cache *cache = base->m_per_thread_access_cache[get_current_thread_index()];
+#if !defined(_XBOX) || defined(__clang__)
+    // A rejected page can be awaiting a fresh read when the pose is requested.
+    const long index = datum_index_to_absolute_index(handle);
+    if (handle == -1 || !cache || index < 0 || index >= cache->m_resource_values.count() ||
+        index >= cache->m_resource_handles.count() || cache->m_resource_handles[index] == -1)
+        return 0;
+#endif
     return static_cast<const s_animation_resource_data *>(cache->m_resource_values[datum_index_to_absolute_index(handle)]);
 }
 
@@ -335,6 +342,16 @@ bool c_model_animation_graph::get_local_animation_data(const c_model_animation *
     bool result = false;
     const c_model_animation_tag_resource_member *member = get_local_resource_group_member(animation->resource_group, animation->resource_group_member);
     if (member && member->animation_data.address) {
+#if !defined(_XBOX) || defined(__clang__)
+        // Check the actual member extent before forming section or flag pointers.
+        const c_animation_data_sizes &s = member->data_sizes;
+        if (s.m_default_data_size < 0 || s.m_compressed_data_size < 0 || s.m_static_node_flags_data_size < 0 ||
+            s.m_animated_node_flags_data_size < 0 || s.m_movement_data_size < 0 || s.m_pill_offset_data_size < 0 ||
+            s.m_uncompressed_data_size != 0 ||
+            (long long)s.m_default_data_size + s.m_compressed_data_size + s.m_static_node_flags_data_size +
+                s.m_animated_node_flags_data_size + s.m_movement_data_size + s.m_pill_offset_data_size > member->animation_data.size)
+            return false;
+#endif
         out_data->setup((const unsigned char *)member->animation_data.address, animation->node_count,
             (signed char)animation->movement_type, (short)animation->frame_count,
             member ? &member->data_sizes : 0);
@@ -477,6 +494,9 @@ __forceinline const c_model_animation_tag_resource_member *c_model_animation_gra
     const c_model_animation *animation = 0;
     const c_model_animation_graph *graph = 0;
     get_graph_and_animation(reference, &graph, &animation);
+#if !defined(_XBOX) || defined(__clang__)
+    if (!graph || !animation) return 0;
+#endif
     return graph->get_local_resource_group_member(animation->resource_group, animation->resource_group_member);
 }
 
@@ -535,6 +555,9 @@ c_animation_id *animation_definitions_find_random_variation(
 bool c_model_animation_graph::animation_contains_movement_data(c_animation_id reference) const
 {
     const c_model_animation_tag_resource_member *resource_member = get_resource_group_member(reference);
+#if !defined(_XBOX) || defined(__clang__)
+    if (!resource_member) return false;
+#endif
     return resource_member->data_sizes.contains_movement_data();
 }
 
@@ -808,10 +831,16 @@ c_animation_id c_model_animation_graph::find_animation(long name) const
 // 0x2fcb30
 const c_model_animation_tag_resource_member *c_model_animation_graph::get_local_resource_group_member(long group_index, long member_index) const
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (group_index < 0 || group_index >= m_resource_groups.count || !m_resource_groups.address) return 0;
+#endif
     const c_model_animation_tag_resource_group *group = 0;
     if (group_index != -1)
         group = TAG_BLOCK_GET_ELEMENT(&m_resource_groups, group_index, c_model_animation_tag_resource_group);
     const s_animation_resource_data *resource = animation_resource_get(group->resource_handle);
+#if !defined(_XBOX) || defined(__clang__)
+    if (!resource || member_index < 0 || member_index >= resource->members.count || !resource->members.address) return 0;
+#endif
     const c_model_animation_tag_resource_member *member = TAG_BLOCK_GET_ELEMENT(&resource->members, member_index, c_model_animation_tag_resource_member);
     return member;
 }

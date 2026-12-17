@@ -85,6 +85,14 @@ def run(build, tmp):
                     "-o", lifetime], cwd=tmp, check=True)
     subprocess.run([lifetime], cwd=tmp, timeout=8, check=True)
 
+    order = tmp / "animation_page_order.exe"
+    subprocess.run(["clang++", "-std=c++17", "-O0", "-Wall", "-Wextra", "-Werror",
+                    "-DHALO3_64BIT=1", "-fuse-ld=lld", "-Wl,/threads:1",
+                    test.with_name("animation_page_order.cpp"), ROOT / "port/data/cache_swap.cpp",
+                    ROOT / "port/data/resource_swap.cpp", ROOT / "port/data/geometry_swap.cpp",
+                    "-o", order], cwd=tmp, check=True)
+    subprocess.run([order], cwd=tmp, timeout=8, check=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -1081,18 +1081,57 @@ extern "C" float tag_resource_page_table_get_loading_progress(c_tag_resource_pag
     return MIN(MAX(progress, 0.0f), 1.0f);
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void __cdecl port_write_error(const char *text);
+
+static void trace_resource_page(const char *event, c_tag_resource_page_datum *page, unsigned failed = 0xffffffffu)
+{
+    if (!port_resource_trace_enabled())
+    {
+        static unsigned reports;
+        if (failed == 0xffffffffu || __atomic_load_n(&reports, __ATOMIC_RELAXED) >= 16 ||
+            __atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) >= 16) return;
+    }
+    char text[192];
+    csnzprintf(text, sizeof(text), "tags:resources:cache:%s page=%08x bytes=%u resource=%08x\n",
+        event, (unsigned)page->m_handle, (unsigned)page->m_datum_handler->get_page_size(page->m_handle), failed);
+    port_write_error(text);
+}
+
+// Same retry state as a failed hash. The next request must read fresh bytes.
+static void reject_resource_page(c_tag_resource_page_table *table, c_tag_resource_page_datum *page)
+{
+    table->set_page_state(page->m_handle, 1);
+    page->set_flag(2, true);
+}
+#endif
+
 extern "C" void tag_resource_page_table_set_page_ready(
     c_tag_resource_page_table *table, long handle, bool verify, c_tag_resource_controller_page_table_io_listener *listener)
 {
     c_tag_resource_page_datum page = table->get_resource_page_from_handle(handle);
     if (verify && !tag_resource_page_is_hash_valid(&page))
     {
+#if !defined(_XBOX) || defined(__clang__)
+        trace_resource_page("read:hash_failed", &page);
+#endif
         table->set_page_state(handle, 1);
         page.set_flag(2, true);
     }
     else
     {
+#if !defined(_XBOX) || defined(__clang__)
+        unsigned failed;
+        if (!cache_file_resource_page_to_host(&g_cache_file_globals.header, g_cache_file_globals.tag_cache_base_address, &page, &failed))
+        {
+            trace_resource_page("animation:reject:to_host", &page, failed);
+            reject_resource_page(table, &page);
+            return;
+        }
+        trace_resource_page(verify ? "read:ready" : "restore:ready", &page);
+#else
         cache_file_resource_page_to_host(&g_cache_file_globals.header, g_cache_file_globals.tag_cache_base_address, &page);
+#endif
         table->set_page_state(handle, 3);
         c_tag_resource_cache_new *owner = listener->m_owner;
         long index = handle & 0xffff;
@@ -3223,28 +3262,29 @@ static __forceinline long tag_resource_cache_paging_lruv_new_block(
 // share pages) or one the loader read straight into the window (as on disc). This puts it in disc order, the order
 // tag_resource_page_table_set_page_ready converts from. A page the port converted is known by its bytes; any other is
 // told by its hash, which covers the bytes as on disc. The hash alone is not enough: the 8 MB first page of 005_intro
-// matches it in both orders. Returns whether the page must still be verified: only a page matching its hash in
-// neither order, which then fails verification and is read again.
+// matches it in both orders.
+// Reject an ambiguous failed conversion before it can enter host-order history.
 static bool tag_resource_page_relocated_to_disc_order(c_tag_resource_page_datum *page)
 {
     const s_cache_file_header *header = &g_cache_file_globals.header;
     const void *tag_buffer = g_cache_file_globals.tag_cache_base_address;
     unsigned long size = page->m_datum_handler->get_page_size(page->m_handle);
-    if (port_resource_page_is_host_order(page->m_page->buffer.m_address, size))
+    const bool known_host = port_resource_page_is_host_order(page->m_page->buffer.m_address, size);
+    s_tag_resource_page_hash_pair expected;
+    if (!known_host && (!page->m_datum_handler->get_page_hash(page->m_handle, &expected) ||
+        tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected)))
     {
-        cache_file_resource_page_to_big_endian(header, tag_buffer, page);
+        trace_resource_page("restore:disc", page);
+        return true;
+    }
+    trace_resource_page(known_host ? "restore:history" : "restore:probe", page);
+    unsigned failed;
+    if (!cache_file_resource_page_to_big_endian(header, tag_buffer, page, &failed))
+    {
+        trace_resource_page("animation:reject:to_disc", page, failed);
         return false;
     }
-    s_tag_resource_page_hash_pair expected;
-    if (!page->m_datum_handler->get_page_hash(page->m_handle, &expected))
-        return false; // no hash to tell by: as on disc, the order every read has
-    if (tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected))
-        return false;
-    cache_file_resource_page_to_big_endian(header, tag_buffer, page);
-    if (tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected))
-        return false;
-    cache_file_resource_page_to_host(header, tag_buffer, page); // neither order: back as it was
-    return true;
+    return known_host || tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected);
 }
 #endif
 
@@ -3282,6 +3322,9 @@ extern "C" void tag_resource_page_table_new_page(c_tag_resource_page_table *tabl
 {
     c_basic_buffer<void> page_buffer = buffer;
     c_tag_resource_page_datum page = table->get_resource_page_from_handle(handle);
+#if !defined(_XBOX) || defined(__clang__)
+    trace_resource_page("restore:attempt", &page);
+#endif
     if (tag_resource_cache_paging_lruv_new_block(&table->m_lruv_cache, handle, page_buffer) == handle)
     {
         unsigned long size = tag_resource_cache_paging_lruv_block_size(&table->m_lruv_cache, handle);
@@ -3292,7 +3335,13 @@ extern "C" void tag_resource_page_table_new_page(c_tag_resource_page_table *tabl
             tag_resource_cache_paging_lruv_block(table->m_lruv_cache.m_cache, handle)->flags |= 2;
         table->set_page_state(handle, 2);
 #if !defined(_XBOX) || defined(__clang__)
-        verify = tag_resource_page_relocated_to_disc_order(&page);
+        if (!tag_resource_page_relocated_to_disc_order(&page))
+        {
+            trace_resource_page("restore:failed", &page);
+            reject_resource_page(table, &page);
+            return;
+        }
+        verify = false;
 #endif
         tag_resource_page_table_set_page_ready(table, handle, verify, listener);
     }
