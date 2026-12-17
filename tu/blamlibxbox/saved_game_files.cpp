@@ -126,6 +126,7 @@
 #include <wchar.h>
 #include "game/map_variant_files.h"
 #if !defined(_XBOX) || defined(__clang__)
+#include "saved_games/console_saved_content.h"
 #include "saved_games/forge_files.h"
 #endif
 #include "sound/sound_cache_inline.h"
@@ -744,6 +745,68 @@ const char *saved_game_filename_extension_by_game_file_type(e_saved_game_file_ty
 }
 
 struct s_file_reference;
+#if defined(HALO3_64BIT) && (!defined(_XBOX) || defined(__clang__))
+// The Forge catalogue reads console maps directly. Only a verified game variant or screenshot
+// needs a native copy. Never rewrite the source STFS package, a replay or an unrecognised file.
+static bool saved_game_files_decode_console_content(unsigned char *bytes, unsigned long &size)
+{
+    port_console_blf layout;
+    if (!port_console_blf_inspect(bytes, size, &layout))
+        return false;
+    char *buffer = (char *)bytes;
+    const e_blf_file_authentication_type auth = (e_blf_file_authentication_type)bytes[layout.footer + 16];
+    if (!network_blf_verify_end_of_file(buffer, layout.end, true, buffer + layout.footer, auth))
+        return false;
+    port_console_blf_convert(bytes, &layout);
+    s_saved_game_item_metadata_packed metadata;
+    memcpy(&metadata, buffer + layout.content + 16, sizeof(metadata));
+    if (!saved_game_metadata_is_valid(&metadata))
+        return false;
+    if (layout.screenshot)
+        return metadata.file_type == _saved_game_file_type_shot;
+
+    // Decode the exact mpvr payload, not the size (including tail padding) of the surrounding C++ struct.
+    char *payload = buffer + layout.payload + sizeof(s_blf_header);
+    c_game_variant decoded, checked;
+    if (!game_variant_decode_blf(payload, sizeof(s_blf_game_variant_payload), true, &decoded) ||
+        decoded.get_game_engine_index() != metadata.game_engine_type ||
+        game_engine_index_to_saved_game_file_type((e_game_engine_type)metadata.game_engine_type) != metadata.file_type)
+        return false;
+    checked.copy_from_and_validate(&decoded);
+    game_variant_encode_blf(payload, &checked);
+    // The caller reserved a whole game variant for the native metadata editor.
+    if (size < sizeof(s_blffile_game_variant)) {
+        memset(buffer + size, 0, sizeof(s_blffile_game_variant) - size);
+        size = sizeof(s_blffile_game_variant);
+    }
+    return true;
+}
+
+static bool saved_game_files_convert_console_file(s_file_reference *file)
+{
+    unsigned long error, size;
+    if (!file_open(file, 1, &error))
+        return false;
+    unsigned char *buffer = 0;
+    bool converted = false;
+    if (file_get_size(file, &size) && size >= 0x30 && size <= 8ul * 1024 * 1024) {
+        const unsigned long capacity = size < sizeof(s_blffile_game_variant) ? sizeof(s_blffile_game_variant) : size;
+        buffer = (unsigned char *)::overlapped_malloc_tracked(capacity, (char const *)0, 0);
+        if (buffer && file_set_position(file, 0, false) && file_read(file, size, true, buffer))
+            converted = saved_game_files_decode_console_content(buffer, size);
+    }
+    file_close(file);
+    if (converted) {
+        char path[256];
+        file_location_get_full_path(file->location, file->path, path, sizeof(path));
+        converted = port_storage_write_file_atomic(path, buffer, size) == 0;
+    }
+    if (buffer)
+        overlapped_free(buffer);
+    return converted;
+}
+#endif
+
 // @address 0x1f87b0 ?saved_game_read_metadata_from_file@@YA_NPAUs_file_reference@@PAUs_saved_game_item_metadata_packed@@@Z
 bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_item_metadata_packed *out_metadata)
 {
@@ -753,6 +816,12 @@ bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_ite
         success = saved_game_read_metadata_from_open_file_internal(file, out_metadata) && saved_game_metadata_is_valid(out_metadata);
         file_close(file);
     }
+#if defined(HALO3_64BIT) && (!defined(_XBOX) || defined(__clang__))
+    if (!success && saved_game_files_convert_console_file(file) && file_open(file, 1, &error)) {
+        success = saved_game_read_metadata_from_open_file_internal(file, out_metadata) && saved_game_metadata_is_valid(out_metadata);
+        file_close(file);
+    }
+#endif
     return success;
 }
 

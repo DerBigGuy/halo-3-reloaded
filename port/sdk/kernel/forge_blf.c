@@ -1,6 +1,8 @@
 // The 'mapv' chunk is the fixed Xbox memory layout, not the compressed network 'mvar'.
 // Keep the conversion independent of host packing, alignment and floating-point rules.
 #include "forge_blf.h"
+#include "../runtime/port_abi.h"
+#include "../../../include/saved_games/console_saved_content.h"
 
 enum {
     k_content = 0x30, k_map = 0x138,
@@ -126,6 +128,93 @@ int port_forge_blf_header(const unsigned char *prefix, unsigned int size, void *
         return 0;
     __builtin_memcpy(metadata, header + PORT_FORGE_METADATA, PORT_FORGE_METADATA_SIZE);
     return 1;
+}
+
+// Game variants and screenshots share the map's header, metadata and byte order. Unlike a map they may
+// carry an author chunk, and a file-share variant can end at byte 953 with no C++ structure padding.
+// Walk the actual bytes. A malformed file must not be scanned as a fixed-size game structure.
+int PORT_MS_ABI port_console_blf_inspect(const unsigned char *file, unsigned int size, port_console_blf *layout)
+{
+    if (!file || !layout || size < 0x30 || get16(file + 12) != 0xfeff)
+        return 0;
+    port_console_blf found = {0};
+    for (unsigned int at = 0; size - at >= 12;) {
+        const unsigned char *p = file + at;
+        const unsigned int length = __builtin_bswap32(get32(p + 4));
+        const unsigned int major = __builtin_bswap16((unsigned short)get16(p + 8));
+        if (length < 12 || length > size - at)
+            return 0;
+        if (at == 0) {
+            if (__builtin_memcmp(p, "_blf", 4) || major != 1 || length != 0x30)
+                return 0;
+        } else if (!__builtin_memcmp(p, "athr", 4) && major == 3 && !found.author && !found.payload) {
+            if (length != 0x50)
+                return 0;
+            found.author = at;
+        } else if (!__builtin_memcmp(p, "chdr", 4) && major == 9 && !found.content) {
+            if (length != 0x108)
+                return 0;
+            const unsigned char *metadata = p + 16;
+            const unsigned int type = __builtin_bswap32(get32(metadata + 0xb8));
+            found.screenshot = type == 13;
+            if ((!found.screenshot && (type < 1 || type > 9)) || metadata[0xbc] > 1 ||
+                !terminated(metadata + 8, 2, 16) || !terminated(metadata + 0x28, 1, 128) ||
+                !terminated(metadata + 0xa8, 1, 16))
+                return 0;
+            found.content = at;
+        } else if (found.content && !found.payload) {
+            if (found.screenshot) {
+                if (__builtin_memcmp(p, "scnd", 4) || major != 1 || length <= 16 ||
+                    __builtin_bswap32(get32(p + 12)) != length - 16)
+                    return 0;
+            } else if (__builtin_memcmp(p, "mpvr", 4) || major != 3 || length != 12 + 0x264) {
+                return 0;
+            }
+            found.payload = at;
+        } else if (found.payload && !__builtin_memcmp(p, "_eof", 4) && major == 1) {
+            // The game's footer verifier reads four CRC bytes or a 256-byte authentication field.
+            static const unsigned int lengths[] = {17, 21, 273, 273};
+            if (length < 17 || p[16] >= 4 || length != lengths[p[16]])
+                return 0;
+            const unsigned int total = __builtin_bswap32(get32(p + 12));
+            if (total != at && (total || p[16]))
+                return 0;
+            found.footer = at;
+            found.end = at + length;
+            for (unsigned int i = found.end; i < size; ++i)
+                if (file[i])
+                    return 0;
+            *layout = found;
+            return 1;
+        } else {
+            return 0;
+        }
+        at += length;
+    }
+    return 0;
+}
+
+void PORT_MS_ABI port_console_blf_convert(unsigned char *file, const port_console_blf *layout)
+{
+    swap_chunk(file);
+    swap_fields(file + 12, 2, 1);
+    if (layout->author) {
+        swap_chunk(file + layout->author);
+        swap_fields(file + layout->author + 28, 8, 1); // build identifier
+    }
+    swap_chunk(file + layout->content);
+    swap_fields(file + layout->content + 12, 2, 2);
+    swap_metadata(file + layout->content + 16);
+    swap_chunk(file + layout->payload);
+    if (layout->screenshot)
+        swap_fields(file + layout->payload + 12, 4, 1); // leave the JPEG untouched
+    // The original footer covers the console byte order. Write a normal local save footer and zero any padding.
+    unsigned char *footer = file + layout->footer;
+    swap_chunk(footer);
+    const unsigned int length = 17;
+    __builtin_memcpy(footer + 4, &length, 4);
+    __builtin_memcpy(footer + 12, &layout->footer, 4);
+    __builtin_memset(footer + 16, 0, layout->end - layout->footer - 16);
 }
 
 static int finite_values(const unsigned char *p, int count)

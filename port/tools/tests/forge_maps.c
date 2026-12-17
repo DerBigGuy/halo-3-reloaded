@@ -8,6 +8,7 @@
 #include "../../sdk/kernel/storage_host.h"
 #include "../../sdk/kernel/forge_blf.h"
 #include "../../../include/saved_games/forge_files.h"
+#include "../../../include/saved_games/console_saved_content.h"
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 
@@ -99,6 +100,82 @@ static void check_codec(unsigned int size, int fixture)
     }
 }
 
+static void big32(unsigned char *p, unsigned int value)
+{
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+static void write_chunk(unsigned char *chunk, const char *tag, unsigned int length, int version)
+{
+    memcpy(chunk, tag, 4);
+    big32(chunk + 4, length);
+    chunk[9] = (unsigned char)version;
+}
+
+static void check_console_files(void)
+{
+    // A file-share mpvr ends at 953 bytes. No byte after the footer belongs to the input.
+    unsigned char file[956] = {0};
+    port_console_blf layout;
+    write_chunk(file, "_blf", 0x30, 1);
+    file[12] = 0xff;
+    file[13] = 0xfe;
+    write_chunk(file + 0x30, "chdr", 0x108, 9);
+    big32(file + 0x40 + 0xb8, 2);
+    big32(file + 0x40 + 0xe4, 2);
+    memcpy(file + 0x48, "\0T\0e\0s\0t", 8);
+    write_chunk(file + 0x138, "mpvr", 0x270, 3);
+    big32(file + 0x144, 2);
+    write_chunk(file + 0x3a8, "_eof", 17, 1);
+    big32(file + 0x3b4, 0x3a8);
+    CHECK(port_console_blf_inspect(file, 953, &layout));
+    CHECK(layout.content == 0x30 && layout.payload == 0x138 && layout.footer == 0x3a8 && !layout.screenshot);
+    CHECK(port_console_blf_inspect(file, sizeof(file), &layout));
+    for (unsigned int bytes = 0; bytes < 953; ++bytes)
+        CHECK(!port_console_blf_inspect(file, bytes, &layout));
+    big32(file + 0x13c, 0xffffffffu);
+    CHECK(!port_console_blf_inspect(file, 953, &layout));
+    big32(file + 0x13c, 0x270);
+    file[952] = 3;
+    CHECK(!port_console_blf_inspect(file, 953, &layout)); // truncated signature
+    file[952] = 0;
+    big32(file + 0x40 + 0xb8, 11);
+    CHECK(!port_console_blf_inspect(file, 953, &layout)); // a replay is never converted
+    big32(file + 0x40 + 0xb8, 2);
+    CHECK(port_console_blf_inspect(file, 953, &layout));
+    port_console_blf_convert(file, &layout);
+    CHECK(!memcmp(file, "flb_", 4) && !memcmp(file + 0x48, "T\0e\0s\0t\0", 8));
+    CHECK(!memcmp(file + 0x40 + 0xb8, "\2\0\0\0", 4));
+    CHECK(!memcmp(file + 0x144, "\0\0\0\2", 4)); // game decoder consumes the original rules
+    CHECK(!port_console_blf_inspect(file, 953, &layout)); // no double conversion
+
+    // Optional author data and an unaligned footer after a five-byte synthetic image.
+    memset(file, 0, sizeof(file));
+    write_chunk(file, "_blf", 0x30, 1);
+    file[12] = 0xff;
+    file[13] = 0xfe;
+    write_chunk(file + 0x30, "athr", 0x50, 3);
+    memcpy(file + 0x30 + 28, "12345678", 8);
+    write_chunk(file + 0x80, "chdr", 0x108, 9);
+    big32(file + 0x90 + 0xb8, 13);
+    write_chunk(file + 0x188, "scnd", 21, 1);
+    big32(file + 0x194, 6);
+    memcpy(file + 0x198, "image", 5);
+    write_chunk(file + 0x19d, "_eof", 17, 1);
+    big32(file + 0x1a9, 0x19d);
+    CHECK(!port_console_blf_inspect(file, 0x1ae, &layout));
+    big32(file + 0x194, 5);
+    CHECK(port_console_blf_inspect(file, 0x1ae, &layout));
+    CHECK(layout.author == 0x30 && layout.content == 0x80 && layout.screenshot);
+    port_console_blf_convert(file, &layout);
+    CHECK(!memcmp(file + 0x30 + 28, "87654321", 8));
+    CHECK(!memcmp(file + 0x194, "\5\0\0\0image", 9));
+    CHECK(!memcmp(file + 0x19d, "foe_\21\0\0\0", 8));
+}
+
 static void list_imports(int delete_first)
 {
     port_content_package items[32];
@@ -130,6 +207,7 @@ int main(int argc, char **argv)
     CHECK(argc == 3 && getenv("HALO3_DATA") && !strcmp(getenv("HALO3_DATA"), argv[1]));
     CHECK(port_host_directory_exists(argv[1]));
     if (!strcmp(argv[2], "imports") || !strcmp(argv[2], "imports-delete")) {
+        check_console_files();
         list_imports(!strcmp(argv[2], "imports-delete"));
         return 0;
     }
