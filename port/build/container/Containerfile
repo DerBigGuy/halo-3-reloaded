@@ -35,11 +35,15 @@ FROM docker.io/library/debian:11-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b3
 ARG OPENSSL_VERSION=3.5.10
 ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 ENV LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1700000000
-RUN printf '%s\n' 'deb http://archive.debian.org/debian bullseye main' > /etc/apt/sources.list \
- && apt-get -o Acquire::Check-Valid-Until=false update \
+# Match the security-updated perl-base already installed in the pinned base image.
+RUN printf '%s\n' \
+      'deb http://archive.debian.org/debian bullseye main' \
+      'deb http://archive.debian.org/debian-security bullseye-security main' \
+      > /etc/apt/sources.list \
+ && apt-get -o Acquire::Retries=3 -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends ca-certificates curl make perl gcc-mingw-w64-x86-64-win32 \
  && mkdir /build /out && cd /build \
- && curl -fsSL -o source.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" \
+ && curl --retry 3 -fsSL -o source.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" \
  && echo "$OPENSSL_SHA256  source.tar.gz" | sha256sum -c - \
  && tar -xzf source.tar.gz --strip-components=1 \
  && LDFLAGS="-static-libgcc -Wl,--no-insert-timestamp" perl Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- \
@@ -83,7 +87,7 @@ RUN printf '%s\n' \
       'deb http://archive.debian.org/debian bullseye main' \
       'deb http://archive.debian.org/debian-security bullseye-security main' \
       > /etc/apt/sources.list \
- && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get -o Acquire::Retries=3 -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg \
       bash coreutils diffutils findutils gawk grep sed tar gzip xz-utils \
@@ -97,7 +101,7 @@ RUN printf '%s\n' \
  && rm -f /tmp/llvm.gpg.key \
  && printf 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/bullseye/ llvm-toolchain-bullseye-22 main\n' \
       > /etc/apt/sources.list.d/llvm22.list \
- && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get -o Acquire::Retries=3 -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends \
       "clang-22=${LLVM_VERSION}" \
       "lld-22=${LLVM_VERSION}" \

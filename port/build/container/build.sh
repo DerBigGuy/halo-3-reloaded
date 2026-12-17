@@ -77,7 +77,11 @@ else
 fi
 
 echo "==> image $image ($engine)"
-"$engine" build -q -t "$image" -f "$here/Containerfile" "$here" >/dev/null
+if [[ "${BUILDKIT_PROGRESS:-}" == plain ]]; then
+  "$engine" build -t "$image" -f "$here/Containerfile" "$here"
+else
+  "$engine" build -q -t "$image" -f "$here/Containerfile" "$here" >/dev/null
+fi
 
 # Keep output files owned by the host user, not root.
 if [[ $engine == podman ]]; then
