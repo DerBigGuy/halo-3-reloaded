@@ -52,7 +52,7 @@ static void motion_delay_crossing(s_bot_brain &b, const real_point3d &pos, long 
     for (int i = 0; i + 1 < b.surf_rect_count; ++i) {
         if (b.surf_rects[i] != rect)
             continue;
-        b.motion.crossing = { (short)rect, b.surf_rects[i + 1], now + 180 };
+        b.motion.crossing.note((short)rect, b.surf_rects[i + 1], now);
         b.surf_pt_count = 0; // force a new floor path even if the destination stays the same
         break;
     }

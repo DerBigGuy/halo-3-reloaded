@@ -29,7 +29,7 @@ def section(src, start, end="\n}"):
     return src[i:src.index(end, i) + len(end)] + "\n"
 
 
-def compile_lab(tmp, cc):
+def compile_lab(tmp, cc, optimize=False):
     # Extract definitions verbatim. One observation hook copies the completed
     # parent chain before the planner truncates it to its eleven-step preview.
     src = (SDK / "mp_bots.cpp").read_text(encoding="utf8")
@@ -38,6 +38,9 @@ def compile_lab(tmp, cc):
     graph += section(src, "enum {\n    _nav_special_hop", "static int g_special_indexed = -1;")
     (tmp / "graph.inc").write_text(graph, encoding="utf8")
     planner = section(src, "static const s_nav_special *nav_special_find(")
+    planner += '#include "mp_bots_traversals.inl"\n'
+    # Old player examples remain in the lab for comparison only.
+    planner += '#include "mp_bots_gap_routes.inl"\n'
     planner += '#include "mp_bots_reliability.inl"\n'
     planner += section(src, "struct s_route_prefs {", "\n};")
     planner += section(motion, "static void motion_delay_leg(")
@@ -48,16 +51,56 @@ def compile_lab(tmp, cc):
     if search.count(hook) != 1:
         raise ValueError("Update the path observer for the changed production planner")
     planner += search.replace(hook, "capture(parent,start_node,goal_node);\n    " + hook)
+    planner += section(src, "static int nav_closest_reachable(")
     (tmp / "planner.inc").write_text(planner, encoding="utf8")
     surface = (SDK/"mp_bots_surface.inl").read_text(encoding="utf8")
     floor = surface[surface.index("#define SURF_MAX_RECTS"):surface.index("static bool surf_index(void)")]
     floor += section(surface,"static bool surf_index(void)")
+    floor += section(surface,"static int surf_find(")
     floor += section(surface,"static int surf_find_support(")
+    floor += section(surface,"static bool surf_segment_supported(")
+    floor += '#include "mp_bots_portals.inl"\n'
+    floor += surface[surface.index("#define SURF_MAX_BLOCKS"):surface.index("static void surf_blocks_reset(")]
+    floor += surface[surface.index("static float surf_portal_block_penalty("):surface.index("static long g_surf_ticks_on")]
     floor += section(surface,"static bool surf_file_read(")
     # The cached file uses 32-bit longs even on LP64 hosts.
     (tmp/"floor.inc").write_text(re.sub(r"\blong\b","int",floor), encoding="utf8")
+    # Include the production start and end selectors. Picking two nearest
+    # nodes in Python can put a journey on the other side of a railing.
+    select=section(src,"static bool bot_ground_between(",";")
+    select+=section(src,"static bool bot_ground_between(const real_point3d &a, const real_point3d &b, long ignore_unit, float max_drop)")
+    select+=section(src,"static bool nav_walk_clear(")
+    select+=section(src,"static int nav_find_nearest(")
+    select+=section(src,"static int nav_find_nearest_reachable(")
+    (tmp/"select.inc").write_text(select,encoding="utf8")
+    runtime=(SDK/"mp_bots_traversal_runtime.inl").read_text(encoding="utf8")
+    # Tactical layer consumes new links as discovery runs. Test the same
+    # incremental distance update and full recomputation side by side.
+    places=(SDK/"mp_bots_places.inl").read_text(encoding="utf8")
+    rooms=section(places,"#define PLACE_MAX ","static s_places g_places;")
+    (tmp/"place_types.inc").write_text(rooms,encoding="utf8")
+    rooms=section(places,"static int places_lane_end(")
+    rooms+=section(places,"static void places_add_way(")
+    rooms+=section(places,"static void places_add_lanes(")
+    rooms+=section(places,"static void places_measure_walk(")
+    (tmp/"places.inc").write_text(rooms,encoding="utf8")
+    (tmp/"probe.inc").write_text(section(runtime,"static bool nav_lane_probe(")+
+                                 section(runtime,"static bool nav_lane_ready("),encoding="utf8")
+    # For blind collision tests reuse the actual floor survey, waypoint
+    # ownership and special-link rules. Only the engine bindings are stubbed.
+    survey=(SDK/"mp_bots_survey.inl").read_text(encoding="utf8")
+    def part(start,end):
+        i=survey.index(start)
+        return survey[i:survey.index(end,i)]
+    scan=part("#define SV_MAX_COLS","struct s_bot_physics {")
+    scan+=part("struct s_sv_layer {","static double sv_now_ms(")
+    scan+=part("static float sv_jump_reach(","static const s_collision_test_flags")
+    scan+=part("static int sv_scan_col(","static void sv_begin(")
+    scan+=part("static bool sv_start_spreading(","static bool sv_step(")
+    scan+=survey[survey.index("static int sv_walk_to("):]
+    (tmp/"survey.inc").write_text(section(src,"static bool nav_play_anchor(")+section(src,"template<class Visitor> static void nav_topology_exits(")+section(src,"static int nav_prune_topology(")+scan,encoding="utf8")
     exe = tmp / "routes.exe"
-    subprocess.run([cc, "-std=c++17", "-O0", "-I", tmp, "-I", SDK, "-x", "c++", HERE / "route_fixture.h",
+    subprocess.run([cc, "-std=c++17", "-O1" if optimize else "-O0", "-I", tmp, "-I", SDK, "-x", "c++", HERE / "route_fixture.h",
                     "-o", exe], check=True)
     return exe
 
@@ -89,10 +132,35 @@ def graph_data(file):
     for pos,kind,adj in zip(nodes,kinds,links):
         inputs.append(" ".join(map(str, (*pos,kind,len(adj),*adj))))
     inputs.extend(" ".join(map(str, row)) for row in specials)
+    surface=data[offset+4+count*32:]
+    lanes=[]
+    if len(surface)>=4:
+        end=4+struct.unpack_from("<I",surface)[0]
+        if end>len(surface):
+            raise ValueError("Truncated surface")
+        tail=surface[end:]
+        surface=surface[:end]
+        if tail:
+            if len(tail)<8 or tail[:4]!=b"TRV1":
+                raise ValueError("Unknown traversal format")
+            total,=struct.unpack_from("<I",tail,4)
+            if total>4096 or len(tail)!=8+44*total:
+                raise ValueError("Invalid lane count")
+            inputs.append(f"L{total}")
+            for a,b,k,tuck,blocked,*v in struct.iter_unpack("<hhBBBx9f",tail[8:]):
+                if not (k==4 and 0<=a<n and 0<=b<n and a!=b and tuck<=1 and blocked<=1 and all(map(math.isfinite,v))):
+                    raise ValueError("Invalid jump lane")
+                lanes.append((a,b,tuck|(blocked<<1),*v))
+                inputs.append(" ".join(map(str,lanes[-1])))
     live = {i:[j for j in adj if kinds[j]!=5] for i,adj in enumerate(links) if kinds[i]!=5}
+    for a,b,*_ in lanes:
+        if a not in live or b not in live:
+            raise ValueError("Jump lane points at pruned waypoint")
+        if b not in live[a]:
+            live[a].append(b)
     return dict(map=mid, engine=engine, layout=f"{layout:08x}", builder=builder,
-                graph=hashlib.sha256(data[HEADER:HEADER+n*size]+data[offset:offset+4+count*32]).hexdigest(),
-                surface=data[offset+4+count*32:], nodes=nodes, links=live, specials=specials,
+                graph=hashlib.sha256(data[HEADER:HEADER+n*size]+data[offset:offset+4+count*32]+(tail if lanes else b"")).hexdigest(),
+                surface=surface, lanes=lanes, nodes=nodes, links=live, specials=specials,
                 stdin="\n".join(inputs)+"\n")
 
 
@@ -110,6 +178,8 @@ def search(exe, g, queries):
 
 
 def reachable(links, a, b, skip=None):
+    if a == b:
+        return a in links
     seen = {a}
     queue = deque([a])
     while queue:
@@ -193,6 +263,19 @@ def recurring_failures(samples,g):
             for (a,b),n in count.most_common() if n>=2}
 
 
+def approach_count(incoming, goal, skip=None):
+    """Count starting nodes with a directed route to goal, including goal."""
+    seen = {goal}
+    queue = deque([goal])
+    while queue:
+        v = queue.popleft()
+        for u in incoming.get(v, ()):
+            if u not in seen and (u,v) != skip:
+                seen.add(u)
+                queue.append(u)
+    return len(seen)
+
+
 def evaluate(exe,g,args,record,failures=None):
     links = g["links"]
     special = {s[:2]:s for s in reversed(g["specials"])}
@@ -261,6 +344,10 @@ def evaluate(exe,g,args,record,failures=None):
             if (u,v) in special:
                 queries.append((a,b,u,v,300,args.jump,args.gap,2))
         rows.append(row)
+    incoming = {}
+    for u, neighbours in usable.items():
+        for v in neighbours:
+            incoming.setdefault(v, []).append(u)
     alternatives = iter(search(exe,g,queries))
     for row in rows:
         if not row["path"]:
@@ -283,6 +370,10 @@ def evaluate(exe,g,args,record,failures=None):
             row["same_crossing"]=same_crossing(special,edge,shared)
         if "alternative" not in row and reachable(usable,row["start"],row["goal"],edge):
             row["status"] = "retained"
+        if row["status"] == "only route":
+            before = approach_count(incoming, row["goal"])
+            after = approach_count(incoming, row["goal"], edge)
+            row.update(reachable_before=before, reachable_after_cut=after, lost_starts=before-after)
         if "alternative" in row and same_crossing(special,edge,row["alternative"]):
             row["status"] = "similar crossing"
     return rows
@@ -421,6 +512,7 @@ def replay_contacts(exe,g,scenario):
 
 
 def flight_checks(exe):
+    subprocess.run([exe,"lanes"],check=True)
     # The lower deck takes longer than the former 50-tick limit.
     for z,expected in ((0,"advanced"),(-2,"advanced"),(3,"unmodelled")):
         data = struct.pack("<4si3f4i",b"SURF",1,0,0,1,3,1,2,0)
@@ -453,7 +545,7 @@ def flight_checks(exe):
 
 def checks(tmp, cc):
     subprocess.run([sys.executable,"-B","-m","unittest","discover","-s",HERE,"-p","test_*.py"],check=True)
-    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability"):
+    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability","bot_connectivity","bot_discovery"):
         exe = tmp / (case+".exe")
         subprocess.run([cc,"-std=c++17","-O0",HERE.parent/"tests"/(case+".cpp"),"-o",exe],check=True)
         if case=="bot_recorder":
@@ -592,6 +684,10 @@ def main():
                           if a["status"]!=b["status"])
         print("Changed route categories:",dict(changes))
     print(report["name"],len(rows),"cases",dict(scores))
+    worst = max(rows, key=lambda r:r.get("lost_starts",0), default={})
+    if worst.get("lost_starts"):
+        print("Largest sampled loss if closed", worst["edge"], "goal", worst["goal"],
+              "reachable from", worst["reachable_before"], "nodes down to", worst["reachable_after_cut"])
     print("Additional detours from grouping nearby crossings:",sum(r.get("group",0) for r in rows))
     shared=[r for r in rows if "teammate" in r]
     print("Distinct teammate detours after two failed attempts",

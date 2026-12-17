@@ -200,6 +200,14 @@ int main() {
     assert(!journey_pass_contact(here, ball, side, true, false));
     assert(!journey_pass_contact(here, ball, side, false, true));
     assert(!journey_pass_contact(here, here, side, false, false));
+    const real_point3d landing={4,0,.30f};
+    // A holder farther down the route is not blocking this takeoff.
+    assert(!journey_pass_contact(here,ball,ball,false,false));
+    assert(journey_runup_clear(here,landing,ball,10,1));
+    assert(journey_runup_clear(here,landing,side,6,1));
+    assert(!journey_runup_clear(here,landing,{4.6f,0,.3f},4.6f,1));
+    assert(!journey_runup_clear(here,landing,{0,2,0},2,1));
+    assert(!journey_runup_clear(here,landing,side,6,2.4f));
     assert(journey_pressure(1, 1, false, false, false) == 1);
     assert(journey_pressure(0, 1, true, false, true) == 0);
     assert(journey_approach(0, 255, true, false, false) > 0.5f);

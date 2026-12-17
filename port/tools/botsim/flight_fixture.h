@@ -3,7 +3,11 @@
 #include <fstream>
 #include "floor.inc"
 constexpr int NONE=-1;
-static void tele_event(long,long,const char*,long,long) {}
+static int step_failure;
+static void tele_event(long,long,const char *name,long,long reason) {
+    if (!strcmp(name,"crossfail")) step_failure=(int)reason;
+    if (!strcmp(name,"crossentry")) step_failure=5;
+}
 static bool bot_map_has_link(const s_bot_waypoint &w,int to) {
     return std::find(w.neighbors,w.neighbors+w.neighbor_count,to)!=w.neighbors+w.neighbor_count;
 }
@@ -176,7 +180,30 @@ static int recorded_cases() {
     return 0;
 }
 
-static int flight_cases(const char *file,bool recorded) {
+// Each probe is an independent first approach, never a claim that we restored
+// the original transaction, collision scene or another player's actions.
+static int approach_cases() {
+    int a,b;
+    real_point3d p;
+    float vx,vy;
+    s_motion_tx_phys phys;
+    while (scanf("%d%d%f%f%f%f%f%f%f%f%f",&a,&b,&p.x,&p.y,&p.z,&vx,&vy,
+                 &phys.gravity,&phys.jump_velocity,&phys.run_speed,&phys.tuck_height)==11) {
+        const auto *e=nav_special_find(a,b);
+        if (!e || e->kind<1 || e->kind>4 || !bot_map_has_link(g_nav.nodes[a],b)) return 7;
+        motion_tx_clear(0);
+        motion_tx_done_clear(0);
+        motion_tx_track(0,1,99,1,1,a,b,e->kind,e->takeoff,e->land,false,p,true,&phys);
+        s_motion_tx_exec out={};
+        motion_tx_plan_exec(0,100,e->kind,e->takeoff,e->land,p,vx,vy,true,0,0,phys,&out);
+        printf("%s %.5f %.5f %.5f\n",out.backing_up?"Backoff":out.want_jump?"Jump":
+            out.committed?"Commit":"Approach",out.aim_target.x,out.aim_target.y,out.aim_target.z);
+    }
+    return 0;
+}
+
+#include "scenario_fixture.h"
+static int flight_cases(const char *file,bool recorded,bool approach,bool scenario=false) {
     std::ifstream stream(file,std::ios::binary|std::ios::ate);
     auto size=stream.tellg();
     if (size<40 || size>SURF_MAX_BYTES) return 3;
@@ -184,6 +211,8 @@ static int flight_cases(const char *file,bool recorded) {
     stream.seekg(0);
     if (!stream.read((char*)bytes.data(),size) ||
         !surf_file_read(bytes.data(),(unsigned)size,g_nav.count) || !g_surf.ready) return 3;
+    if (scenario) return scenario_steps();
+    if (approach) return approach_cases();
     if (recorded) return recorded_cases();
     float gravity,jump,run,speed,side;
     int from,to;

@@ -11,8 +11,14 @@ struct s_record_frame {
     short route[12];
     struct s_option { int kind; float base, leaning, utility; } options[13];
     float speed_trait, gravity_trait;
+    // BOTFR002 appends the view at sensing time and the bot's private evidence.
+    // Never look up the real position of a player to populate these slots.
+    real_point3d eye;
+    float view_yaw, view_pitch;
+    struct s_contact { real_point3d pos; unsigned short age; unsigned char how, reserved; } contacts[16];
+    float gravity, jump_velocity, run_speed, tuck_height, approach_x, approach_y;
 };
-static_assert(sizeof(s_record_frame)==512, "update the local recorder decoder");
+static_assert(sizeof(s_record_frame)==812, "update the local recorder decoder");
 
 struct s_record_history {
     s_record_frame ring[91];
@@ -97,10 +103,10 @@ static bool record_open()
         record_stop("botsim FRAMES stopped=open_append\n");
     else if (fseek(g_record_file,0,SEEK_END)!=0 || ftell(g_record_file)!=0)
         record_stop("botsim FRAMES stopped=nonempty_or_seek\n");
-    else if (fwrite("BOTFR001",1,8,g_record_file)!=8 || fflush(g_record_file)!=0)
+    else if (fwrite("BOTFR002",1,8,g_record_file)!=8 || fflush(g_record_file)!=0)
         record_stop("botsim FRAMES stopped=header\n");
     else {
-        bot_play_log_write("botsim FRAMES ready=1 version=1 bytes=512\n");
+        bot_play_log_write("botsim FRAMES ready=1 version=2 bytes=812\n");
         return true;
     }
     return false;

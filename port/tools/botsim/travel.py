@@ -103,10 +103,11 @@ def main():
         if capture.is_file():
             with capture.open("rb") as binary:
                 magic=binary.read(8)
-            if magic!=b"BOTFR001":
+            from recorder import FORMATS
+            if magic not in FORMATS:
                 print("  Unrecognised frame file header")
             else:
-                n,tail=divmod(capture.stat().st_size-8,512)
+                n,tail=divmod(capture.stat().st_size-8,FORMATS[magic].size)
                 print(f"  Local movement frames: {n}, incomplete bytes: {tail}")
         elif any(key.startswith("recorder ready=") for key in counts):
             print("  WARNING: recorder opened but no companion frame file found")
