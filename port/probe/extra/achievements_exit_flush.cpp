@@ -46,3 +46,37 @@ struct s_achievements_exit_flush_registration {
 } g_achievements_exit_flush_registration;
 
 } // namespace
+
+// A script can request a name outside the current achievement table. Bound the log even if a map repeats a grant.
+extern "C" void __cdecl port_achievement_unknown_name(long controller_index, long name)
+{
+    static unsigned long logged[64];
+    const unsigned long key = (unsigned long)name + 1; // empty script name (-1) is the unused slot
+    if (!key)
+        return;
+    unsigned long i = 0;
+    for (; i < sizeof(logged) / sizeof(logged[0]); ++i) {
+        unsigned long value = __atomic_load_n(&logged[i], __ATOMIC_RELAXED);
+        if (!value && __atomic_compare_exchange_n(&logged[i], &value, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+        if (value == key)
+            return;
+    }
+    if (i == sizeof(logged) / sizeof(logged[0]))
+        return;
+    static const char hex[] = "0123456789abcdef";
+    char text[96] = "port: achievement: unknown name 0x";
+    unsigned long at = 0;
+    while (text[at])
+        ++at;
+    for (int shift = 28; shift >= 0; shift -= 4)
+        text[at++] = hex[((unsigned long)name >> shift) & 0xf];
+    const char *tail = " granted by a script (controller ";
+    while (*tail)
+        text[at++] = *tail++;
+    text[at++] = (char)('0' + (controller_index & 3));
+    text[at++] = ')';
+    text[at++] = '\n';
+    text[at] = 0;
+    port_write_error(text);
+}

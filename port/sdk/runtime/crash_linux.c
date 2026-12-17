@@ -28,7 +28,7 @@ static void port_write_hex(unsigned long value)
 }
 
 // Record the executable range at startup. Never take the loader lock in a signal handler.
-static unsigned long port_code_begin, port_code_end;
+static unsigned long port_image_base, port_code_begin, port_code_end;
 
 static int port_find_code(struct dl_phdr_info *info, size_t size, void *unused)
 {
@@ -38,6 +38,8 @@ static int port_find_code(struct dl_phdr_info *info, size_t size, void *unused)
         return 0;
     for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
         const ElfW(Phdr) *segment = &info->dlpi_phdr[i];
+        if (segment->p_type == PT_LOAD && segment->p_offset == 0)
+            port_image_base = info->dlpi_addr + segment->p_vaddr;
         if (segment->p_type == PT_LOAD && (segment->p_flags & PF_X)) {
             port_code_begin = info->dlpi_addr + segment->p_vaddr;
             port_code_end = port_code_begin + segment->p_memsz;
@@ -116,6 +118,8 @@ static void port_crash_handler(int signal_number, siginfo_t *info, void *context
                      : signal_number == SIGILL ? "SIGILL" : "SIGFPE");
     port_write_error(" at address ");
     port_write_hex((unsigned long)info->si_addr);
+    port_write_error("\nport: image base ");
+    port_write_hex(port_image_base);
     port_write_error("\n");
     port_write_error(syscall(SYS_gettid) == getpid() ? "port: main thread\n" : "port: worker thread\n");
     port_write_frames((unsigned long)uc->uc_mcontext.gregs[PORT_REG_IP], (unsigned long)uc->uc_mcontext.gregs[PORT_REG_BP]);
