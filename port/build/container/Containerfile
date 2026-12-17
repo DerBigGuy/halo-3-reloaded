@@ -5,7 +5,8 @@
 #     - MinGW-w64 13.0.0-3.fc44 CRT + headers for both i686 (halo3.exe) and x86_64 (Odin Windows tools / future x64).
 #       Older MinGW CRTs lack _invalid_parameter.
 #
-#   Stage 2 (builder):
+#   Stage 2 (openssl-win64): private Windows OpenSSL 3.5 LTS DLLs built from pinned source.
+#   Stage 3 (builder):
 #     - Debian 11 (bullseye-slim) by digest, frozen archive.debian.org (glibc 2.31).
 #       Every Linux x86_64 binary built here requires at most GLIBC_2.31 (runs on Ubuntu 20.04+, Debian 11+,
 #       RHEL/Rocky/Alma 9+, Fedora, Arch, SteamOS, Bazzite, Mint, Pop!_OS — zero 32-bit host packages needed).
@@ -27,6 +28,26 @@ RUN dnf -y --disablerepo='*' --enablerepo=fedora --setopt=install_weak_deps=Fals
         "mingw32-crt-${MINGW_RELEASE}" "mingw32-headers-${MINGW_RELEASE}" \
         "mingw64-crt-${MINGW_RELEASE}" "mingw64-headers-${MINGW_RELEASE}" \
  && dnf clean all
+
+# Keep the OpenSSL cross compiler out of the game toolchain. Only the two
+# runtime libraries and their licence are copied into the Windows package.
+FROM docker.io/library/debian:11-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd AS openssl-win64
+ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+ENV LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1700000000
+RUN printf '%s\n' 'deb http://archive.debian.org/debian bullseye main' > /etc/apt/sources.list \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get install -y --no-install-recommends ca-certificates curl make perl gcc-mingw-w64-x86-64-win32 \
+ && mkdir /build /out && cd /build \
+ && curl -fsSL -o source.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" \
+ && echo "$OPENSSL_SHA256  source.tar.gz" | sha256sum -c - \
+ && tar -xzf source.tar.gz --strip-components=1 \
+ && LDFLAGS="-static-libgcc -Wl,--no-insert-timestamp" perl Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- \
+        shared no-tests no-apps no-docs no-autoload-config no-dso no-engine no-legacy no-comp \
+ && make -j1 build_libs \
+ && x86_64-w64-mingw32-strip --strip-unneeded libcrypto-3-x64.dll libssl-3-x64.dll \
+ && install -m644 libcrypto-3-x64.dll libssl-3-x64.dll LICENSE.txt /out/ \
+ && echo "OpenSSL $OPENSSL_VERSION sha256=$OPENSSL_SHA256 compiler=$(x86_64-w64-mingw32-gcc -dumpfullversion)" > /openssl-build.txt
 
 # ---------------------------------------------------------------------------
 FROM docker.io/library/debian:11-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd
@@ -176,6 +197,9 @@ RUN mkdir /tmp/sdl && cd /tmp/sdl \
  && tar -xzf sdl.tar.gz --strip-components=1 \
  && bash /tmp/build-sdl3.sh /opt/sdl3 \
  && cd / && rm -rf /tmp/sdl /tmp/build-sdl3.sh
+
+COPY --from=openssl-win64 /out/ /opt/openssl-win64/
+COPY --from=openssl-win64 /openssl-build.txt /etc/openssl-win64-build.txt
 
 # Record full build manifest inside the image for reproducibility audits.
 RUN { echo "# halo3 PC port unified reproducible build image (Debian 11 glibc 2.31 + LLVM 22.1.8 + MinGW-w64 13.0.0)"; \

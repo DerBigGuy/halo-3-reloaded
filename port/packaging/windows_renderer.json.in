@@ -11,3 +11,14 @@
       ],
       "defaults": { "display/renderer": "auto" }
     },
+    {
+      "id": "https_provider",
+      "label": "HTTPS Provider (Beta)",
+      "group": "Multiplayer",
+      "help": "Halo 3 Online uses Windows Schannel by default. If sign-in fails, try OpenSSL and restart the game.",
+      "choices": [
+        { "label": "Windows (Schannel)", "set": { "network/https_provider": "schannel" } },
+        { "label": "OpenSSL", "set": { "network/https_provider": "openssl" } }
+      ],
+      "defaults": { "network/https_provider": "schannel" }
+    },

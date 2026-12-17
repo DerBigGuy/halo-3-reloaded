@@ -21,6 +21,24 @@ A match establishes equality to the published bytes. It does not establish file 
 If a file is missing or differs, record the version, path and observed hash for support.
 Leave quarantined files in place.
 
+## Windows beta HTTPS
+
+The Windows build records the OpenSSL source version and checksum in its build manifest.
+The installer and portable archive include both x64 libraries and the licence in
+`bin/openssl`. The game loads them only when the player selects **OpenSSL**.
+
+On a Windows development machine, `python -B port/tools/tests/live_schannel.py` tests both
+providers over loopback. It uses Clang, the Windows SDK and Git for Windows. For a packaged build,
+set `HALO3_TEST_OPENSSL_DIR` to the absolute path of the verified package's `bin/openssl` directory
+before running the test. The override is for the test runner only. With no override it uses the
+OpenSSL 3 DLLs included with Git for Windows.
+
+During the beta, try normal sign-in first. If it fails, choose **Settings → Network → HTTPS Provider
+(Beta) → OpenSSL**, restart and try again on the same PC. Record the Windows version, beta build,
+outcome with each provider and relevant `live: HTTPS` lines from each launch before restarting.
+The provider selection or v4 retry produces one local message per process. A handshake
+error alone does not establish a cipher mismatch. Both providers use the Windows certificate policy.
+
 ## Rebuild on a separate build host
 
 Use a clean Linux checkout of the release tag and Python 3.9+, Git, Docker or Podman. The desktop release target requires no retail files. Keep media, extracted reference files and build outputs outside source control.

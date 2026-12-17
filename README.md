@@ -91,6 +91,11 @@ Use **Check for update** on Windows or **Check for updates** in the AppImage. If
 
 You can invite friends into your party too. You don't need to set up your router.
 
+**Windows beta** — If sign-in fails, try **Settings → Network → HTTPS Provider (Beta) → OpenSSL** and restart
+the game. Both options use Windows certificate checks. To switch back, select **Windows (Schannel)** and restart.
+When reporting a problem, include your Windows version, beta build, which option worked and the relevant
+`live: HTTPS` lines from `halo3.log` before relaunching. Leave out account details and tokens.
+
 ### Controls and settings
 
 - **Controllers** work out of the box. Up to 4 players can play split-screen on one PC.

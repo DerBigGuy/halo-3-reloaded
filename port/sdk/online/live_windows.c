@@ -3,6 +3,7 @@
 #include "live_host.h"
 #include "lan_host.h"
 #include "../kernel/win32_host.h"
+#include "../runtime/port_config.h"
 
 PORT_HOST_IMPORT(void *, LoadLibraryA, 4, (const char *name));
 PORT_HOST_IMPORT(void *, GetProcAddress, 8, (void *module, const char *name));
@@ -279,6 +280,15 @@ typedef struct {
     void *params;
 } sch_credentials; // SCH_CREDENTIALS (v5, OS protocol defaults)
 typedef struct {
+    unsigned long version, cert_count;
+    void *certs, *roots;
+    unsigned long mapper_count;
+    void *mappers;
+    unsigned long alg_count;
+    void *algs;
+    unsigned long protocols, min_strength, max_strength, lifetime, flags, format;
+} sch_credentials_v4; // SCHANNEL_CRED (v4, before Windows 10 1809)
+typedef struct {
     unsigned long encoding;
     unsigned char *encoded;
     unsigned long size;
@@ -354,14 +364,47 @@ enum {
     SEC_TOKEN = 2, SEC_DATA = 1, SEC_EXTRA = 5, SEC_TRAILER = 6, SEC_HEADER = 7,
     SEC_CONTINUE = 0x90312, SEC_EXPIRED = 0x90317, SEC_RENEGOTIATE = 0x90321,
     SEC_INCOMPLETE = (long)0x80090318, SEC_STREAM_SIZES = 4, SEC_REMOTE_CERT = 0x53,
+    SEC_UNSUPPORTED_FUNCTION = (long)0x80090302, SEC_UNKNOWN_CREDENTIALS = (long)0x8009030d,
+    SEC_INVALID_PARAMETER = (long)0x8009035d,
     ISC_CONFIDENTIALITY = 0x10, ISC_USE_SUPPLIED_CREDS = 0x80, ISC_ALLOCATE = 0x100, ISC_STREAM = 0x8000,
     ISC_MANUAL_VALIDATION = 0x80000, SCH_MANUAL_VALIDATION = 8, SCH_NO_DEFAULT_CREDS = 0x10,
-    SCH_STRONG_CRYPTO = 0x400000,
+    SCH_STRONG_CRYPTO = 0x400000, SP_TLS12_CLIENT = 0x800,
 };
+
+static int schannel_acquire_credentials(sec_handle *handle)
+{
+    char *provider = "Microsoft Unified Security Protocol Provider";
+    const unsigned long flags = SCH_STRONG_CRYPTO | SCH_NO_DEFAULT_CREDS | SCH_MANUAL_VALIDATION;
+    sch_credentials cred = { 0 };
+    cred.version = 5;
+    cred.flags = flags;
+    long status = g_tls.AcquireCredentialsHandleA(0, provider, 2 /* outbound */, 0, &cred, 0, 0, handle, 0);
+    if (status == 0) {
+        static int reported_v5;
+        if (!__atomic_exchange_n(&reported_v5, 1, __ATOMIC_RELAXED))
+            lan_host_log("live: HTTPS using Windows Schannel v5 credentials");
+        return 1;
+    }
+    if (status != SEC_UNKNOWN_CREDENTIALS && status != SEC_UNSUPPORTED_FUNCTION && status != SEC_INVALID_PARAMETER)
+        return 0;
+
+    // Older Schannel can reject the v5 layout. Retry only here, before any handshake,
+    // and require TLS 1.2 even where the v4 system defaults include older protocols.
+    static int reported_fallback;
+    if (!__atomic_exchange_n(&reported_fallback, 1, __ATOMIC_RELAXED))
+        lan_host_log("live: HTTPS Schannel v5 credentials rejected, trying v4 with TLS 1.2");
+    sch_credentials_v4 legacy = { 0 };
+    legacy.version = 4;
+    legacy.flags = flags;
+    legacy.protocols = SP_TLS12_CLIENT;
+    return g_tls.AcquireCredentialsHandleA(0, provider, 2, 0, &legacy, 0, 0, handle, 0) == 0;
+}
 
 struct live_host_tls {
     live_host_socket sock;
     unsigned int timeout_ms;
+    void *ssl; // Set only for the explicitly selected OpenSSL provider.
+    int ssl_verified;
     sec_handle cred, ctx;
     int have_cred, have_ctx;
     sec_sizes sizes;
@@ -434,13 +477,10 @@ done:
     return engine;
 }
 
-static int verify_certificate(live_host_tls *tls)
+static int verify_server_certificate(live_host_tls *tls, const cert_context *cert)
 {
     // A null engine uses the system roots. Apply the SSL server policy to both trust sources
     // before accepting any application data, including after a renegotiation.
-    const cert_context *cert = 0;
-    if (g_tls.QueryContextAttributesA(&tls->ctx, SEC_REMOTE_CERT, &cert) != 0 || !cert)
-        return 0;
     char *eku = "1.3.6.1.5.5.7.3.1"; // id-kp-serverAuth
     cert_chain_para para = { sizeof(para), { 0, { 1, &eku } } };
     const cert_chain *chain = 0;
@@ -458,6 +498,15 @@ static int verify_certificate(live_host_tls *tls)
             && status.error == 0;
         g_tls.CertFreeCertificateChain(chain);
     }
+    return ok;
+}
+
+static int verify_certificate(live_host_tls *tls)
+{
+    const cert_context *cert = 0;
+    if (g_tls.QueryContextAttributesA(&tls->ctx, SEC_REMOTE_CERT, &cert) != 0 || !cert)
+        return 0;
+    int ok = verify_server_certificate(tls, cert);
     g_tls.CertFreeCertificateContext(cert);
     return ok;
 }
@@ -477,6 +526,8 @@ static int tls_wait(live_host_tls *tls, int reading, unsigned long long deadline
         return live_host_tcp_wait_readable(tls->sock, left) == 1;
     return live_host_tcp_wait_connect(tls->sock, left) == LIVE_HOST_OK;
 }
+
+#include "live_openssl_windows.inl"
 
 static int tls_fill(live_host_tls *tls, unsigned long long deadline)
 {
@@ -509,7 +560,7 @@ static void tls_keep_extra(live_host_tls *tls, unsigned long extra)
     tls->used = extra;
 }
 
-static int tls_handshake(live_host_tls *tls, unsigned long long deadline)
+static int tls_handshake(live_host_tls *tls, unsigned long long deadline, const char **error)
 {
     unsigned long flags = ISC_STREAM | ISC_CONFIDENTIALITY | ISC_USE_SUPPLIED_CREDS | ISC_ALLOCATE | ISC_MANUAL_VALIDATION;
     for (;;) {
@@ -533,11 +584,18 @@ static int tls_handshake(live_host_tls *tls, unsigned long long deadline)
             if (status != 0 && status != SEC_CONTINUE)
                 return 0;
             tls_keep_extra(tls, input[1].type == SEC_EXTRA ? input[1].size : 0);
-            if (status == 0)
-                return (attributes & ISC_CONFIDENTIALITY) && verify_certificate(tls) &&
-                    g_tls.QueryContextAttributesA(&tls->ctx, SEC_STREAM_SIZES, &tls->sizes) == 0 &&
+            if (status == 0) {
+                if (!(attributes & ISC_CONFIDENTIALITY))
+                    return 0;
+                if (!verify_certificate(tls)) {
+                    if (error)
+                        *error = "live: HTTPS certificate or hostname verification failed";
+                    return 0;
+                }
+                return g_tls.QueryContextAttributesA(&tls->ctx, SEC_STREAM_SIZES, &tls->sizes) == 0 &&
                     tls->sizes.maximum > 0 && tls->sizes.maximum <= sizeof(tls->plain) &&
                     (unsigned long long)tls->sizes.header + tls->sizes.maximum + tls->sizes.trailer <= sizeof(tls->outgoing);
+            }
             if (tls->used)
                 continue;
         }
@@ -566,16 +624,19 @@ const char *live_host_tls_connect(live_host_socket sock, const char *host, const
         error = "live: HTTPS could not load the trusted CA file";
         goto failed;
     }
-    sch_credentials cred = { 0 };
-    cred.version = 5;
-    cred.flags = SCH_STRONG_CRYPTO | SCH_NO_DEFAULT_CREDS | SCH_MANUAL_VALIDATION;
+    if (port_config_use_openssl()) {
+        error = openssl_connect(tls);
+        if (error)
+            goto failed;
+        *out = tls;
+        return 0;
+    }
     error = "live: HTTPS could not initialize Schannel credentials";
-    if (g_tls.AcquireCredentialsHandleA(0, "Microsoft Unified Security Protocol Provider", 2 /* outbound */,
-            0, &cred, 0, 0, &tls->cred, 0) != 0)
+    if (!schannel_acquire_credentials(&tls->cred))
         goto failed;
     tls->have_cred = 1;
-    error = "live: HTTPS TLS handshake or certificate/hostname verification failed";
-    if (!tls_handshake(tls, tls_deadline(tls)))
+    error = "live: HTTPS TLS handshake failed";
+    if (!tls_handshake(tls, tls_deadline(tls), &error))
         goto failed;
     *out = tls;
     return 0;
@@ -586,6 +647,8 @@ failed:
 
 int live_host_tls_send(live_host_tls *tls, const void *data, int size)
 {
+    if (tls->ssl)
+        return ossl_io(tls, OSSL_WRITE, (void *)data, size);
     unsigned long n = (unsigned long)size;
     if (n > tls->sizes.maximum)
         n = tls->sizes.maximum;
@@ -602,6 +665,8 @@ int live_host_tls_send(live_host_tls *tls, const void *data, int size)
 
 int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
 {
+    if (tls->ssl)
+        return ossl_io(tls, OSSL_READ, buffer, size);
     unsigned long long deadline = tls_deadline(tls);
     while (!tls->plain_size) {
         if (!tls->used && !tls_fill(tls, deadline))
@@ -631,7 +696,7 @@ int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
             }
         }
         tls_keep_extra(tls, extra);
-        if (status == SEC_RENEGOTIATE && !tls_handshake(tls, deadline))
+        if (status == SEC_RENEGOTIATE && !tls_handshake(tls, deadline, 0))
             return LIVE_HOST_FAILED;
     }
     unsigned int n = tls->plain_size < (unsigned int)size ? tls->plain_size : (unsigned int)size;
@@ -641,10 +706,15 @@ int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
     return (int)n;
 }
 
-int live_host_tls_pending(live_host_tls *tls) { return tls->plain_size || tls->used; }
+int live_host_tls_pending(live_host_tls *tls)
+{
+    return tls->ssl ? g_ssl.SSL_has_pending(tls->ssl) : tls->plain_size || tls->used;
+}
 
 void live_host_tls_close(live_host_tls *tls)
 {
+    if (tls->ssl)
+        g_ssl.SSL_free(tls->ssl);
     if (tls->have_ctx)
         g_tls.DeleteSecurityContext(&tls->ctx);
     if (tls->have_cred)

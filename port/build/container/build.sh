@@ -353,7 +353,7 @@ fi
 
     verify_windows_binaries() {
       local stage=$1 stubs_tsv=$2
-      echo "==> Verifying 64-bit Windows binaries (0 stubs, PE32+ x86-64, zero third-party DLLs, GUI launcher)..."
+      echo "==> Verifying 64-bit Windows binaries, executable imports and optional HTTPS libraries..."
       local fn_stubs
       fn_stubs=$(awk -F"\t" "\$1 == \"function\" { c++ } END { print c+0 }" "$stubs_tsv")
       if (( fn_stubs != 0 )); then
@@ -371,7 +371,8 @@ fi
         exit 1
       fi
       local allowed_dlls="KERNEL32.dll msvcrt.dll ADVAPI32.dll bcrypt.dll ntdll.dll USER32.dll SHELL32.dll GDI32.dll comdlg32.dll ole32.dll"
-      for rel in Halo3.exe bin/halo3.exe bin/xiso.exe bin/xex2pe.exe bin/shaderpack.exe bin/extract-odst-dlc.exe; do
+      for rel in Halo3.exe bin/halo3.exe bin/xiso.exe bin/xex2pe.exe bin/shaderpack.exe bin/extract-odst-dlc.exe \
+                 bin/openssl/libcrypto-3-x64.dll bin/openssl/libssl-3-x64.dll; do
         local p="$stage/$rel"
         local ptype
         ptype=$(file -b "$p")
@@ -379,10 +380,17 @@ fi
           echo "VERIFY FAIL: $rel must be 64-bit PE32+ x86-64 (got: $ptype)" >&2
           exit 1
         fi
-        local imports bad=""
+        local imports bad="" allowed="$allowed_dlls"
+        if [[ $rel == bin/openssl/* ]]; then
+          [[ $ptype == *"DLL"* ]] || { echo "VERIFY FAIL: $rel is not a DLL" >&2; exit 1; }
+          allowed="$allowed CRYPT32.dll WS2_32.dll"
+          if [[ $rel == bin/openssl/libssl-3-x64.dll ]]; then
+            allowed="$allowed libcrypto-3-x64.dll"
+          fi
+        fi
         imports=$(llvm-readobj --coff-imports "$p" | awk "/^[[:space:]]*Name:/ { print \$2 }" | sort -u)
         for dll in $imports; do
-          case " $allowed_dlls " in
+          case " $allowed " in
             *" $dll "*) ;;
             *) bad="$bad $dll" ;;
           esac
@@ -641,6 +649,8 @@ EOF
       cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
       chmod 0644 "$WIN_STAGE/bin/dxc/"*
       chmod 0755 "$WIN_STAGE/bin/dxc" "$WIN_STAGE/bin/dxc/dxc.exe"
+      install -d -m755 "$WIN_STAGE/bin/openssl"
+      install -m644 /opt/openssl-win64/{libcrypto-3-x64.dll,libssl-3-x64.dll,LICENSE.txt} "$WIN_STAGE/bin/openssl/"
       if [[ -f /src/port/data/pipeline_keys.bin ]]; then
         cp /src/port/data/pipeline_keys.bin       "$WIN_STAGE/bin/pipeline_keys.bin"
         chmod 0644 "$WIN_STAGE/bin/pipeline_keys.bin"
@@ -654,12 +664,13 @@ EOF
         printf "commit=%s\nversion=%s\nbuild_type=%s\nsource_date_epoch=%s\n" \
           "$HALO3_BUILD_COMMIT" "$version" "$build_type" "$SOURCE_DATE_EPOCH"
         sha256sum /src/port/build/container/{Containerfile,build.sh,build-sdl3.sh}
-        cat /etc/halo3-build-manifest
+        cat /etc/halo3-build-manifest /etc/openssl-win64-build.txt
       } > "$WIN_STAGE/BUILD_MANIFEST.txt"
       install -m644 /src/LICENSE "$WIN_STAGE/bin/LICENSE.txt"
-      # Only the Windows package exposes Direct3D to Halo Reloaded.
+      # Only Windows exposes Direct3D and the optional HTTPS provider to Halo Reloaded.
       sed "/^  .settings.: /r /src/port/packaging/windows_renderer.json.in" /src/recomplauncher.json > "$WIN_STAGE/recomplauncher.json"
       grep -q "display/renderer" "$WIN_STAGE/recomplauncher.json"
+      grep -q "network/https_provider" "$WIN_STAGE/recomplauncher.json"
       # Both Windows distributions install these files. Leave portable.txt and
       # all player-created files out of the repair manifest.
       (cd "$WIN_STAGE" && {

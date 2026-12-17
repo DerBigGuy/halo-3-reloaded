@@ -120,6 +120,11 @@ static const port_setting_descriptor k_network_rows[] = {
     { PORT_SETTING_MODDED_MAPS, "Modded Maps",
       "Load unsigned maps from trusted sources. Disables Halo 3 Online and System Link until turned off and restarted.",
       { "0", "1" }, { "Off", "On" } },
+#if defined(_WIN32)
+    { PORT_SETTING_HTTPS_PROVIDER, "HTTPS Provider (Beta)",
+      "Halo 3 Online uses Windows Schannel by default. If sign-in fails, try OpenSSL and restart the game.",
+      { "schannel", "openssl" }, { "Windows (Schannel)", "OpenSSL" } },
+#endif
 };
 
 // The Keyboard & Mouse page's settings ([input]): what the mouse does, the crouch key's mode and the preset the

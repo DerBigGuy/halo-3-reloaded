@@ -24,6 +24,8 @@ class ReportTests(unittest.TestCase):
         self.entries = {"BUILD_MANIFEST.txt": build.encode(), "VERSION": b"v1.2.3\n",
                         "Halo3.exe": b"launcher", "bin/halo3.exe": b"game", "bin/update.ps1": b"update"}
         self.entries.update({f"bin/dxc/{name}": b"fixture" for name in ("dxc.exe", "dxcompiler.dll", "dxil.dll")})
+        self.entries.update({f"bin/openssl/{name}": b"fixture" for name in
+                             ("libcrypto-3-x64.dll", "libssl-3-x64.dll", "LICENSE.txt")})
         self.entries["bin/shaderpack.exe"] = b"fixture"
         fragment = Path(__file__).resolve().parents[2] / "packaging/windows_renderer.json.in"
         self.entries["recomplauncher.json"] = ('{"settings": [' + fragment.read_text().strip().rstrip(",") + ']}').encode()
@@ -46,6 +48,15 @@ class ReportTests(unittest.TestCase):
         manifest.write_bytes(b"".join(row for row in manifest.read_bytes().splitlines(True) if b"dxc.exe" not in row))
         with self.assertRaisesRegex(ValueError, "Missing Windows shader tools"):
             generate(self.root, "release")
+
+    def test_missing_https_files(self):
+        manifest = self.root / FILES
+        rows = manifest.read_bytes().splitlines(True)
+        for filename in (b"libcrypto-3-x64.dll", b"libssl-3-x64.dll", b"openssl/LICENSE.txt"):
+            with self.subTest(filename=filename):
+                manifest.write_bytes(b"".join(row for row in rows if filename not in row))
+                with self.assertRaisesRegex(ValueError, "Missing Windows OpenSSL"):
+                    generate(self.root, "release")
 
     def test_compare(self):
         generate(self.root, "release")

@@ -39,6 +39,8 @@ def generate(folder, target, reference=None):
             "Missing core Windows files")
     require({"bin/dxc/dxc.exe", "bin/dxc/dxcompiler.dll", "bin/dxc/dxil.dll",
              "bin/shaderpack.exe", "recomplauncher.json"} <= files.keys(), "Missing Windows shader tools or settings")
+    require({"bin/openssl/libcrypto-3-x64.dll", "bin/openssl/libssl-3-x64.dll", "bin/openssl/LICENSE.txt"}
+            <= files.keys(), "Missing Windows OpenSSL libraries or licence")
     build = (folder / BUILD).read_bytes()
     require(hashlib.sha256(build).hexdigest() == files["BUILD_MANIFEST.txt"], "Build metadata mismatch")
     metadata = dict(line.split("=", 1) for line in build.decode().splitlines()[:4])
@@ -68,6 +70,12 @@ def generate(folder, target, reference=None):
                     [choice["set"][key] for choice in renderers[0]["choices"]] == ["auto", "vulkan", "d3d12", "d3d11"],
                     "Invalid Windows renderer choices")
             checks.append("Windows renderer choices and Direct3D compiler files")
+            providers = [field for field in settings if field.get("id") == "https_provider"]
+            key = "network/https_provider"
+            require(len(providers) == 1 and providers[0]["defaults"] == {key: "schannel"} and
+                    [choice["set"][key] for choice in providers[0]["choices"]] == ["schannel", "openssl"],
+                    "Invalid Windows HTTPS provider choices")
+            checks.append("Windows Schannel default, OpenSSL opt-in, libraries and licence")
             archive.read("portable.txt")  # Verify CRC for the untracked portable marker.
         checks.append("All portable archive entries and installed file hashes")
     comparison = "Not performed"

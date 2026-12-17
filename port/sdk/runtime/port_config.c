@@ -60,6 +60,7 @@ static const char *const k_window_modes[] = { "windowed", "borderless", "fullscr
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
 #if defined(_WIN32)
 static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", "d3d11", 0 };
+static const char *const k_https_providers[] = { "schannel", "openssl", 0 };
 #define PORT_RENDERER_COMMENT "the graphics API: auto (Vulkan), vulkan, d3d12 (Direct3D 12) or d3d11 (Direct3D 11);\n" \
                               "the game uses Vulkan when Direct3D cannot start"
 #else
@@ -178,6 +179,10 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "instead of in lockstep, when every player has a build that supports it: 1 on, 0 off" },
     { k_section_network, "modded_maps", "HALO3_MODDED_MAPS", k_kind_flag, 0, 0, 0, 0, "0",
       "allow unsigned maps offline and disable Halo 3 Online and System Link for this launch" },
+#if defined(_WIN32)
+    { k_section_network, "https_provider", "HALO3_HTTPS_PROVIDER", k_kind_choice, 0, 0, 0, k_https_providers, "schannel",
+      "Windows HTTPS for Halo 3 Online. Choose schannel (default) or openssl (experimental) and restart." },
+#endif
     { k_section_paths, "maps_dir", "HALO3_DISC", k_kind_path, 0, 0, 0, 0, "",
       "the game folder (with maps/ and bink/ in it), or its maps folder" },
     { k_section_paths, "shaders_pack", "HALO3_SHADER_PACK", k_kind_path, 0, 0, 0, 0, "",
@@ -250,6 +255,9 @@ static int exported(int setting)
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
            setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS &&
            setting != PORT_SETTING_CAMPAIGN_PREDICTED &&
+#if defined(_WIN32)
+           setting != PORT_SETTING_HTTPS_PROVIDER &&
+#endif
            setting != PORT_SETTING_MODDED_MAPS;
 }
 
@@ -1697,6 +1705,14 @@ PORT_MS_ABI int port_config_modded_maps(void)
 {
     return same(g_config.launch[PORT_SETTING_MODDED_MAPS], "1");
 }
+
+#if defined(_WIN32)
+// Use one provider for the entire session, including pooled HTTPS connections.
+PORT_MS_ABI int port_config_use_openssl(void)
+{
+    return same(g_config.launch[PORT_SETTING_HTTPS_PROVIDER], "openssl");
+}
+#endif
 
 // Keep each open file and its outstanding completions on the same reader.
 PORT_MS_ABI int port_config_native_streaming(void)

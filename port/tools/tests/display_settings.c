@@ -129,6 +129,34 @@ static int check_context_settings(void)
     port_config_init();
     CHECK(port_context_read(PORT_CONTEXT_BACKFILL, &row) && !row.enabled);
     CHECK(!port_context_change(PORT_CONTEXT_BACKFILL, 1) && port_config_bot_backfill() == 1);
+#if defined(_WIN32)
+    int network = -1, provider = -1;
+    for (int c = 0; c < count; ++c)
+        for (int r = 0; r < categories[c].row_count; ++r)
+            if (categories[c].rows[r].setting == PORT_SETTING_HTTPS_PROVIDER) {
+                CHECK(network == -1 && !strcmp(categories[c].title, "Network"));
+                network = c;
+                provider = r;
+            }
+    CHECK(network >= 0 && !port_config_use_openssl());
+    CHECK(port_settings_read(network, provider, 0, 0, 0, &row) && !strcmp(row.detail, "Windows (Schannel)"));
+    CHECK(port_settings_change(network, provider, 1));
+    CHECK(port_config_restart_pending(PORT_SETTING_HTTPS_PROVIDER) && !port_config_use_openssl());
+    launch_name = launch_value = NULL;
+    memset(&g_config, 0, sizeof(g_config));
+    port_config_init();
+    CHECK(port_config_use_openssl() && !port_config_restart_pending(PORT_SETTING_HTTPS_PROVIDER));
+    CHECK(port_settings_read(network, provider, 0, 0, 0, &row) && !strcmp(row.detail, "OpenSSL"));
+    CHECK(port_settings_change(network, provider, -1) && port_config_use_openssl());
+    memset(&g_config, 0, sizeof(g_config));
+    port_config_init();
+    CHECK(!port_config_use_openssl() && !port_config_restart_pending(PORT_SETTING_HTTPS_PROVIDER));
+    launch_name = "HALO3_HTTPS_PROVIDER";
+    launch_value = "openssl";
+    memset(&g_config, 0, sizeof(g_config));
+    port_config_init();
+    CHECK(port_config_use_openssl() && !port_settings_change(network, provider, -1));
+#endif
     return 0;
 }
 
