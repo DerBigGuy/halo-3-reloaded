@@ -60,7 +60,7 @@ game_sources() {
   find tu -name '*.cpp' -print0 | sort -z
   local src
   for src in port/sdk/*/*.cpp; do
-    case $src in port/sdk/d3d/vulkan_*.cpp|port/sdk/d3d/gpu_*.cpp|port/sdk/d3d/xenos_*.cpp|port/sdk/d3d/d3d12_*.cpp) continue ;; esac
+    case $src in port/sdk/d3d/vulkan_*.cpp|port/sdk/d3d/gpu_*.cpp|port/sdk/d3d/xenos_*.cpp|port/sdk/d3d/d3d12_*.cpp|port/sdk/d3d/d3d11_*.cpp) continue ;; esac
     printf '%s\0' "$src"
   done
 }
