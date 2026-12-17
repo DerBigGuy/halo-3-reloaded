@@ -613,6 +613,10 @@ extern "C" unsigned long cache_file_get_max_file_size(unsigned long mode)
         size = 0x22600000;
         break;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    // Direct I/O alone must not relax the normal retail map size limits.
+    return port_config_modded_maps() ? 0x7fffffff : size;
+#else
     unsigned char unlimited;
     if (CACHE_FILES_OVERRIDE == 0 && (CACHE_FILES_ENABLED == 0 || g_utility_drive_mounted != 0))
         unlimited = 0;
@@ -621,6 +625,7 @@ extern "C" unsigned long cache_file_get_max_file_size(unsigned long mode)
     if (unlimited == 0)
         return size;
     return 0x7fffffff;
+#endif
 }
 
 // @address 0x76b8a0 g_cache_tag_memory_base

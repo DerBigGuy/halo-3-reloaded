@@ -152,6 +152,14 @@ extern "C" long game_state_xenon_get_file_version(const char *path)
 
 bool game_state_read_from_file(long file_index)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    c_synchronized_long done(0);
+    c_synchronized_long bytes_read(0);
+    s_xenon_game_state_file *file = &xenon_game_state_globals.files[file_index];
+    if (async_read_position(file->file_handle, file->buffer, sizeof(file->buffer), 0, _async_category_none,
+            _async_priority_blocking_below_sound, &bytes_read, &done) == -1)
+        return false;
+#else
     bool success = false;
     c_synchronized_long done(0);
     c_synchronized_long bytes_read(0);
@@ -161,15 +169,15 @@ bool game_state_read_from_file(long file_index)
     cached_map_file_get_path((e_map_file_index)file_index, file_name, sizeof(file_name));
     async_read_position(file->file_handle, file->buffer, sizeof(file->buffer), 0, _async_category_none,
         _async_priority_blocking_below_sound, &bytes_read, &done);
+#endif
     async_block_until_done(&done, simple_yield_function, false, false, 0, 0);
 #if !defined(_XBOX) || defined(__clang__)
     if (bytes_read.peek() != sizeof(file->buffer))
         return false;
-    // Direct opens and cached-file scans share this read. Convert a disk
-    // header once, even when the SDK already supplied host-order fields.
+    // Convert a disk header once, even when the SDK supplied host-order fields.
     if (memcmp(file->buffer, "head", 4) == 0 && memcmp(&file->header.footer_signature, "foot", 4) == 0)
         cache_file_header_to_host(&file->header);
-    if (port_config_modded_maps())
+    // Check the actual source length for both retail and offline maps.
     {
         s_file_handle handle = { file->file_handle };
         c_synchronized_long size_done(0);
@@ -185,11 +193,12 @@ bool game_state_read_from_file(long file_index)
         }
         return cache_file_header_verify(&file->header, "direct read", false);
     }
-#endif
+#else
     if (bytes_read.peek() == sizeof(file->buffer) &&
         ::cache_file_header_verify((s_cache_file_header const *)file->buffer, (char const *)(file_name), false))
         success = true;
     return success;
+#endif
 }
 
 // @address 0x205b80 game_state_xenon_compare_file_times

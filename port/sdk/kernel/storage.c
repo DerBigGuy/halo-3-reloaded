@@ -5,7 +5,7 @@
 //                         <exe>/../../../local/h3disc, "./local/h3disc", ".", <HALO3_DATA>/disc, <HALO3_DATA>,
 //                         <user_data>/disc or <user_data>, the first with "maps" inside it; halo3.ini's maps_dir sets
 //                         HALO3_DISC: port/sdk/runtime/port_config.h);
-//   cache: / cache0:      utility partition 0 (cached maps, cached_fonts, preferences.dat), mounted by
+//   cache: / cache0:      utility partition 0 (cached_fonts, preferences.dat), mounted by
 //                         XMountUtilityDrive under <HALO3_DATA or user_data>/cache0;
 //   cache1:               utility partition 1 (autosaves, saved film snippets), mounted under .../cache1 when
 //                         utility_drive_get_mount_flags selects the dual-partition table (flag 0x10).
@@ -397,6 +397,24 @@ void PORT_MS_ABI port_mod_enumerate_info(port_mod_info_callback visit)
         port_write_error("modded maps: cannot scan local metadata directory\n");
 }
 
+// The loader resolves the same map for several handles. Report the physical
+// path once per change, after case matching and any offline replacement.
+static void port_log_map_path(const char *path, int mod)
+{
+    static char previous[PORT_STORAGE_PATH];
+    port_size bytes = port_str_len(path) + 1;
+    port_storage_lock();
+    int changed = __builtin_memcmp(previous, path, bytes) != 0;
+    if (changed)
+        __builtin_memcpy(previous, path, bytes);
+    port_storage_unlock();
+    if (changed) {
+        port_write_error(mod ? "modded maps: selected " : "port: map path ");
+        port_write_error(path);
+        port_write_error("\n");
+    }
+}
+
 int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STORAGE_PATH], unsigned long *error)
 {
     unsigned long dummy = 0;
@@ -419,6 +437,7 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
     char root[PORT_STORAGE_PATH];
     port_storage_lock();
     int ok = 0, denied = 0, forge_file = 0;
+    int map_source = drive == PORT_DRIVE_DISC;
     if (drive == PORT_DRIVE_DISC) {
         port_resolve_disc_locked();
         if (port_disc_present) {
@@ -437,6 +456,8 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
         else if (mount != 0) {
             ok = port_copy_trimmed_root(root, mount->root);
             forge_file = mount->forge_file;
+            // DLC is read-only. Writable saved content can also contain a sandbox.map.
+            map_source = mount->read_only;
         }
     }
     port_storage_unlock();
@@ -499,13 +520,14 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
         char candidate[PORT_STORAGE_PATH];
         if (port_mod_overlay(relative, candidate)) {
             __builtin_memcpy(host_path, candidate, port_str_len(candidate) + 1);
-            port_write_error("modded maps: selected ");
-            port_write_error(host_path);
-            port_write_error("\n");
+            port_log_map_path(host_path, 1);
             return 1;
         }
     }
     port_host_match_case(host_path, root_length);
+    if (access == PORT_STORAGE_READ && map_source &&
+        out_len > root_length + 4 && port_drive_equals(host_path + out_len - 4, 4, ".map"))
+        port_log_map_path(host_path, 0);
     return 1;
 }
 

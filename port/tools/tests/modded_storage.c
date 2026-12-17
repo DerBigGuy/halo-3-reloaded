@@ -34,7 +34,19 @@ char *test_environment(const char *key)
     return 0;
 }
 int PORT_MS_ABI port_config_modded_maps(void) { return offline; }
-void PORT_MS_ABI port_write_error(const char *s) { (void)s; }
+static char reported[PORT_STORAGE_PATH];
+static int reports, expect_path, replacement;
+void PORT_MS_ABI port_write_error(const char *s)
+{
+    if (expect_path) {
+        __builtin_memcpy(reported, s, port_str_len(s) + 1);
+        ++reports;
+        expect_path = 0;
+    } else if (same_path(s, "port: map path ") || same_path(s, "modded maps: selected ")) {
+        replacement = same_path(s, "modded maps: selected ");
+        expect_path = 1;
+    }
+}
 int port_host_directory_exists(const char *path) { return same_path(path, "disc") || same_path(path, "disc/maps"); }
 int port_host_executable_directory(char *p, unsigned long n) { (void)p; (void)n; return 0; }
 int port_host_user_data_directory(char *p, unsigned long n) { (void)p; (void)n; return 0; }
@@ -80,11 +92,14 @@ int main(void)
     unsigned long error;
     const char *map = "d:\\maps\\example.map";
     CHECK(port_storage_path(map, PORT_STORAGE_READ, path, &error) && same_path(path, "disc/maps/example.map"));
+    CHECK(port_storage_path("game:/maps/example.map", PORT_STORAGE_READ, path, &error));
+    CHECK(reports == 1 && !replacement && same_path(reported, "disc/maps/example.map"));
     CHECK(!port_mod_map_is_overlay(map) && !port_mod_map_exists("example"));
     port_mod_enumerate_info(record);
     CHECK(!visits && !dirs);
     offline = 1;
     CHECK(port_storage_path(map, PORT_STORAGE_READ, path, &error) && same_path(path, "data/mods/maps/example.map"));
+    CHECK(reports == 2 && replacement && same_path(reported, "data/mods/maps/example.map"));
     CHECK(port_mod_map_is_overlay(map) && port_mod_map_exists("example"));
     CHECK(!port_mod_map_is_overlay("dlc:\\maps\\example.map"));
     CHECK(!port_mod_map_is_overlay("d:\\maps\\info\\example.map"));
@@ -93,6 +108,17 @@ int main(void)
     CHECK(port_storage_path("d:\\maps\\stock.map", PORT_STORAGE_READ, path, &error) && same_path(path, "disc/maps/stock.map"));
     CHECK(port_storage_path("d:\\maps\\info\\example.mapinfo", PORT_STORAGE_READ, path, &error) &&
         same_path(path, "disc/maps/info/example.mapinfo"));
+    CHECK(reports == 3 && !replacement && same_path(reported, "disc/maps/stock.map"));
+    CHECK(!port_storage_mount("dlc", "content/pack", 1));
+    CHECK(port_storage_path("dlc:\\maps\\example.map", PORT_STORAGE_READ, path, &error));
+    CHECK(reports == 4 && !replacement && same_path(reported, "content/pack/maps/example.map"));
+    CHECK(port_storage_path("dlc:\\sandbox.map", PORT_STORAGE_READ, path, &error));
+    CHECK(reports == 5 && same_path(reported, "content/pack/sandbox.map"));
+    CHECK(!port_storage_unmount("dlc"));
+    CHECK(!port_storage_mount("save", "content/save", 0));
+    CHECK(port_storage_path("save:\\sandbox.map", PORT_STORAGE_READ, path, &error));
+    CHECK(reports == 5 && same_path(path, "content/save/sandbox.map"));
+    CHECK(!port_storage_unmount("save"));
     port_mod_enumerate_info(record);
     CHECK(visits == 2 && dirs == 1 && !unexpected_writes);
 

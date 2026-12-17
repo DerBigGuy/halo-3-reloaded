@@ -34,6 +34,19 @@ The **Modded Maps** setting applies to the level cache files described below. Le
 
 Use a build that includes the local mods directory. Earlier builds with the Modded Maps switch still checked the header digest and did not scan this directory. This feature handles Xbox 360 Halo 3 cache files. Forge variants use the game's saved-content system.
 
+## Find the map the game uses
+
+The PC loader reads the selected disc's `maps` directory directly. A level supplied by DLC can use its mounted package. Look for `port: map path` in `halo3.log` to see the resolved path. A path in the log records a lookup and does not guarantee that the file passed validation.
+
+With **Modded Maps** enabled, an edited file in `mods/maps` takes priority over a disc map with the same name. Look for `modded maps: selected` and the full replacement path. Put only the maps you change there. Other levels keep using the disc or their own content packages. Restart the game after editing a map because it can keep the file open during a session.
+
+Earlier PC builds reserved up to 3,305 MiB per data folder for numbered Xbox cache files. The direct loader ignores those files and leaves them in place. After switching builds, close the game and back up any personal edits before removing only the old numbered slots if you need the space.
+
+- `cache0/cache000.map` through `cache0/cache009.map`
+- `cache1/cache010.map` through `cache1/cache014.map`
+
+Keep both folders and all other files. They can contain preferences, autosaves and film data. Older builds can recreate the numbered slots.
+
 ## Try a replacement first
 
 1. Make a copy of a map from your own extracted disc and edit the copy. Keep the original filename.

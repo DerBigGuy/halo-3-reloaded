@@ -1,7 +1,6 @@
 // blamlibxbox/cache_files_windows.obj: from the records 0x81ac8 0x81c70 0x81dc8 0x81e90 0x81f88 0x84310 0x1b3790 0x1f3018 0x1f31c0 0x1f3228 0x1f33e8 0x1f3500 0x1f36d8 0x1f3828 0x1f38b8 0x1f39b8 0x1f3a00 0x1f3b00 0x1f3bf8 0x1f3df8 0x1f43d0 0x1f4460 0x1f44c8 0x1f4530 0x1f4698 0x1f46e8 0x1f4778 0x1f5280 0x1f5390 0x1f54c8 0x1f5750 0x1f5828 0x1f5970 0x1f5aa0 0x1f5af0 0x1f5c40 0x1f5ca8 0x1f5d50 0x70b8c0 0x1f4848
 #include "cache/cache_files_windows_async.h"
 #include "cache/cache_file_byte_swap.h"
-#include "cache/cache_file_mods.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "cache/cache_file_lifecycle.h"
 #endif
@@ -276,9 +275,10 @@ extern "C" long cached_map_file_read_header(long index, long offset, long size, 
 void cached_map_files_delete(enum e_map_file_index first_index, enum e_map_file_index last_index)
 {
 #if !defined(_XBOX) || defined(__clang__)
-    if (port_config_modded_maps())
-        return;
-#endif
+    // PC maps are read in place. Leave old slots alone even on a language change.
+    (void)first_index;
+    (void)last_index;
+#else
 bool deleted=false;
 int index=((int)first_index);
 if(index<((int)last_index)) {
@@ -300,6 +300,7 @@ if(deleted&&g_utility_drive_mounted!=0) {
 XFlushUtilityDrive();
 }
 return;
+#endif
 }
 
 // @address 0x8c3f07 g_cache_files_globals
@@ -993,13 +994,13 @@ bool s_cache_files_windows_stream_state::read(c_basic_buffer<void> source, c_bas
 // @address 0x2038b8 cache_files_windows_initialize
 extern "C" void cache_files_windows_initialize(void)
 {
-    CACHE_FILES_OVERRIDE = !CACHE_FILES_ENABLED || !g_utility_drive_mounted;
 #if !defined(_XBOX) || defined(__clang__)
+    // The disc is already on disk. Use the engine's direct, read-only handles
+    // instead of reserving 15 Xbox copy slots in each PC data directory.
+    CACHE_FILES_OVERRIDE = true;
     g_cache_files_windows_stopping = false;
-    // Use the engine's read-only direct-file path and session-local handles.
-    // Never import unsigned maps into the signed cache slots or reuse retail copies.
-    if (port_config_modded_maps())
-        CACHE_FILES_OVERRIDE = true;
+#else
+    CACHE_FILES_OVERRIDE = !CACHE_FILES_ENABLED || !g_utility_drive_mounted;
 #endif
     memset(&xenon_game_state_globals, 0, sizeof(xenon_game_state_globals));
     memset(&g_cache_files_windows_pending_load, 0, sizeof(g_cache_files_windows_pending_load));
