@@ -90,6 +90,18 @@ PORT_MS_ABI int port_live_startup(void);
 PORT_MS_ABI void port_live_cleanup(void);
 PORT_MS_ABI unsigned long long port_live_xuid(void);
 PORT_MS_ABI const char *port_live_gamertag(void);
+
+// Published once by the registration worker, immutable for the process lifetime. The renderer only reads it.
+#define PORT_MOTD_JPEG_MAX 0xf000u
+typedef struct port_startup_motd {
+    unsigned long long xuid;
+    char title[64], body[512];
+    unsigned int jpeg_size;
+    unsigned char jpeg[PORT_MOTD_JPEG_MAX];
+} port_startup_motd;
+PORT_MS_ABI const port_startup_motd *port_live_startup_motd(void);
+void port_live_startup_motd_shown(void);
+void port_live_cancel_startup_motd(void);
 int port_live_user_enabled(unsigned int user_index);
 PORT_MS_ABI int port_live_user_signed_in(unsigned int user_index);
 int port_live_user_connecting(unsigned int user_index);

@@ -183,6 +183,9 @@ typedef struct guide_device {
 // Game Invite toast shows, as the console's Guide opens the notification it shows), over the menu and Messages.
 #define GUIDE_MENU_INVITE 0x00000001ul
 
+// Internal message box style. Passed to the in-game renderer through guide_view_pane::page_arg.
+#define GUIDE_MESSAGE_STARTUP_MOTD 0x00000001u
+
 typedef struct guide_request guide_request;
 struct guide_request {
     // GUIDE_KIND_BLADE: the player of a gamercard, review or friend request
@@ -222,6 +225,7 @@ int guide_interactive(void);
 // is open or has completed at once (non-interactive), ERROR_ACCESS_DENIED (5) when a guide dialog shows already, or
 // ERROR_INVALID_PARAMETER (87) for a request that cannot be shown.
 PORT_MS_ABI unsigned int guide_open(const guide_request *request);
+PORT_MS_ABI void port_guide_startup_motd_update(int menu_ready);
 // The Guide button pressed on controller `user` (xam.c): opens the menu when nothing shows and the guide is interactive,
 // closes the guide when it shows and the press is one of its controllers'. Returns whether the press was used.
 int guide_button(unsigned long user);

@@ -82,6 +82,8 @@ for src in "$guide_src" "$atlas_src" "$probe"/extra/*.cpp; do
      [ "$repo/port/sdk/runtime/hd_font.h" -nt "$obj" ] ||
      [ "$repo/port/sdk/d3d/ui_atlas.h" -nt "$obj" ] ||
      [ "$repo/port/probe/extra/hd_text_atlas.h" -nt "$obj" ] ||
+     [ "$repo/port/probe/extra/guide_startup_motd.inl" -nt "$obj" ] ||
+     [ "$repo/port/sdk/online/live.h" -nt "$obj" ] ||
      [ "$repo/port/sdk/xam/guide_ingame.h" -nt "$obj" ]; then
     echo "probe: compile extra $(basename "$src")"
     eval "clang++ --target=i686-linux-gnu $(get DEFINES) $(get INCLUDES) $(get FLAGS) -include '$repo/port/sdk/runtime/port_abi.h' -iquote '$repo/port/sdk' -c '$src' -o '$obj'"

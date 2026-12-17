@@ -65,6 +65,7 @@
 #include "cache/tag_resource_cache_thread_lock.h"
 #include "multithreading/thread_tls.h"
 #include "d3d/d3dx_decode.h"
+#include "online/live.h"
 #include "runtime/port_config.h"
 #include "guide_controller_icon.h"
 #include "guide_layout.h"
@@ -866,7 +867,7 @@ static wchar_t guide_prompt_character(bool kbm, wchar_t button)
 
 // A legend's button glyph (gamepad) or keycap (KBM) and its label; returns total width.
 static float draw_prompt(const s_frame *frame, bool kbm, wchar_t glyph, const char *label, float x,
-    float y_center, unsigned long color)
+    float y_center, unsigned long color, bool centered = false)
 {
     const float line_top = y_center - k_line_body * 0.5f - 1.0f;
     wchar_t wide[GUIDE_LABEL + 2];
@@ -878,6 +879,8 @@ static float draw_prompt(const s_frame *frame, bool kbm, wchar_t glyph, const ch
     }
     to_wide(label, wide + prefix, GUIDE_LABEL, true);
     const float width = text_width(frame, wide, k_font_body);
+    if (centered)
+        x -= width * 0.5f;
     text(frame, wide, k_font_body, x, line_top, x + width + 8.0f, line_top + k_line_body + 4.0f, color,
          _text_justification_left, false);
     return width;
@@ -1020,31 +1023,39 @@ static unsigned long ui_fill_color_dithered(unsigned long color, unsigned int x,
     return (color & 0xff000000u) | (quant((color >> 16) & 0xffu) << 16) | (quant((color >> 8) & 0xffu) << 8) |
            quant(color & 0xffu);
 }
-// Decodes and uploads the embedded clean-room Xbox 360 "?" controller PNG once per D3D device.
-static IDirect3DTexture9 *disconnected_controller_texture(IDirect3DDevice9 *device)
+// Each immutable picture is decoded and tiled once per D3D device.
+struct s_guide_picture
 {
-    static IDirect3DDevice9 *cached_device = NULL;
-    static IDirect3DTexture9 *cached_texture = NULL;
-    static bool cached_uploaded = false;
-    if (device != cached_device) {
-        cached_uploaded = false;
-        cached_device = device;
+    IDirect3DDevice9 *device;
+    IDirect3DTexture9 *texture;
+    bool uploaded, invalid;
+};
+
+static IDirect3DTexture9 *guide_picture_texture(s_guide_picture *picture, const void *bytes, uint32_t size)
+{
+    if (picture->invalid)
+        return NULL;
+    IDirect3DDevice9 *device = c_rasterizer::get_device();
+    if (device != picture->device) {
+        picture->uploaded = false;
+        picture->device = device;
     }
-    if (cached_uploaded)
-        return cached_texture;
+    if (picture->uploaded)
+        return picture->texture;
 
     s_port_image_info info = {};
     uint32_t *source = NULL;
-    if (!port_image_decode(k_guide_controller_disconnected_png, sizeof(k_guide_controller_disconnected_png), &info,
-                           &source))
+    if (!port_image_decode(bytes, size, &info, &source)) {
+        picture->invalid = true;
         return NULL;
+    }
     if (info.width > 0 && info.height > 0) {
-        if (!cached_texture)
-            cached_texture = static_cast<IDirect3DTexture9 *>(D3DDevice_CreateTexture(
+        if (!picture->texture)
+            picture->texture = static_cast<IDirect3DTexture9 *>(D3DDevice_CreateTexture(
                 info.width, info.height, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, D3DRTYPE_TEXTURE));
-        if (cached_texture) {
+        if (picture->texture) {
             D3DLOCKED_RECT lock = {};
-            cached_texture->LockRect(0, &lock, NULL, 0);
+            picture->texture->LockRect(0, &lock, NULL, 0);
             if (lock.pBits != NULL && lock.Pitch >= (int)(info.width * sizeof(uint32_t))) {
                 uint32_t *dest = static_cast<uint32_t *>(lock.pBits);
                 const unsigned int pitch = (unsigned int)lock.Pitch / sizeof(*dest);
@@ -1054,13 +1065,13 @@ static IDirect3DTexture9 *disconnected_controller_texture(IDirect3DDevice9 *devi
                         dest[XGAddress2DTiledOffset(x, y, pitch, sizeof(*dest))] =
                             ui_fill_color_dithered(row[x], x, y);
                 }
-                cached_uploaded = true;
+                picture->uploaded = true;
             }
-            cached_texture->UnlockRect(0);
+            picture->texture->UnlockRect(0);
         }
     }
     free(source);
-    return cached_uploaded ? cached_texture : NULL;
+    return picture->uploaded ? picture->texture : NULL;
 }
 
 extern "C" void *port_get_slopbox_live_logo_texture(void)
@@ -1106,13 +1117,10 @@ extern "C" void *port_get_slopbox_live_logo_texture(void)
     return cached_uploaded ? cached_texture : NULL;
 }
 
-static bool draw_disconnected_controller_icon(const s_frame *frame, float cx, float cy, float authored_w,
-    float authored_h, unsigned long color)
+static bool draw_guide_picture(const s_frame *frame, IDirect3DTexture9 *texture, float cx, float cy,
+    float authored_w, float authored_h, unsigned long color)
 {
-    if (!frame->white.valid())
-        return false;
-    IDirect3DTexture9 *texture = disconnected_controller_texture(c_rasterizer::get_device());
-    if (!texture)
+    if (!frame->white.valid() || !texture)
         return false;
 
     const float w = (float)floor(authored_w * frame->scale + 0.5f);
@@ -1128,6 +1136,15 @@ static bool draw_disconnected_controller_icon(const s_frame *frame, float cx, fl
     screen_quad(frame, c_rasterizer_texture_ref(texture), xs, ys, us, vs, colors);
     c_rasterizer::set_sampler_texture(0, frame->white);
     return true;
+}
+
+static bool draw_disconnected_controller_icon(const s_frame *frame, float cx, float cy, float authored_w,
+    float authored_h, unsigned long color)
+{
+    static s_guide_picture picture = {};
+    return draw_guide_picture(frame,
+        guide_picture_texture(&picture, k_guide_controller_disconnected_png, sizeof(k_guide_controller_disconnected_png)),
+        cx, cy, authored_w, authored_h, color);
 }
 
 // Clean Xbox 360 / Halo 2-inspired 2x2 4-way Sign-In grid (P1 TL, P2 TR, P3 BL, P4 BR).
@@ -1317,8 +1334,14 @@ static void draw_home(s_frame *frame, const guide_view_pane *pane, float left, f
         text_block(frame, pane->hint, k_font_small, x0, bottom - 78.0f, x1, k_line_small, 3, k_hilite);
 }
 
+#include "guide_startup_motd.inl"
+
 static void draw_guide(s_frame *frame, const guide_view *view, bool interactive, float card[2])
 {
+    if (startup_motd_showing(view)) {
+        draw_startup_motd(frame, view, interactive);
+        return;
+    }
     const bool multi = view->pane_count > 1;
     const bool signin_grid = view->pane_count == GUIDE_PANES && view->panes[0].page == GUIDE_PAGE_SIGNIN_GRID;
     for (long i = 0; i < view->pane_count; i++)
@@ -2601,7 +2624,8 @@ extern "C" void guide_ingame_ui_render(void)
     guide = guide && state->view.pane_count > 0 && drawable;
     // a toast, over the guide (asked every frame, the guide shown or not: its clock runs in drawable frames)
     guide_toast toast;
-    const bool toast_shows = guide_ingame_toast_frame(now, drawable, &toast) != 0;
+    // Hold other notifications until the player dismisses the full-screen announcement.
+    const bool toast_shows = guide_ingame_toast_frame(now, drawable && !(guide && startup_motd_showing(&state->view)), &toast) != 0;
     // Game Controls' view switch and keyboard map, under the guide (it is not drawn while the guide shows)
     controls_map_view map_view;
     int map_hover = 0;

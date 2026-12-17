@@ -59,6 +59,7 @@
 #include "main/game_preferences_game_setup_copy.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "interface/c_gui_text_widget.h"
+#include "interface/user_interface_startup_motd.h"
 #include "../../port/sdk/runtime/port_config.h"
 
 extern "C" unsigned long XShowGuideUI(unsigned long user_index);
@@ -310,6 +311,10 @@ static void gui_screen_main_menu_show_release_version(c_gui_screen_widget *scree
 }
 #endif
 
+#if !defined(_XBOX) || defined(__clang__)
+static __forceinline bool gui_screen_main_menu_input_suppressed();
+#endif
+
 void c_main_menu_screen_widget::update(unsigned long current_milliseconds)
 {
     bool dirty = false;
@@ -326,9 +331,6 @@ void c_main_menu_screen_widget::update(unsigned long current_milliseconds)
         memcpy(this->block, identifiers, sizeof(identifiers));
         dirty = true;
     }
-    // TU2-STAGE3 (ui-lobby) DEFERRED: TU2 (12070) 0x4c0820 calls 0x4c14d0 here (pump the motd_popup.bin download)
-    // and 0x4c15e8 before the display-group update below (post the MOTD popup screen 0x10005). The MOTD popup
-    // feature is not ported yet; see D:/data/halo3/tu2/stage3/notes/ui-lobby.md.
 
     if (gui_screen_main_menu_signed_in_count() != g_main_menu_last_active_count ||
         gui_screen_main_menu_persistent_mask() != g_main_menu_last_persistent_mask ||
@@ -392,11 +394,19 @@ void c_main_menu_screen_widget::update(unsigned long current_milliseconds)
     c_gui_screen_widget::update(current_milliseconds);
 #if !defined(_XBOX) || defined(__clang__)
     gui_screen_main_menu_show_release_version(this); // after the screen's update, which sets its text from the disc
+    // TU2's startup MOTD. Only present it while this menu owns input, after the intro and loading screen.
+    if (!waiting_for_intro && !locked_down && !(bink_globals.active && bink_globals.enabled) &&
+        !g_main_render_loading_globals.initialized && !gui_screen_main_menu_input_suppressed() &&
+        g_window_manager.get_topmost_screen(_console_window) == this && !transitioning_in() && !transitioning_out())
+        port_guide_startup_motd_update(1);
 #endif
 }
 
 void c_main_menu_screen_widget::dispose()
 {
+#if !defined(_XBOX) || defined(__clang__)
+    port_guide_startup_motd_update(0);
+#endif
     c_gui_screen_widget::dispose();
 }
 

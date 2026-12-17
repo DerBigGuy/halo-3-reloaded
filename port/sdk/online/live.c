@@ -2304,6 +2304,8 @@ static void refresh_relay_if_due(void)
         port_live_post(relay_ticket_job, &generation, sizeof(generation));
 }
 
+#include "live_startup_motd.inl"
+
 // Shows a server-pushed announcement/maintenance toast once per unique notice id (carried on POST /xlive/v1/players).
 static void handle_server_notice(const char *resp)
 {
@@ -2326,6 +2328,10 @@ static void handle_server_notice(const char *resp)
     if (hint_val == 0 || !json_read_string(hint_val, hint, sizeof(hint)))
         hint[0] = 0;
 
+    // A pending popup can still be cancelled by leaving the first menu. In that case the next heartbeat
+    // can deliver the short alert if it is still live. Only record an ID when actually queuing the alert.
+    if (motd_covers_notice(id))
+        return;
     int is_new = 0;
     live_host_lock();
     if (str_len(id) != str_len(g_live.last_notice_id) ||
@@ -2356,7 +2362,7 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
     for (int i = 0; i < 6; i++)
         machine_id |= ((u64)mac[i]) << ((5 - i) * 8);
 
-    char body[768];
+    char body[832];
     sbuf b;
     sb_init(&b, body, sizeof(body));
     sb_str(&b, "{\"xuid\":\"");
@@ -2373,6 +2379,14 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
     sb_u64(&b, port);
     if (new_instance)
         sb_str(&b, ",\"newInstance\":true");
+    char *startup = 0;
+    if (new_instance && token && token[0] && guide_ingame_wanted() && motd_begin()) {
+        startup = (char *)lan_host_pages_alloc(MOTD_RESPONSE_CAP);
+        if (startup)
+            sb_str(&b, ",\"startupMotd\":true");
+        else
+            port_live_cancel_startup_motd();
+    }
     if (token != 0 && token[0] != 0) { // an account's player (not a guest): what they are doing, for their friends
         char activity[PORT_LIVE_ACTIVITY_MAX], look[PORT_LIVE_LOOK_MAX];
         live_host_lock();
@@ -2398,11 +2412,17 @@ static int register_player_for(u64 xuid, const char *gamertag, const char *token
     }
     sb_str(&b, "}");
 
-    char resp[1024];
-    int status = live_http_request_auth("POST", "/xlive/v1/players", body, token, resp, sizeof(resp));
-    if (status >= 200 && status < 300 && token != 0 && token[0] != 0)
+    char small[1024];
+    char *resp = startup ? startup : small;
+    int status = live_http_request_auth("POST", "/xlive/v1/players", body, token, resp, startup ? MOTD_RESPONSE_CAP : sizeof(small));
+    const int registered = status >= 200 && status < 300;
+    if (startup)
+        motd_finish(startup, xuid, registered);
+    if (registered && token != 0 && token[0] != 0)
         handle_server_notice(resp);
-    return (status >= 200 && status < 300) ? 0 : -1;
+    if (startup)
+        lan_host_pages_free(startup, MOTD_RESPONSE_CAP);
+    return registered ? 0 : -1;
 }
 
 static int register_player(unsigned int user_index, int new_instance)

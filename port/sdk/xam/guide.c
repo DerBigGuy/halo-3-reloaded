@@ -3518,7 +3518,10 @@ PORT_MS_ABI unsigned int guide_open(const guide_request *request)
             if (page == GUIDE_PAGE_SIGNIN)
                 pane->signin_user = (int)request->user;
             break;
-        case GUIDE_KIND_MESSAGE_BOX: page = GUIDE_PAGE_MESSAGE_BOX; break;
+        case GUIDE_KIND_MESSAGE_BOX:
+            page = GUIDE_PAGE_MESSAGE_BOX;
+            blade = (int)(request->flags & GUIDE_MESSAGE_STARTUP_MOTD);
+            break;
         case GUIDE_KIND_DEVICE_SELECTOR: page = GUIDE_PAGE_DEVICES; break;
         case GUIDE_KIND_BLADE: page = GUIDE_PAGE_BLADE; blade = request->blade; break;
         case GUIDE_KIND_KEYBOARD: page = GUIDE_PAGE_KEYBOARD; break;
@@ -3563,6 +3566,59 @@ PORT_MS_ABI unsigned int guide_open(const guide_request *request)
     }
     run_effects(&fx);
     return GUIDE_ERROR_SUCCESS;
+}
+
+// Main-menu thread only. The Guide owns input, including the release of the button used for sign-in.
+// A pending registration may complete after this screen goes away. Never interrupt a later menu or game.
+PORT_MS_ABI void port_guide_startup_motd_update(int menu_ready)
+{
+    enum { waiting, shown, finished };
+    static int state;
+    if (!menu_ready) {
+        if (state == finished)
+            return;
+        if (state != shown)
+            port_live_cancel_startup_motd();
+        else if (guide_showing()) {
+            guide_effects fx;
+            effects_init(&fx);
+            guide_lock();
+            if (g_guide.open && g_guide.request.kind == GUIDE_KIND_MESSAGE_BOX &&
+                (g_guide.request.flags & GUIDE_MESSAGE_STARTUP_MOTD))
+                end_request(&fx, GUIDE_RESULT_CANCELLED, 0);
+            guide_unlock();
+            run_effects(&fx);
+        }
+        state = finished;
+        return;
+    }
+    if (state != waiting)
+        return;
+    const port_startup_motd *motd = port_live_startup_motd();
+    if (!motd || guide_showing() || !guide_ingame_live())
+        return;
+    if (!guide_ingame_wanted() || !guide_interactive()) {
+        port_live_cancel_startup_motd();
+        state = finished;
+        return;
+    }
+    for (unsigned int user = 0; user < GUIDE_PANES; ++user) {
+        if (!port_live_user_signed_in(user) || port_live_user_xuid(user) != motd->xuid)
+            continue;
+        guide_request request = {0};
+        request.kind = GUIDE_KIND_MESSAGE_BOX;
+        request.flags = GUIDE_MESSAGE_STARTUP_MOTD;
+        request.user = user;
+        request.button_count = 1;
+        copy(request.buttons[0], GUIDE_LABEL, "Continue");
+        copy(request.title, GUIDE_LABEL, motd->title);
+        copy(request.text, GUIDE_TEXT, motd->body);
+        if (guide_open(&request) == GUIDE_ERROR_SUCCESS) {
+            port_live_startup_motd_shown();
+            state = shown;
+        }
+        return;
+    }
 }
 
 PORT_MS_ABI int port_guide_show_keyboard(keyboard_ui_host_request *request, unsigned int user)
