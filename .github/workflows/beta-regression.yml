@@ -70,6 +70,11 @@ jobs:
           clang -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude \
             port/tools/tests/achievement_sync.c -o "$RUNNER_TEMP/achievement-sync"
           "$RUNNER_TEMP/achievement-sync"
+      - name: Verify Linux crash addresses without raising a signal
+        run: |
+          clang -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections port/tools/tests/linux_image_base.c \
+            -ldl -pthread -o "$RUNNER_TEMP/linux-image-base"
+          "$RUNNER_TEMP/linux-image-base"
       - name: Compile Linux standalone launcher and check controller mappings
         run: |
           sudo apt-get update -qq
