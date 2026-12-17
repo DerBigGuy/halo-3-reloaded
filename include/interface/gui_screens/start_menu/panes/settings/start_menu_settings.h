@@ -42,7 +42,7 @@ public:
 protected:
     virtual bool controller_event_should_go_to_parent(const c_controller_input_message *message) { return true; }
 #if !defined(_XBOX) || defined(__clang__)
-    bool m_pc_defaults_restored;
+    enum e_pc_reset_state : unsigned char { _pc_reset_idle, _pc_reset_confirm, _pc_reset_done } m_pc_reset_state;
 #endif
 };
 

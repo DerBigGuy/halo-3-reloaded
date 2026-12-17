@@ -973,7 +973,7 @@ static void start_menu_settings_add_reset_slot(c_gui_list_widget *list)
 
 void c_start_menu_settings::initialize_datasource()
 {
-    m_pc_defaults_restored = false;
+    m_pc_reset_state = _pc_reset_idle;
     c_gui_screen_widget::initialize_datasource();
     c_gui_list_widget *list = get_child_list_widget(_start_menu_string_start_menu_items);
     long index;
@@ -1057,14 +1057,16 @@ void c_start_menu_settings::update(unsigned long current_milliseconds)
         c_gui_text_widget *description = static_cast<c_gui_text_widget *>(gui_widget_find_child_by_name(group, _gui_text_widget));
         if (description)
         {
-            if (m_pc_defaults_restored && hint == PORT_SETTINGS_HINT_ID + count)
+            if (m_pc_reset_state == _pc_reset_confirm && hint == PORT_SETTINGS_HINT_ID + count)
+                description->set_text(L"Reset PC options to their defaults? Select again to confirm or move away to cancel.");
+            else if (m_pc_reset_state == _pc_reset_done && hint == PORT_SETTINGS_HINT_ID + count)
                 description->set_text(L"PC defaults restored. Keyboard & Mouse, in Game Controls, has its own reset.");
             else
                 description->set_text_from_string_id(this, hint);
         }
     }
     if (hint != PORT_SETTINGS_HINT_ID + count)
-        m_pc_defaults_restored = false;
+        m_pc_reset_state = _pc_reset_idle;
 #endif
 }
 
@@ -1082,11 +1084,17 @@ bool c_start_menu_settings::handle_list_item_chosen(
         long category = choice - PORT_SETTINGS_TITLE_ID;
         if (category == count)
         {
-            port_settings_reset_defaults();
-            m_pc_defaults_restored = true;
+            if (m_pc_reset_state == _pc_reset_confirm)
+            {
+                m_pc_reset_state = _pc_reset_done;
+                port_settings_reset_defaults();
+            }
+            else
+                m_pc_reset_state = _pc_reset_confirm;
             return true;
         }
     }
+    m_pc_reset_state = _pc_reset_idle;
     long pane = NONE;
     if (list == _start_menu_string_start_menu_items && data && port_input_last_source_is_kbm() &&
         data->get_string_id_value(item->get_element_handle(), _start_menu_string_screen_name, &pane) &&
