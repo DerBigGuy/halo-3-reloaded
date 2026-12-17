@@ -2734,6 +2734,7 @@ struct s_bot_shipped_map {
     const unsigned int *data;
 };
 #include "mp_bots_shipped.inl"
+#include "mp_bots_profile_lookup.inl"
 #include "mp_bots_surface.inl"
 
 // The oldest rules a shipped map may have been made under and still be used (6: the first shipped maps).
@@ -3169,6 +3170,17 @@ static bool bot_map_memory_begin(void)
         surf_reset();
         if (size > spec_end)
             surf_file_read(g_map_file_buffer + spec_end, size - spec_end, count);
+        if (g_surf.ready && file_specials > 0 && header->file_version == k_bot_map_file_version) {
+            const unsigned char *tail = (const unsigned char *)(in + count) + sizeof(s_bot_training);
+            bot_profile_bind(g_map_memory.map_id, (const unsigned char *)in, sizeof(*in) * count,
+                             tail, (unsigned int)(g_map_file_buffer + size - tail));
+            if (bot_tele_on()) {
+                char line[96];
+                csnzprintf(line, sizeof(line), "botsim profiles map=%ld count=%d\n",
+                           g_map_memory.map_id, g_bot_profile_count);
+                bot_tele_out(line);
+            }
+        }
         surf_log(g_map_memory.source[0] == 's' ? "shipped" : "file");
     }
     memcpy(g_nav.nodes, in, sizeof(s_bot_waypoint) * count);
@@ -3872,6 +3884,7 @@ static void nav_ensure_built(long current_tick)
             b.route_from_node = b.route_step_node = b.goal_node = b.veh_goal_node = -1;
         }
         g_nav_special_count = 0;
+        g_bot_profile_count = 0;
         surf_reset();
         g_sv.phase = 0;
         memset(g_nav_why, 0, sizeof(g_nav_why));
@@ -4264,6 +4277,7 @@ static void leg_result(int slot,int from,int to,long now,bool landed)
         tele_event(now,slot,landed ? "legopen" : after>=9.f ? "legavoid" : "legmiss",from,to);
 }
 #include "mp_bots_motion.inl"
+#include "mp_bots_profile_steer.inl"
 
 // Personal travel history, independent of where the bot planned to go. Decays over 45 seconds.
 static long g_motion_visit[16][PLACE_MAX];
@@ -13447,7 +13461,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             vel_y = moved_vec.j / dt;
         }
         float wx = 0.0f, wy = 0.0f;
-        if (motion_tx_air_steer(*air_tx, my_pos, vel_x, vel_y, tx_phys.run_speed, &wx, &wy)) {
+        int policy = g_surf.ready ? bot_profile_mode(air_tx->from_node, air_tx->to_node, air_tx->kind) : 0;
+        s_motion_tx steering = *air_tx;
+        real_point3d aim = steering.land;
+        if (policy & 1)
+            bot_profile_aim(steering, my_pos, vel_x, vel_y, .6f, policy, aim);
+        if (motion_tx_air_steer(steering, my_pos, vel_x, vel_y, tx_phys.run_speed, &wx, &wy)) {
+            if (policy & 2)
+                bot_profile_velocity(steering, my_pos, vel_x, vel_y, now_tick, tx_phys, wx, wy, aim);
             float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
             move_fwd = wx * cy + wy * sy;
             move_left = -wx * sy + wy * cy;
