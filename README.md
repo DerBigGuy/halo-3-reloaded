@@ -121,6 +121,18 @@ On Windows and Linux, if a graphical launch fails, check `halo3.log` in your dat
 
 On Windows and Linux, some Vulkan devices have fewer sampler slots than the standard shader pack needs. If the selected device supports the alternate format, the bundled launcher prepares compatible shaders from your installed maps and retries once. Keep the disc folder connected during preparation. If it fails, check the game data folder’s `setup.log`. The previous pack stays in place. Custom shader packs are managed separately.
 
+### Controls and PC settings
+
+To share a key or mouse button, open **Start Menu → Settings → Game Controls → Keyboard & Mouse** and assign the same input to **Zoom** and **Vehicle Boost**. It zooms on foot or when using a passenger weapon and boosts when driving. The default bindings stay the same.
+
+Select **Reset PC Defaults** twice to confirm, or move off the row to cancel. This keeps your keyboard and mouse bindings and any Bot Training Telemetry opt-out.
+
+### Xbox 360 saves
+
+With the game closed and setup complete, choose **Import 360 content** on Windows or **Import 360** on Linux. Select the folder containing your original Halo 3 saves. You can also copy the packages into **`import/` inside your Halo 3 data folder**.
+
+Start the game and sign in to import Forge maps, game variants and screenshots. Xbox 360 films and clips can be copied but may appear damaged in Theater and cannot be played. See [Xbox 360 save imports](MODDING.md#xbox-360-save-imports) for supported files and profile behaviour.
+
 ### Xbox 360 Forge maps
 
 Put an original Xbox 360 Halo 3 `usermap…` save or a plain Forge `.blf` in **`forge/` inside your Halo 3 data folder**, then restart and choose the variant in Forge or Custom Games. The game extracts a `.blf` beside the original save automatically. Install its base map first. **Save As** creates a single big-endian `.blf` you can share. See [Forge map locations and formats](MODDING.md#xbox-360-forge-maps).
@@ -135,7 +147,7 @@ Turn off **Modded Maps** and restart to play online again. If you edited the dis
 
 ### Help
 
-**Choose Repair game files** at the bottom of the launcher if the game won't start or a map won't load. On Windows, hold **Shift** while opening Halo 3 if you normally skip the launcher.
+Choose **Repair game files** on Windows or **Repair Files** on Linux at the bottom of the launcher if the game won't start or a map won't load. On Windows, hold **Shift** while opening Halo 3 if you normally skip the launcher.
 
 Repair checks the game maps, installed ODST maps, and generated game data. It asks for your own Halo 3 or ODST Disc 2 ISO if it needs to replace disc files. The first check on an older install can take a few minutes while it rebuilds shaders. Your saves, profiles and settings stay in place.
 

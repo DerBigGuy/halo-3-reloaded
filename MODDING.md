@@ -1,5 +1,17 @@
 # Halo 3 maps and Forge variants
 
+## Xbox 360 save imports
+
+1. Close the game and keep a backup of your original Xbox 360 **Halo 3 saved-game packages** (`CON` files). Unzip any archives first. You can leave the files in their original `Content` directory tree.
+2. Choose **Import 360 content** on Windows or **Import 360** on Linux and select the source folder. On Windows, **Import saves** is for PC profiles and backups. To import manually on any platform, copy the packages into `import` beside the [shared Forge folder](#xbox-360-forge-maps) below.
+3. Start the game and sign in. The game checks the packages when it first lists saves for each profile. Look for the saved title in Forge, Custom Games or Screenshots. Install the base map and any required DLC before loading a map variant.
+
+The folder is shared. Each profile that lists saves gets its own copy. If you only want to import into one profile, move the packages out of `import` after that profile has loaded them. Existing saves are kept. A successful import leaves a `.imported` marker so deleting a save in the game won’t bring it back on the next launch.
+
+The importer supports Forge maps, all nine multiplayer game variant types and screenshots. Films and clips are copied, but their Xbox 360 replay data cannot play on PC and Theater may mark them as damaged. Campaign progress and Xbox profiles are skipped. For loose Forge `.blf` files, use the separate `forge` folder described below.
+
+For a custom source, set `HALO3_IMPORT` to an existing directory before launch. It takes precedence over the launcher's `import` folder. The game looks up to six directories deep. Check `halo3.log` for import results.
+
 ## Xbox 360 Forge maps
 
 1. Install the original multiplayer level and any DLC it requires. A Forge variant stores changes to that level.
