@@ -2,6 +2,10 @@
 
 Short technical ruleset for coding agents and developers working in this repository.
 
+## Coordination
+- Before editing, check active project threads and worktrees. Tell other active agents which files and branch you plan to touch, and agree on ownership where work overlaps.
+- Keep unrelated edits intact. Use a separate worktree when the shared checkout is busy. Coordinate compiler use on memory-limited machines and recheck the target branch before integration.
+
 ## Project Philosophy
 - **Retail 2007 Halo 3 behavior is always the default.**
 - Any PC quality-of-life feature must be an **opt-in setting** wired through:
@@ -12,7 +16,7 @@ Short technical ruleset for coding agents and developers working in this reposit
 - **Cleanroom boundary:** Never add or commit `.iso`, `.xex`, `.pe`, `.map`, `.pack`, `.bik`, retail shaders, XDK headers, or MCC files.
 
 ## Compilation & ABI Boundaries
-- `tu/*.cpp` and `port/sdk/*/*.cpp` (excluding `port/sdk/d3d/{vulkan,gpu,xenos,d3d12}_*.cpp`) compile with **MS C++ ABI** (`x86_64-pc-windows-msvc-elf` on Linux, `x86_64-pc-windows-msvc` on Windows).
+- `tu/*.cpp` and `port/sdk/*/*.cpp` (excluding `port/sdk/d3d/{vulkan,gpu,xenos,d3d12,d3d11}_*.cpp`) compile with **MS C++ ABI** (`x86_64-pc-windows-msvc-elf` on Linux, `x86_64-pc-windows-msvc` on Windows).
 - `port/sdk/*/*.c`, `port/data/*.cpp`, `port/shaders/*.cpp`, and renderer files compile with **native host ABI**.
 - Every host C/C++ function called from `tu/` or MS-ABI SDK code **must** have `PORT_MS_ABI` on both declaration and definition, and `extern "C" ... __cdecl` in headers included by `tu/`.
 - `halo3_runtime` and `halo3_data` compile with `-Wall -Wextra -Werror` on `x86_64`.
