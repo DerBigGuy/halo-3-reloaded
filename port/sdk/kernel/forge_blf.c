@@ -133,9 +133,9 @@ int port_forge_blf_header(const unsigned char *prefix, unsigned int size, void *
 // Game variants and screenshots share the map's header, metadata and byte order. Unlike a map they may
 // carry an author chunk, and a file-share variant can end at byte 953 with no C++ structure padding.
 // Walk the actual bytes. A malformed file must not be scanned as a fixed-size game structure.
-int PORT_MS_ABI port_console_blf_inspect(const unsigned char *file, unsigned int size, port_console_blf *layout)
+static int console_blf_scan(const unsigned char *file, unsigned int size, port_console_blf *layout)
 {
-    if (!file || !layout || size < 0x30 || get16(file + 12) != 0xfeff)
+    if (!file || size < 0x30 || get16(file + 12) != 0xfeff)
         return 0;
     port_console_blf found = {0};
     for (unsigned int at = 0; size - at >= 12;) {
@@ -161,6 +161,8 @@ int PORT_MS_ABI port_console_blf_inspect(const unsigned char *file, unsigned int
                 !terminated(metadata + 8, 2, 16) || !terminated(metadata + 0x28, 1, 128) ||
                 !terminated(metadata + 0xa8, 1, 16))
                 return 0;
+            if (!layout)
+                return 1; // Prefix only. A complete inspection also requires the payload and footer below.
             found.content = at;
         } else if (found.content && !found.payload) {
             if (found.screenshot) {
@@ -192,6 +194,16 @@ int PORT_MS_ABI port_console_blf_inspect(const unsigned char *file, unsigned int
         at += length;
     }
     return 0;
+}
+
+int PORT_MS_ABI port_console_blf_candidate(const unsigned char *prefix, unsigned int size)
+{
+    return console_blf_scan(prefix, size, 0);
+}
+
+int PORT_MS_ABI port_console_blf_inspect(const unsigned char *file, unsigned int size, port_console_blf *layout)
+{
+    return layout && console_blf_scan(file, size, layout);
 }
 
 void PORT_MS_ABI port_console_blf_convert(unsigned char *file, const port_console_blf *layout)

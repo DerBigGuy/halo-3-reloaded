@@ -789,11 +789,18 @@ static bool saved_game_files_convert_console_file(s_file_reference *file)
         return false;
     unsigned char *buffer = 0;
     bool converted = false;
-    if (file_get_size(file, &size) && size >= 0x30 && size <= 8ul * 1024 * 1024) {
+    // Unsupported saves such as films can be several megabytes. Check the start, optional author
+    // and content header first, before allocating or reading a payload on a failed catalogue lookup.
+    unsigned char prefix[0x30 + 0x50 + 0x108];
+    if (file_get_size(file, &size) && size >= sizeof(prefix) && size <= 8ul * 1024 * 1024 &&
+        file_set_position(file, 0, false) && file_read(file, sizeof(prefix), true, prefix) &&
+        port_console_blf_candidate(prefix, sizeof(prefix))) {
         const unsigned long capacity = size < sizeof(s_blffile_game_variant) ? sizeof(s_blffile_game_variant) : size;
         buffer = (unsigned char *)::overlapped_malloc_tracked(capacity, (char const *)0, 0);
-        if (buffer && file_set_position(file, 0, false) && file_read(file, size, true, buffer))
+        if (buffer && size > sizeof(prefix) && file_read(file, size - sizeof(prefix), true, buffer + sizeof(prefix))) {
+            memcpy(buffer, prefix, sizeof(prefix));
             converted = saved_game_files_decode_console_content(buffer, size);
+        }
     }
     file_close(file);
     if (converted) {

@@ -131,6 +131,9 @@ static void check_console_files(void)
     big32(file + 0x144, 2);
     write_chunk(file + 0x3a8, "_eof", 17, 1);
     big32(file + 0x3b4, 0x3a8);
+    CHECK(!port_console_blf_candidate(file, 0x137));
+    CHECK(port_console_blf_candidate(file, 0x138));
+    CHECK(!port_console_blf_inspect(file, 953, NULL));
     CHECK(port_console_blf_inspect(file, 953, &layout));
     CHECK(layout.content == 0x30 && layout.payload == 0x138 && layout.footer == 0x3a8 && !layout.screenshot);
     CHECK(port_console_blf_inspect(file, sizeof(file), &layout));
@@ -143,6 +146,7 @@ static void check_console_files(void)
     CHECK(!port_console_blf_inspect(file, 953, &layout)); // truncated signature
     file[952] = 0;
     big32(file + 0x40 + 0xb8, 11);
+    CHECK(!port_console_blf_candidate(file, 0x188));
     CHECK(!port_console_blf_inspect(file, 953, &layout)); // a replay is never converted
     big32(file + 0x40 + 0xb8, 2);
     CHECK(port_console_blf_inspect(file, 953, &layout));
@@ -151,6 +155,7 @@ static void check_console_files(void)
     CHECK(!memcmp(file + 0x40 + 0xb8, "\2\0\0\0", 4));
     CHECK(!memcmp(file + 0x144, "\0\0\0\2", 4)); // game decoder consumes the original rules
     CHECK(!port_console_blf_inspect(file, 953, &layout)); // no double conversion
+    CHECK(!port_console_blf_candidate(file, 0x188));
 
     // Optional author data and an unaligned footer after a five-byte synthetic image.
     memset(file, 0, sizeof(file));
@@ -166,6 +171,8 @@ static void check_console_files(void)
     memcpy(file + 0x198, "image", 5);
     write_chunk(file + 0x19d, "_eof", 17, 1);
     big32(file + 0x1a9, 0x19d);
+    CHECK(!port_console_blf_candidate(file, 0x187));
+    CHECK(port_console_blf_candidate(file, 0x188));
     CHECK(!port_console_blf_inspect(file, 0x1ae, &layout));
     big32(file + 0x194, 5);
     CHECK(port_console_blf_inspect(file, 0x1ae, &layout));
