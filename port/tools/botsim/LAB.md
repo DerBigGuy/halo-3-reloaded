@@ -192,3 +192,16 @@ The serial runner selects one compatible survey per map by builder and connected
 Read summary.csv for coverage. Timed rescues and losses compare timed steering against control on the transfer gap across 11 conditions. Edge rescues use ten separate conditions on the training gap. Only a discovery winner passing that second check enters profiles.json. Results describe sampled crossings under the survey physics model. atlas.json includes the per-case outcomes and skipped caches. The numbered folders contain validation decisions and paired replays for candidates.
 
 To replay an accepted profile, pass --profiles "$out/profiles.json" to scenario.py with --map and --route matching the summary row's survey and training edge. Only slot zero receives the settings. Stale surveys, reversed directions and route changes are rejected. The game does not load these profiles.
+
+## Exhaustive crossing sweep
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+python -B port/tools/botsim/sweep.py --maps "$root/bot_maps" --out "$root/botsim-lab/atlas/all"
+```
+
+This runs one small native controller process per distinct map, graph and floor hash. It enumerates every active directed neighbour pair, including ordinary walks. Multiple layouts can contain identical geometry. Counts are survey-link instances. coverage.json records exact identities, duplicate and incompatible files, and conditions. summary.csv aggregates by map. Profiles are for offline scenario.py --profiles only.
+
+Each per-survey CSV is headerless. Columns are source, destination, kind (0 walk, 1 hop, 2 climb, 3 drop, 4 gap), origin (0 surveyed, 1 nearby support, 2 airborne recovery), then outcomes in coverage.json test order. Walking uses only the first three conditions and control steering. Other rows contain blocks of ten for control then predictive steering. Gaps use control, adaptive inset, predictive, then combined. Positive values count ticks through arrival, zero is timeout, -2 through -8 indicate invalidation, falling below, deadline, stall, exhausted retries, entry stall or occupied landing. -9 requires engine simulation. Recovery starts are diagnostic only.
+
+Discovery uses rest and opposite sideways starting velocities of 1 wu/s. The chosen candidate must then pass different gravity (3.4 and 4.9), air acceleration (2.4 and 3.6), speed (1.95 and 2.55) and a landing occupied for 12 ticks. Each stage requires a rescue, no lost successes or new falls and at most three extra ticks across previous successes. There is no second choice after validation. The batch integrator uses four substeps per tick and survey midpoint heights. It models the occupancy signal, not peer collision. Standard walks use direct steering without the full live route follower. A failure flags a probe for investigation and does not establish an impossible link.

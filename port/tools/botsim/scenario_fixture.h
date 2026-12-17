@@ -1,15 +1,13 @@
 // Synchronous controller for scenario.py. One process per experiment, one
 // crossing transaction per slot. The caller owns contacts and integration.
-static int scenario_steps() {
+struct ScenarioController {
     s_bot_motion motion[16]={};
     int last_jump[16]={},until[16]={};
-    int slot,t,a,b,ground,occupied,override_jump,reset,adaptive;
-    real_point3d p;
-    float vx,vy,inset;
-    s_motion_tx_phys phys;
-    while (scanf("%d%d%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
-                 &override_jump,&reset,&adaptive,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
-                 &phys.run_speed,&phys.tuck_height,&inset)==19) {
+    const char *result;
+    float wx,wy;
+    int phase,src,dst,tuck;
+    int step(int slot,int t,int a,int b,int ground,int occupied,int override_jump,
+             int reset,int adaptive,real_point3d p,float vx,float vy,float inset,s_motion_tx_phys phys) {
         if (slot<0 || slot>=16 || a<0 || a>=g_nav.count || b<0 || b>=g_nav.count ||
             !bot_map_has_link(g_nav.nodes[a],b)) return 8;
         step_failure=0;
@@ -102,7 +100,7 @@ static int scenario_steps() {
         // Aim for the required horizontal velocity at the descending
         // intersection with landing height. Keep acceleration in the world.
         if ((adaptive & 2) && !ground && !hold && !aborted && !landed &&
-            tx.kind==_motion_tx_gap && tx.jump_tick>0 && phys.gravity>0.f) {
+            tx.kind>=_motion_tx_hop && tx.kind<=_motion_tx_gap && tx.jump_tick>0 && phys.gravity>0.f) {
             float v=phys.jump_velocity;
             float disc=v*v-2.f*phys.gravity*(tx.land.z-tx.takeoff.z);
             if (disc>=0.f) {
@@ -115,9 +113,40 @@ static int scenario_steps() {
                 aim=tx.land;
             }
         }
+        if ((adaptive & 2) && !ground && !aborted && !landed &&
+            tx.kind==_motion_tx_drop && !tx.jump_tick && p.z>tx.land.z) {
+            // Brake horizontal drift on short drops without changing the landing test.
+            float dx=tx.land.x-p.x-.23f*vx,dy=tx.land.y-p.y-.23f*vy;
+            float scale=std::max(.30f,hypotf(dx,dy));
+            x=dx/scale; y=dy/scale;
+        }
+        result=aborted?"abort":landed?"advance":jump?"jump":action;
+        wx=x; wy=y;
+        target=aim;
+        phase=tx.phase; src=tx.src_rect; dst=tx.dst_rect;
+        tuck=motion_tx_want_crouch(slot,t,ground);
+        return 0;
+    }
+    real_point3d target;
+};
+
+#include "sweep_fixture.h"
+
+static int scenario_steps() {
+    if (sweeping) return sweep_all();
+    ScenarioController ctl{};
+    int slot,t,a,b,ground,occupied,override_jump,reset,adaptive;
+    real_point3d p;
+    float vx,vy,inset;
+    s_motion_tx_phys phys;
+    while (scanf("%d%d%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
+                 &override_jump,&reset,&adaptive,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
+                 &phys.run_speed,&phys.tuck_height,&inset)==19) {
+        int status=ctl.step(slot,t,a,b,ground,occupied,override_jump,reset,adaptive,p,vx,vy,inset,phys);
+        if (status) return status;
         printf("%s %.6f %.6f %.6f %.6f %.6f %d %d %d %d %d\n",
-               aborted?"abort":landed?"advance":jump?"jump":action,x,y,aim.x,aim.y,aim.z,
-               (int)tx.phase,tx.src_rect,tx.dst_rect,(int)motion_tx_want_crouch(slot,t,ground),step_failure);
+               ctl.result,ctl.wx,ctl.wy,ctl.target.x,ctl.target.y,ctl.target.z,
+               ctl.phase,ctl.src,ctl.dst,ctl.tuck,step_failure);
         fflush(stdout);
     }
     return feof(stdin)?0:11;

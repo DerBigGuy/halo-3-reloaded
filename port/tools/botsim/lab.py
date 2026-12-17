@@ -29,7 +29,7 @@ def section(src, start, end="\n}"):
     return src[i:src.index(end, i) + len(end)] + "\n"
 
 
-def compile_lab(tmp, cc):
+def compile_lab(tmp, cc, optimize=False):
     # Extract definitions verbatim. One observation hook copies the completed
     # parent chain before the planner truncates it to its eleven-step preview.
     src = (SDK / "mp_bots.cpp").read_text(encoding="utf8")
@@ -58,7 +58,7 @@ def compile_lab(tmp, cc):
     # The cached file uses 32-bit longs even on LP64 hosts.
     (tmp/"floor.inc").write_text(re.sub(r"\blong\b","int",floor), encoding="utf8")
     exe = tmp / "routes.exe"
-    subprocess.run([cc, "-std=c++17", "-O0", "-I", tmp, "-I", SDK, "-x", "c++", HERE / "route_fixture.h",
+    subprocess.run([cc, "-std=c++17", "-O1" if optimize else "-O0", "-I", tmp, "-I", SDK, "-x", "c++", HERE / "route_fixture.h",
                     "-o", exe], check=True)
     return exe
 

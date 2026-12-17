@@ -94,8 +94,9 @@ int main(int argc, char **argv) {
         if (scanf("%hd%hd%hhu%f%f%f%f%f%f",&e.from,&e.to,&e.kind,&e.takeoff.x,&e.takeoff.y,
             &e.takeoff.z,&e.land.x,&e.land.y,&e.land.z)!=9 || e.from<0 || e.from>=g_nav.count) return 2;
     }
+    if (argc==3 && !strcmp(argv[2],"sweep")) sweeping=true;
     if (argc>=2) return flight_cases(argv[1],argc==3,argc==3 && !strcmp(argv[2],"approach"),
-                                    argc==3 && !strcmp(argv[2],"scenario"));
+                                    sweeping || (argc==3 && !strcmp(argv[2],"scenario")));
     int a,b,from,to,ticks,group;
     s_bot_brain bot={};
     s_route_prefs prefs={};
