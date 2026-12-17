@@ -148,7 +148,7 @@ work. The multiplayer protocol is unchanged.
 ### Give a manager access
 
 Deploy the updated `server.js` and restart the server once. Deploy the matching website with its Cloudflare
-Pages Function. The server operator reserves each email address. There is no public registration, email
+Worker. The server operator reserves each email address. There is no public registration, email
 service or connection to game accounts. On a standard installation, replace the example address with the
 manager's email and run this command on the server.
 
@@ -170,7 +170,7 @@ Never put passwords in the site, repository, links or command arguments. If the 
 | `revoke manager@example.com` | Remove just this manager and invalidate their sign-ins. |
 
 The site relays `/admin/v1/` requests to the HTTPS game API. The server accepts `https://halo3online.net`
-and `https://www.halo3online.net` by default. For another host, update the Pages Function allowlist and set
+and `https://www.halo3online.net` by default. For another host, update the Worker allowlist and set
 `MOTD_ORIGINS` to a comma-separated list of exact website origins, including scheme and port without trailing
 slashes. Only use HTTP loopback origins with a separate local test instance.
 
