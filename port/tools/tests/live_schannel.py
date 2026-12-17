@@ -8,6 +8,31 @@ import subprocess
 import tempfile
 
 
+OPENSSL_DLLS = ("libcrypto-3-x64.dll", "libssl-3-x64.dll")
+
+
+def library_dir():
+    # A release check must never silently switch from its packaged DLLs to a host copy.
+    if "HALO3_TEST_OPENSSL_DIR" in os.environ:
+        selected = Path(os.environ["HALO3_TEST_OPENSSL_DIR"])
+        if not selected.is_absolute() or not all((selected / dll).is_file() for dll in OPENSSL_DLLS):
+            raise RuntimeError("HALO3_TEST_OPENSSL_DIR must contain both packaged x64 OpenSSL 3 DLLs")
+        return selected
+    # The Windows runner has a standalone OpenSSL distribution. Git for Windows
+    # installations do not all include an x64 libssl in mingw64/bin.
+    programs = Path(os.environ["ProgramFiles"])
+    candidates = [programs / folder for folder in (
+        "Git/mingw64/bin", "Git/ucrt64/bin", "OpenSSL/bin", "OpenSSL-Win64/bin",
+        "Git/mingw64/libexec/git-core")]
+    exe = shutil.which("openssl")
+    if exe:
+        candidates.append(Path(exe).resolve().parent)
+    for folder in candidates:
+        if all((folder / dll).is_file() for dll in OPENSSL_DLLS):
+            return folder
+    raise RuntimeError("Set HALO3_TEST_OPENSSL_DIR to the folder with both x64 OpenSSL 3 DLLs")
+
+
 def make_server(tmp):
     # Generate throwaway certificates without installing anything in the Windows store.
     openssl = shutil.which("openssl") or Path(os.environ["ProgramFiles"]) / "Git/usr/bin/openssl.exe"
@@ -93,12 +118,10 @@ def main():
                         source, "-o", "client.exe"], cwd=tmp, check=True)
         subprocess.run([tmp / "client.exe"], cwd=tmp, check=True, timeout=5)
         ctx = make_server(tmp)
-        # CI can use the actual release libraries. Git for Windows supplies the
-        # same x64 public ABI for running these tests on a developer machine.
-        libdir = Path(os.environ.get("HALO3_TEST_OPENSSL_DIR", Path(os.environ["ProgramFiles"]) / "Git/mingw64/bin"))
+        libdir = library_dir()
         private = tmp / "openssl"
         private.mkdir()
-        for name in ("libcrypto-3-x64.dll", "libssl-3-x64.dll"):
+        for name in OPENSSL_DLLS:
             subprocess.run([tmp / "client.exe", "unavailable"], cwd=libdir, check=True, timeout=5)
             shutil.copyfile(libdir / name, private / name)
         for version in ("native", "v4", "openssl"):

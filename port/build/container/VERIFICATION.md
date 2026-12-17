@@ -31,7 +31,7 @@ On a Windows development machine, `python -B port/tools/tests/live_schannel.py` 
 providers over loopback. It uses Clang, the Windows SDK and Git for Windows. For a packaged build,
 set `HALO3_TEST_OPENSSL_DIR` to the absolute path of the verified package's `bin/openssl` directory
 before running the test. The override is for the test runner only. With no override it uses the
-OpenSSL 3 DLLs included with Git for Windows.
+OpenSSL 3 DLLs installed with Git for Windows or a standalone x64 OpenSSL installation.
 
 During the beta, try normal sign-in first. If it fails, choose **Settings → Network → HTTPS Provider
 (Beta) → OpenSSL**, restart and try again on the same PC. Record the Windows version, beta build,
