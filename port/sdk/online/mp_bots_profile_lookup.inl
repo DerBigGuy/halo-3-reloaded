@@ -19,7 +19,7 @@ static unsigned long long bot_profile_hash(unsigned long long h, const unsigned 
     return h;
 }
 
-static void bot_profile_bind(int map, const unsigned char *nodes, unsigned int bytes,
+static unsigned long long bot_profile_bind(int map, const unsigned char *nodes, unsigned int bytes,
                              const unsigned char *tail, unsigned int tail_bytes)
 {
     unsigned long long h = bot_profile_hash(14695981039346656037ULL, nodes, bytes);
@@ -32,6 +32,7 @@ static void bot_profile_bind(int map, const unsigned char *nodes, unsigned int b
             ++g_bot_profile_count;
         }
     }
+    return h;
 }
 
 static int bot_profile_mode(int from, int to, int kind)

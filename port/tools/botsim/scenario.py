@@ -36,7 +36,7 @@ def boxes_at(boxes,t):
 
 
 class Survey:
-    def __init__(self,g,height=.5):
+    def __init__(self,g,height=.5,measured=()):
         if not 0<=height<=1: raise ValueError("Floor fraction must be between 0 and 1")
         self.height=height
         self.rects=[]
@@ -45,8 +45,18 @@ class Survey:
         _,magic,version,x,y,cell,_,_,n,_=struct.unpack_from("<i4si3f4i",raw)
         if magic!=b"SURF" or version!=1 or not (0<n<=32000 and .01<cell<5 and len(raw)>=40+n*24):
             raise ValueError("Expected surveyed map")
+        # Optional contact observations affect only the offline physical
+        # world. The controller still sees the original unmodified survey.
+        heights=dict(measured)
+        if len(heights)!=len(measured) or any(type(i)!=int or i<0 or i>=n for i in heights):
+            raise ValueError("Invalid measured rectangle")
         for i in range(n):
             a,b,c,d,lo,hi,_,_,owner=struct.unpack_from("<4h2fihh",raw,40+i*24)
+            if i in heights:
+                z=heights[i]
+                if not lo<=z<=hi:
+                    raise ValueError("Measured height outside surveyed range")
+                lo=hi=z
             if owner not in g["links"]: continue
             rect=(x+a*cell,y+b*cell,x+(c+1)*cell,y+(d+1)*cell,lo,hi)
             if c<a or d<b or (c-a+1)*(d-b+1)>1000000:
@@ -218,7 +228,9 @@ def simulate(exe,g,config):
     surface=hashlib.sha256(g["surface"]).hexdigest()
     if config.get("surface",surface)!=surface:
         raise ValueError("Scenario floor survey differs from cache")
-    world=Survey(g,config.get("floor_fraction",.5))
+    if config.get("measured_floors") and "surface" not in config:
+        raise ValueError("Measured heights require a floor hash")
+    world=Survey(g,config.get("floor_fraction",.5),config.get("measured_floors",()))
     agents,edges=prepare(exe,g,config,world)
     for s in agents: s["spec"]=dict(s["spec"])
     timeline=schedule(config,len(agents),ticks)
@@ -309,7 +321,8 @@ def simulate(exe,g,config):
         proc.stdin.close()
     results=[dict(outcome=s["result"] or "timeout",ticks=len(s["track"]),events=s["events"],
                   reason=s["track"][-1].get("reason",""),
-                  approximate=bool(s["events"]["approximate_floor"]),route=s["path"]) for s in agents]
+                  approximate=bool(config.get("measured_floors") or s["events"]["approximate_floor"]),
+                  route=s["path"]) for s in agents]
     return dict(simulation=True,graph=g["graph"],surface=surface,config=config,results=results,
                 event=dict(map=g["map"],tick=0,slot=0,tags=["Movement scenario"]),
                 nodes={str(i):g["nodes"][i] for s in agents for f in s["track"] for i in f["route"]},
@@ -367,9 +380,13 @@ def main():
     if args.profiles:
         config=apply_profile(config,g,json.loads(args.profiles.read_text(encoding="utf8")))
     config.setdefault("graph",g["graph"])
-    config.setdefault("surface",hashlib.sha256(g["surface"]).hexdigest())
+    if not config.get("measured_floors"):
+        config.setdefault("surface",hashlib.sha256(g["surface"]).hexdigest())
     with tempfile.TemporaryDirectory() as tmp:
         exe=compile_lab(Path(tmp),args.cc)
+        if config.get("demonstrated"):
+            from learn_gaps import installed
+            g,_=installed(exe,g,args.map,[])
         report=simulate(exe,g,config)
         if args.repeat:
             # Keep just the hash across runs, including every position and decision.

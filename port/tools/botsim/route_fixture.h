@@ -94,6 +94,31 @@ int main(int argc, char **argv) {
         if (scanf("%hd%hd%hhu%f%f%f%f%f%f",&e.from,&e.to,&e.kind,&e.takeoff.x,&e.takeoff.y,
             &e.takeoff.z,&e.land.x,&e.land.y,&e.land.z)!=9 || e.from<0 || e.from>=g_nav.count) return 2;
     }
+    if (argc==2 && !strcmp(argv[1],"examples")) {
+        int map;
+        unsigned long long survey;
+        if (scanf("%d%llx",&map,&survey)!=2) return 14;
+        std::vector<s_bot_waypoint> original(g_nav.nodes,g_nav.nodes+g_nav.count);
+        long original_specials=g_nav_special_count;
+        nav_gap_reset();
+        nav_gap_install(map,survey);
+        printf("%d\n",g_gap_count);
+        for (int i=0;i<g_gap_count;++i) {
+            const auto &e=g_nav_special[g_gap_first+i];
+            assert(nav_special_find(e.from,e.to)==&e);
+            printf("%d %d %d %.6f %.6f %.6f %.6f %.6f %.6f\n",e.from,e.to,e.kind,
+                   e.takeoff.x,e.takeoff.y,e.takeoff.z,e.land.x,e.land.y,e.land.z);
+        }
+        std::vector<s_bot_waypoint> saved(g_nav.nodes,g_nav.nodes+g_nav.count);
+        long count=g_nav_special_count;
+        nav_gap_strip(saved.data(),g_nav.count,&count);
+        assert(count==original_specials);
+        for (int i=0;i<g_nav.count;++i) {
+            assert(original[i].neighbor_count==saved[i].neighbor_count);
+            assert(std::equal(original[i].neighbors,original[i].neighbors+original[i].neighbor_count,saved[i].neighbors));
+        }
+        argc=1;
+    }
     if (argc==3 && !strcmp(argv[2],"sweep")) sweeping=true;
     if (argc>=2) return flight_cases(argv[1],argc==3,argc==3 && !strcmp(argv[2],"approach"),
                                     sweeping || (argc==3 && !strcmp(argv[2],"scenario")));

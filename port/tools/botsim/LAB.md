@@ -205,3 +205,20 @@ This runs one small native controller process per distinct map, graph and floor 
 Each per-survey CSV is headerless. Columns are source, destination, kind (0 walk, 1 hop, 2 climb, 3 drop, 4 gap), origin (0 surveyed, 1 nearby support, 2 airborne recovery), then outcomes in coverage.json test order. Walking uses only the first three conditions and control steering. Other rows contain blocks of ten for control then predictive steering. Gaps use control, adaptive inset, predictive, then combined. Positive values count ticks through arrival, zero is timeout, -2 through -8 indicate invalidation, falling below, deadline, stall, exhausted retries, entry stall or occupied landing. -9 requires engine simulation. Recovery starts are diagnostic only.
 
 Discovery uses rest and opposite sideways starting velocities of 1 wu/s. The chosen candidate must then pass different gravity (3.4 and 4.9), air acceleration (2.4 and 3.6), speed (1.95 and 2.55) and a landing occupied for 12 ticks. Each stage requires a rescue, no lost successes or new falls and at most three extra ticks across previous successes. There is no second choice after validation. The batch integrator uses four substeps per tick and survey midpoint heights. It models the occupancy signal, not peer collision. Standard walks use direct steering without the full live route follower. A failure flags a probe for investigation and does not establish an impossible link.
+
+## Missing jumps and doorway approaches
+
+An air steering profile can only improve a link that already exists. To look for missing jumps, use the host's own continuous on-foot traces. The generator requires matching launches and landings in two or more separate matches, an unsupported span, two nearby live waypoints, a broad landing patch and twelve successful local movement trials. Review the output against the survey before updating `mp_bots_gap_examples.inl`. Only the aggregate endpoints and survey key are compiled. The game installs the directed links on a matching map, graph and floor, and strips them when saving. Look for `botsim GAP` at load and verify actual jumps and arrivals separately. A crossing start alone can be an inherited airborne approach.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+$lab = "$root/botsim-lab"
+$map = "$lab/atlas/bundled/map520_72e565f8.bin"
+python -B port/tools/botsim/learn_gaps.py --surveys "$lab/atlas/bundled" --recordings "$root/bot_training" --out "$lab/examples.inl"
+python -B port/tools/botsim/blackout_door.py --map "$map" --recordings "$root/bot_training" --out "$lab/door"
+python -B port/tools/botsim/scenario.py --map "$map" --scenario "$lab/door/after/scenario.json" --repeat --expect arrived --out "$lab/replay"
+```
+
+The doorway comparison holds the controller, goal and physical start constant. It compares routes with and without the example links and their approach costs. The saved after replay includes the original graph's path in green. To sample real approach states, add `--frames <capture.frames> --ticks <start> <end>` to the comparison. It uses the first grounded position and horizontal velocity from each approach, separated by at least 45 ticks outside the sample. It resets intent, chooses a nearby waypoint, fixes the goal to the doorway and excludes combat. The samples may come from the same games that supplied the demonstrations.
+
+The original survey merges part of the railing with the floor. The report keeps the default midpoint result, the lower-bound result and a third run with three deck heights estimated from grounded samples. Only the simulator's physics uses these estimates. They must fall within the survey bounds and match the floor hash. The railings are approximate boxes. None of these runs evaluates raw engine collision, aiming, combat decisions or a live Oddball challenge.

@@ -274,5 +274,30 @@ int main()
     // Overshooting past a climb landing on the lower deck realigns toward takeoff instead of jumping away.
     motion_tx_plan_exec(9,9240,_motion_tx_climb,climb_take,climb_land,{1.10f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
     assert(!ex.want_jump && ex.aim_target.x<climb_take.x);
+    // Blackout: midair after an adjacent climb, over a metre left of the intended runway.
+    // A second incident was centred, but falling almost stationary after a failed jump.
+    motion_tx_clear(10);
+    const real_point3d lip={-3.76f,2.86f,-7.95f},deck={-3.76f,4.86f,-7.65f};
+    motion_tx_plan_exec(10,4865,_motion_tx_gap,lip,deck,{-2.59f,2.30f,-7.40f},
+        -1.68f,.17f,false,0,0,phys,&ex);
+    assert(!ex.committed && !ex.want_jump && !ex.in_takeoff_zone);
+    motion_tx_plan_exec(10,5041,_motion_tx_gap,lip,deck,{-3.83f,2.89f,-7.33f},
+        0.f,.27f,false,0,0,phys,&ex);
+    assert(!ex.committed);
+    motion_tx_plan_exec(10,5050,_motion_tx_gap,lip,deck,{-3.76f,3.0f,-7.80f},
+        0.f,2.1f,false,0,0,phys,&ex);
+    assert(ex.committed);
+    // A slow slip below the lip or a hop already on the receiving side must
+    // keep steering for the landing. Reversing here sends the bot into the void.
+    motion_tx_plan_exec(10,5051,_motion_tx_gap,lip,deck,{-3.76f,3.1f,-8.05f},
+        0.f,.24f,false,0,0,phys,&ex);
+    assert(ex.committed && ex.aim_target.y==deck.y);
+    motion_tx_plan_exec(10,5052,_motion_tx_gap,lip,deck,{-3.76f,4.1f,-7.4f},
+        0.f,.24f,false,0,0,phys,&ex);
+    assert(ex.committed && ex.aim_target.y==deck.y);
+    motion_tx_track(10,83,5060,1.f,1.f,117,207,_motion_tx_gap,lip,deck,true,lip,true,&phys);
+    motion_tx_plan_exec(10,5066,_motion_tx_gap,lip,deck,{-3.0f,3.0f,-7.60f},
+        1.f,.27f,false,5060,5110,phys,&ex);
+    assert(ex.committed);
     puts("Crossing and stall checks passed");
 }

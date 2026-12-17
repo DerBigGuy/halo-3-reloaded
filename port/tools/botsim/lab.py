@@ -38,6 +38,7 @@ def compile_lab(tmp, cc, optimize=False):
     graph += section(src, "enum {\n    _nav_special_hop", "static int g_special_indexed = -1;")
     (tmp / "graph.inc").write_text(graph, encoding="utf8")
     planner = section(src, "static const s_nav_special *nav_special_find(")
+    planner += '#include "mp_bots_gap_routes.inl"\n'
     planner += '#include "mp_bots_reliability.inl"\n'
     planner += section(src, "struct s_route_prefs {", "\n};")
     planner += section(motion, "static void motion_delay_leg(")

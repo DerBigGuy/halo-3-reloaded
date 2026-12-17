@@ -2735,6 +2735,7 @@ struct s_bot_shipped_map {
 };
 #include "mp_bots_shipped.inl"
 #include "mp_bots_profile_lookup.inl"
+#include "mp_bots_gap_routes.inl"
 #include "mp_bots_surface.inl"
 
 // The oldest rules a shipped map may have been made under and still be used (6: the first shipped maps).
@@ -2869,6 +2870,7 @@ static void bot_map_memory_save(long current_tick)
     nav_tmp_cuts_strip(out, count);
     long special_count_save = g_nav_special_count;
     bot_portals_strip(out, count, &special_count_save);
+    nav_gap_strip(out, count, &special_count_save);
 
     // What bots gave up on in this match only goes back in as it was: it takes a second match to leave it out.
     int kept = 0;
@@ -3158,6 +3160,7 @@ static bool bot_map_memory_begin(void)
     }
 
     int count = header->count;
+    unsigned long long loaded_survey = 0;
     memcpy(&g_training, in + count, sizeof(g_training));
     g_nav_special_count = (int)file_specials;
     memcpy(g_nav_special, (const unsigned char *)(in + count) + sizeof(s_bot_training) + sizeof(long),
@@ -3172,7 +3175,7 @@ static bool bot_map_memory_begin(void)
             surf_file_read(g_map_file_buffer + spec_end, size - spec_end, count);
         if (g_surf.ready && file_specials > 0 && header->file_version == k_bot_map_file_version) {
             const unsigned char *tail = (const unsigned char *)(in + count) + sizeof(s_bot_training);
-            bot_profile_bind(g_map_memory.map_id, (const unsigned char *)in, sizeof(*in) * count,
+            loaded_survey = bot_profile_bind(g_map_memory.map_id, (const unsigned char *)in, sizeof(*in) * count,
                              tail, (unsigned int)(g_map_file_buffer + size - tail));
             if (bot_tele_on()) {
                 char line[96];
@@ -3187,6 +3190,19 @@ static bool bot_map_memory_begin(void)
     memcpy(g_map_shadow, in, sizeof(s_bot_waypoint) * count);
     g_map_memory.shadow_count = count;
     g_nav.count = count;
+    if (loaded_survey) {
+        nav_gap_install(g_map_memory.map_id, loaded_survey);
+        if (bot_tele_on()) {
+            for (int i = 0; i < g_gap_count; ++i) {
+                const auto &sp = g_nav_special[g_gap_first + i];
+                char line[160];
+                csnzprintf(line, sizeof(line), "botsim GAP from=%d to=%d x=%d y=%d tx=%d ty=%d\n",
+                    (int)sp.from, (int)sp.to, (int)(100*sp.takeoff.x), (int)(100*sp.takeoff.y),
+                    (int)(100*sp.land.x), (int)(100*sp.land.y));
+                bot_tele_out(line);
+            }
+        }
+    }
     g_nav.seeded_count = header->seeded_count;
     g_nav.connect_cursor = g_nav.seeded_count;
     g_nav.flood_cursor = count;
@@ -3885,6 +3901,7 @@ static void nav_ensure_built(long current_tick)
         }
         g_nav_special_count = 0;
         g_bot_profile_count = 0;
+        nav_gap_reset();
         surf_reset();
         g_sv.phase = 0;
         memset(g_nav_why, 0, sizeof(g_nav_why));
@@ -4577,6 +4594,7 @@ static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f
                 rise > 0.36f * vec_dist_2d(wp.pos, g_nav.nodes[nb].pos))
                 leg += 2.4f;
             if (cross) {
+                leg += nav_gap_setup_cost(cross);
                 leg = bot_portal_edge_cost(cur, nb, leg);
                 if (leg >= 1e6f)
                     continue;
@@ -12198,6 +12216,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     auto do_jump = [&](int reason, long cooldown, bool forced = false) {
         if (!forced && !on_ground && !in_vehicle)
             return; // already in the air
+        // Leave a planned running start intact. Emergency evasion still wins.
+        if (has_tx_exec && brain.leap_kind == _nav_special_gap && tx_exec.in_takeoff_zone &&
+            (reason == _bot_jump_idle || reason == _bot_jump_close_fight || reason == _bot_jump_evade))
+            return;
         int dbg_land[6] = { 9999, 9999, 9999, 9999, 9999, 9999 }; // sim only: what it found where it will come down
         bool plain_jump = (reason != _bot_jump_vault && reason != _bot_jump_ledge && reason != _bot_jump_bump);
         // A jump carries the bot the way it is already running, whichever way it has just decided to go: that way

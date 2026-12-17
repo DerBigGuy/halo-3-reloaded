@@ -834,6 +834,16 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
         fabsf(pos.z - land.z) < 0.55f && along > span * 0.65f &&
         to_land + 0.15f < to_take && to_land < 1.6f;
 
+    // A hop onto the adjacent post can end within one stride of a gap.
+    // While above the runway, only inherit that hop when moving through
+    // the launch lane. Once off the lip or over halfway across, keep the
+    // existing recovery towards the landing even at low speed.
+    if (kind == _motion_tx_gap && !on_ground && !already_committed &&
+        pos.z > takeoff.z + 0.25f && along < 0.50f * span &&
+        (lateral > 0.48f || along < -0.48f || vel_along < 0.40f * phys.run_speed)) {
+        out->aim_target = takeoff;
+        return;
+    }
     if ((!on_ground && (already_committed || near_crossing)) ||
         launching || on_landing_level || past_on_landing_side) {
         out->aim_target = land;
