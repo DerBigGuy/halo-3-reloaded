@@ -14,6 +14,11 @@ int port_host_executable_directory(char *path, unsigned long size);
 int port_host_user_data_directory(char *path, unsigned long size);
 
 int port_host_directory_exists(const char *path);
+// Classify the entry itself. A link, special file or inaccessible path is never a missing destination.
+enum { PORT_HOST_MISSING, PORT_HOST_FILE, PORT_HOST_DIRECTORY, PORT_HOST_OTHER };
+int port_host_entry_kind(const char *path);
+// Create only the final component. Fail if an entry already exists, even if it is a directory.
+unsigned long port_host_create_directory(const char *path);
 // Creates the directory and any missing parents. Returns 0 (ERROR_SUCCESS) or a Win32 error.
 unsigned long port_host_make_directories(const char *path);
 // Removes everything inside the directory, never following a link out of it. Returns 0 or a Win32 error.

@@ -14,7 +14,16 @@
 // Only the game runtime is stubbed. Use the real filesystem, content and BLF implementations.
 int PORT_MS_ABI port_config_modded_maps(void) { return 0; }
 void PORT_MS_ABI port_write_error(const char *text) { fputs(text, stderr); }
-#ifndef _WIN32
+#ifdef _WIN32
+// COFF resolves these unrelated xex_crypt.c imports before discarding unused functions.
+// Fail loudly if a catalogue test ever leaves the normal SHA-1 path.
+const void *port_map_swap_before_hash(const void *data, unsigned long size, void *scratch)
+{
+    (void)data; (void)size; (void)scratch; abort();
+}
+int port_map_swap_after_verify(int verified) { (void)verified; abort(); }
+int port_host_random(void *data, unsigned long size) { (void)data; (void)size; abort(); }
+#else
 void PORT_MS_ABI Sleep(unsigned int ms) { (void)ms; abort(); }
 void *PORT_MS_ABI GetProcessHeap(void) { return NULL; }
 #endif
@@ -90,10 +99,40 @@ static void check_codec(unsigned int size, int fixture)
     }
 }
 
+static void list_imports(int delete_first)
+{
+    port_content_package items[32];
+    unsigned int n, total, disposition;
+    // Unrelated catalogue queries must not consume this profile's import pass.
+    CHECK(!port_content_list(owner, 0x4d530877, 1, 0, items, 32, &n, &total) && !n);
+    CHECK(!port_content_list(0, title, 1, 0, items, 32, &n, &total) && !n);
+    CHECK(!port_content_list(owner, title, 1, 0, items, 32, &n, &total) && n == total);
+    int deleted = 0;
+    for (unsigned int i = 0; i < n; ++i) {
+        const port_content_package *item = &items[i];
+        CHECK(item->owner == owner && item->title_id == title && item->content_type == 1);
+        printf("%.*s\n", PORT_CONTENT_FILE_NAME, item->file_name);
+        if (!strncmp(item->file_name, "usermap00000000516EEEF91", PORT_CONTENT_FILE_NAME)) {
+            CHECK(!port_content_open("Imported", item, 3, &disposition));
+            CHECK(port_forge_read("Imported:\\sandbox.map", native, sizeof(native)));
+            CHECK(!port_content_close("Imported"));
+        }
+        if (delete_first && !strncmp(item->file_name, "slayer11", PORT_CONTENT_FILE_NAME)) {
+            CHECK(!port_content_delete(item));
+            ++deleted;
+        }
+    }
+    CHECK(deleted == delete_first);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 3 && getenv("HALO3_DATA") && !strcmp(getenv("HALO3_DATA"), argv[1]));
     CHECK(port_host_directory_exists(argv[1]));
+    if (!strcmp(argv[2], "imports") || !strcmp(argv[2], "imports-delete")) {
+        list_imports(!strcmp(argv[2], "imports-delete"));
+        return 0;
+    }
     const char *src = "Source:\\sandbox.map", *dst = "Save:\\sandbox.map";
     unsigned int n, total, disposition, size;
     port_content_package items[4];

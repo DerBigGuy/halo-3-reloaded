@@ -66,6 +66,82 @@ def usermap(payload, magic=b"CON ", title=0x4D5307E6, kind=1, name=b"sandbox.map
     return bytes(header + hashes * copies + blocks)
 
 
+def check_imports(tmp, exe):
+    """Exercise the actual STFS reader, catalogue and host filesystem, with no retail data."""
+    root = tmp / "imports"
+    drop = root / "import" / "Content" / "1000000000000001" / "4D5307E6" / "00000001"
+    drop.mkdir(parents=True)
+    saved = root / "content" / "1000000000000001" / "4D5307E6" / "00000001"
+    (saved / "slayer22").mkdir(parents=True)
+    (saved / "slayer22" / "variant.slayer").write_bytes(b"previous save")
+    (saved / "forge").mkdir()
+    loose = "usermap00000000516EEEF92"
+    (saved / "forge" / (loose.lower() + ".blf")).write_bytes(fixture())
+    (drop / loose).write_bytes(usermap(fixture()))
+    (drop / "slayer22").write_bytes(usermap(b"replacement", name=b"variant.slayer"))
+    # Package discovery is separate from the game's variant decoder.
+    payloads = {
+        "usermap00000000516EEEF91": "sandbox.map", "slayer11": "variant.slayer", "ctf12": "variant.ctf",
+        "oddball13": "variant.oddball", "koth14": "variant.koth", "juggernaut15": "variant.jugg",
+        "territories16": "variant.terries", "assault17": "variant.assault", "vip18": "variant.vip",
+        "infection19": "variant.zombiez", "film20": "feature.film", "clip21": "snippet.clip",
+        "screenshot23": "screen.shot",
+    }
+    for name, payload in payloads.items():
+        data = fixture() if payload == "sandbox.map" else b"sample " + payload.encode()
+        (drop / name).write_bytes(usermap(data, name=payload.encode()))
+    renamed = usermap(b"renamed", name=b"variant.ctf")
+    (drop / "My game type.bin").write_bytes(renamed)
+    (drop / "duplicate.bin").write_bytes(renamed)
+    identity = "ctf" + renamed[0x381:0x395].hex()[:39]
+    # Simulate a previous interruption. Never reuse or remove an unowned staging directory.
+    interrupted = saved / (".import-" + renamed[0x381:0x395].hex().upper() + "0")
+    interrupted.mkdir()
+    (interrupted / "keep").write_bytes(b"unchanged")
+    damaged = bytearray(usermap(b"damaged", name=b"variant.koth"))
+    damaged[-4096] ^= 1
+    for name, data in {
+        "koth01": damaged, "koth02": damaged[:-4096],
+        "koth03": usermap(b"wrong title", title=1, name=b"variant.koth"),
+        "koth04": usermap(b"wrong kind", kind=2, name=b"variant.koth"),
+        "koth05": usermap(b"not a save", magic=b"LIVE", name=b"variant.koth"),
+        "campaign": usermap(b"private", name=b"mmiof.bmf"),
+        "empty": usermap(b"", name=b"screen.shot"), "bad map": usermap(b"truncated"),
+    }.items():
+        (drop / name).write_bytes(data)
+    outside = tmp / "not-imported"
+    outside.mkdir()
+    (outside / "ctf99").write_bytes(usermap(b"outside", name=b"variant.ctf"))
+    if os.name != "nt":
+        (root / "import" / "other").symlink_to(outside, target_is_directory=True)
+        (root / "import" / "ctf98").symlink_to(outside / "ctf99")
+    originals = {p: hashlib.sha256(p.read_bytes()).digest() for p in drop.iterdir()}
+
+    def catalogue(mode="imports", override=""):
+        result = subprocess.run([str(exe), str(root), mode], cwd=tmp, check=True, text=True, stdout=subprocess.PIPE,
+                                env={**os.environ, "HALO3_DATA": str(root), "HALO3_IMPORT": str(override)})
+        names = result.stdout.lower().splitlines()
+        assert len(names) == len(set(names)), names
+        return set(names)
+
+    expected = {name.lower() for name in payloads} | {"slayer22", loose.lower(), identity}
+    assert catalogue("imports-delete") == expected
+    assert not (saved / "slayer11").exists()
+    assert (saved / "slayer11.imported").exists()
+    assert (saved / "slayer22" / "variant.slayer").read_bytes() == b"previous save"
+    assert (saved / identity / "variant.ctf").read_bytes() == b"renamed"
+    assert (saved / "usermap00000000516eeef91" / "sandbox.map").read_bytes() == fixture()
+    assert not (saved / loose.lower()).exists()
+    assert (interrupted / "keep").read_bytes() == b"unchanged"
+    assert list(saved.glob(".import-*")) == [interrupted]
+    assert not list(saved.glob("koth0*"))
+    assert all(hashlib.sha256(p.read_bytes()).digest() == before for p, before in originals.items())
+    expected.remove("slayer11")
+    assert catalogue() == expected
+    assert catalogue(override=outside) == expected | {"ctf99"}
+    print("Passed Xbox 360 import, hash rejection, save preservation and deletion across restarts")
+
+
 def main():
     here = Path(__file__).resolve().parent
     kernel = here.parents[1] / "sdk/kernel"
@@ -82,6 +158,7 @@ def main():
                         "-include", str(kernel.parent / "runtime/port_abi.h"), str(here / "forge_maps.c"),
                         *(str(kernel / (s + ".c")) for s in sources), "-o", str(exe)],
                        cwd=tmp, check=True)
+        check_imports(tmp, exe)
         for magic, name in [(b"CON ", "usermap00000000516EEEF91"), (b"LIVE", "renamed.blf"),
                             (b"PIRS", "My map.bin")]:
             root = tmp / ("package-" + magic.decode().strip())
@@ -98,7 +175,7 @@ def main():
                 (forge / f"bad{index}").write_bytes(data)
             before = set(forge.iterdir())
             subprocess.run([str(exe), str(root), "fixture"], cwd=tmp,
-                           env={**os.environ, "HALO3_DATA": str(root)}, check=True)
+                           env={**os.environ, "HALO3_DATA": str(root), "HALO3_IMPORT": ""}, check=True)
             output = forge / (name + ".blf")
             assert set(forge.iterdir()) == before | {output}
             assert output.read_bytes() == raw and (forge / name).read_bytes() == package
@@ -119,7 +196,7 @@ def main():
             (forge / "other.bin").write_bytes(original)
             (forge / "oversized.blf").write_bytes(original.ljust(0xF001, b"\0"))
             subprocess.run([str(exe), str(root), "real" if source else "fixture"], cwd=tmp,
-                           env={**os.environ, "HALO3_DATA": str(root)}, check=True)
+                           env={**os.environ, "HALO3_DATA": str(root), "HALO3_IMPORT": ""}, check=True)
             outputs = list((root / "content").rglob("*.blf"))
             assert len(outputs) == 1
             saved = outputs[0].read_bytes()

@@ -70,6 +70,21 @@ int port_host_directory_exists(const char *path)
     return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
+int port_host_entry_kind(const char *path)
+{
+    struct stat info;
+    if (lstat(path, &info) != 0)
+        return errno == ENOENT ? PORT_HOST_MISSING : PORT_HOST_OTHER;
+    return S_ISDIR(info.st_mode) ? PORT_HOST_DIRECTORY : S_ISREG(info.st_mode) ? PORT_HOST_FILE : PORT_HOST_OTHER;
+}
+
+unsigned long port_host_create_directory(const char *path)
+{
+    if (mkdir(path, 0777) == 0)
+        return PORT_ERROR_SUCCESS;
+    return errno == EEXIST ? 183 /* ERROR_ALREADY_EXISTS */ : port_win32_from_errno(errno);
+}
+
 unsigned long port_host_make_directories(const char *path)
 {
     char work[PORT_STORAGE_PATH];

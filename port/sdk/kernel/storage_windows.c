@@ -14,6 +14,7 @@ typedef unsigned int port_dword;
 #define PORT_FILE_ATTRIBUTE_REPARSE_POINT 0x400ul
 #define PORT_ERROR_SUCCESS 0ul
 #define PORT_ERROR_FILE_NOT_FOUND 2ul
+#define PORT_ERROR_PATH_NOT_FOUND 3ul
 #define PORT_ERROR_GEN_FAILURE 31ul
 #define PORT_ERROR_ALREADY_EXISTS 183ul
 
@@ -81,6 +82,26 @@ int port_host_directory_exists(const char *path)
 {
     port_dword attr = host_GetFileAttributesA(path);
     return attr != 0xfffffffful && (attr & PORT_FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+int port_host_entry_kind(const char *path)
+{
+    port_dword attr = host_GetFileAttributesA(path);
+    if (attr == 0xfffffffful) {
+        port_dword error = host_GetLastError();
+        return error == PORT_ERROR_FILE_NOT_FOUND || error == PORT_ERROR_PATH_NOT_FOUND ? PORT_HOST_MISSING : PORT_HOST_OTHER;
+    }
+    if (attr & PORT_FILE_ATTRIBUTE_REPARSE_POINT)
+        return PORT_HOST_OTHER;
+    return (attr & PORT_FILE_ATTRIBUTE_DIRECTORY) ? PORT_HOST_DIRECTORY : PORT_HOST_FILE;
+}
+
+unsigned long port_host_create_directory(const char *path)
+{
+    if (host_CreateDirectoryA(path, 0))
+        return PORT_ERROR_SUCCESS;
+    port_dword error = host_GetLastError();
+    return error ? error : PORT_ERROR_GEN_FAILURE;
 }
 
 unsigned long port_host_make_directories(const char *path)

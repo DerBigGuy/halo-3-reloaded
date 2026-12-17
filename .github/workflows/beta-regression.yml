@@ -50,6 +50,8 @@ jobs:
           .\kbm_shared.exe
       - name: Check direct map loading and offline replacements
         run: python -B port/tools/tests/map_sources.py
+      - name: Check Xbox 360 packages and Forge saves
+        run: python -B port/tools/tests/forge_maps.py
       - name: Check virtual keyboard shutdown
         run: python -B port/tools/tests/keyboard_disposal.py
       - name: Check Windows Live HTTPS with Schannel v5, v4 and OpenSSL
@@ -60,6 +62,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check pose uploads, player selection and achievement retries
         run: |
+          python3 -B port/tools/tests/forge_maps.py
           python3 -B port/tools/tests/pose_submission.py
           python3 -B port/tools/tests/signin_recovery.py
           clang -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude \
