@@ -384,7 +384,7 @@ static Widget *add_widget(int id, int kind, double x0, double y0, double x1, dou
 
 // A row of small links, centred along the bottom of the window.
 static void add_link_row(const Widget *links, int count) {
-    const double gap = 43;
+    const double gap = count > 5 ? 25 : 43;
     double total = -gap, x;
     for (int i = 0; i < count; ++i) total += gap + text_width(g_ui.font_small, links[i].label);
     x = (UI_W - total) / 2;
@@ -411,7 +411,7 @@ static void ui_layout(void) {
     const wchar_t *dlc_hint = g_ui.dlc_loaded
         ? L"ODST Disc 2 maps installed. Replace them or open the Marketplace map pack folder."
         : L"Choose the ODST Disc 2 .iso for 13 multiplayer maps or open the Marketplace map pack folder.";
-    Widget links[5];
+    Widget links[6];
     int count = 0;
     if (screen == SCREEN_NOTES) {
         links[count++] = (Widget){ IDC_LNK_NOTES, WIDGET_LINK, 0, 0, 0, 0, L"Back", NULL, 0, 0, 0 };
@@ -435,6 +435,8 @@ static void ui_layout(void) {
             L"Try this if the picture looks wrong after a graphics driver update. It takes a few minutes.", 0, 0, 0 };
         links[count++] = (Widget){ IDC_LNK_IMPORT, WIDGET_LINK, 0, 0, 0, 0, L"Import saves",
             L"Bring in your profile, sign-in and settings from another copy of the game or a backup folder.", 0, 0, 0 };
+        links[count++] = (Widget){ IDC_BTN_IMPORT_360, WIDGET_LINK, 0, 0, 0, 0, L"Import 360 content",
+            L"Choose Xbox 360 game variants, Forge maps and screenshots. Films and clips may not play.", 0, 0, 0 };
         links[count++] = (Widget){ IDC_BTN_DATA, WIDGET_LINK, 0, 0, 0, 0, L"Open data folder",
             L"Where your saves, settings and logs are kept.", 0, 0, 0 };
     } else {
@@ -716,7 +718,7 @@ static void ui_render(void) {
     err = g_ui.has_error;
     LeaveCriticalSection(&g_ui.lock);
     int screen = ui_screen();
-    int bar = screen == SCREEN_WORK;
+    int bar = screen == SCREEN_WORK && !g_ui.importing_360;
 
     shapes_begin(dc);
     disc(44, UI_TOP_Y, 20, COL_AVATAR);
@@ -1076,6 +1078,40 @@ static void import_saves(HWND hwnd) {
     ui_refresh();
 }
 
+#include "launcher_import_360.h"
+
+static DWORD WINAPI import_360_proc(void *source) {
+    Import360Result r = import_360_queue((const wchar_t *)source, g_cfg.data_dir);
+    wchar_t detail[256];
+    if (setup_cancelled())
+        format_wide(detail, 256, L"Import cancelled. Packages already queued: %d.", r.added);
+    else if (!r.added && !r.existing && !r.failed)
+        wcscpy(detail, L"No Halo 3 Xbox 360 save packages found. Choose a folder containing the original console files.");
+    else
+        format_wide(detail, 256, L"%d queued, %d existing files skipped, %d failed. The game checks the files on next launch.",
+                    r.added, r.existing, r.failed);
+    ui_set_status(-1, r.failed != 0, r.failed ? L"Some files could not be copied" : L"", detail);
+    PostMessageW(g_ui.hwnd, WM_APP_IMPORT_360_DONE, 0, 0);
+    return 0;
+}
+
+static void pick_360_content(HWND hwnd) {
+    static wchar_t source[PATH_CAP]; // the busy state keeps it stable until the worker exits
+    if (g_ui.busy || !end_name_edit(1) ||
+        !pick_folder(hwnd, L"Choose a folder of Xbox 360 Halo 3 saves or a Content folder", source))
+        return;
+    InterlockedExchange(&g_ui.cancel_requested, 0);
+    g_ui.publishing = 0;
+    g_ui.importing_360 = g_ui.busy = 1;
+    ui_set_status(0, 0, L"Copying Xbox 360 content", L"Existing saves and source files will be kept.");
+    g_ui.worker_thread = CreateThread(NULL, 0, import_360_proc, source, 0, NULL);
+    if (!g_ui.worker_thread) {
+        g_ui.importing_360 = g_ui.busy = 0;
+        ui_set_status(0, 1, L"Import could not start", L"Try again or copy the packages into the data folder's import folder.");
+    }
+    ui_refresh();
+}
+
 // What a file or folder given to the launcher is, and the setup it starts.
 static void accept_media(const wchar_t *path) {
     if (dir_exists(path)) {
@@ -1410,6 +1446,9 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case IDC_LNK_IMPORT:
             import_saves(hwnd);
             return 0;
+        case IDC_BTN_IMPORT_360:
+            pick_360_content(hwnd);
+            return 0;
         case IDC_BTN_DATA:
             ensure_dir_recursive(g_cfg.data_dir);
             ShellExecuteW(hwnd, L"open", g_cfg.data_dir, NULL, NULL, SW_SHOWNORMAL);
@@ -1546,6 +1585,7 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         ui_refresh();
         return 0;
 
+    case WM_APP_IMPORT_360_DONE:
     case WM_APP_DONE:
         if (g_ui.worker_thread) {
             WaitForSingleObject(g_ui.worker_thread, 2000);
@@ -1554,6 +1594,11 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         g_ui.busy = 0;
         g_ui.publishing = 0;
+        if (msg == WM_APP_IMPORT_360_DONE) {
+            g_ui.importing_360 = 0;
+            ui_refresh();
+            return 0; // an import must not re-run setup, clear the disc selection or auto-launch
+        }
         if (!wp) {
             // Nothing was saved, so forget what was asked for: the game that was here before is still good.
             g_cfg.iso_path[0] = 0;

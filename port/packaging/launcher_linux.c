@@ -130,6 +130,7 @@ enum {
     BTN_FOLDER,
     BTN_REBUILD,
     BTN_REPAIR,
+    BTN_IMPORT_360,
     BTN_DATA,
     BTN_ODST,
     BTN_CANCEL,
@@ -157,6 +158,7 @@ typedef struct {
     int             dlc_loaded;
     int             launch_after_ui;
     int             upgrade_reloaded;
+    int             importing_360;
     int             has_error;
     int             error_only_mode;
     int             progress_pct;
@@ -1953,6 +1955,9 @@ static void dbus_append_iso_filters(DBusMessageIter *dict) {
 typedef void (*PumpExposeFn)(void *ctx);
 
 // Returns: 1 = picked a path, 0 = user cancelled, -1 = portal unavailable (try fallback)
+enum { PICK_IMPORT_360 = 2 };
+static const char import_360_title[] = "Choose a folder of Xbox 360 Halo 3 saves or a Content folder";
+
 static int pick_via_portal(Window xwin, int pick_dir, char *out_path, size_t out_cap,
                            PumpExposeFn pump, void *pump_ctx) {
     if (!dbus_load()) return -1;
@@ -2009,7 +2014,7 @@ static int pick_via_portal(Window xwin, int pick_dir, char *out_path, size_t out
     char parent_str[64] = "";
     if (xwin) snprintf(parent_str, sizeof(parent_str), "x11:%lx", (unsigned long)xwin);
     const char *parent_ptr = parent_str;
-    const char *title = pick_dir
+    const char *title = pick_dir == PICK_IMPORT_360 ? import_360_title : pick_dir
         ? "Select extracted Halo 3 disc folder (containing default.xex)"
         : repair_mode == REPAIR_DLC ? "Select your Halo 3: ODST Disc 2 ISO"
         : "Select your retail Halo 3 Xbox 360 .ISO";
@@ -2148,10 +2153,11 @@ static int pick_path_native(Window xwin, int pick_dir, char *out, size_t cap,
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/";
     if (pick_dir) {
-        const char *kd[] = { "kdialog", "--title", "Select extracted Halo 3 disc folder", "--getexistingdirectory", home, NULL };
+        const char *title = pick_dir == PICK_IMPORT_360 ? import_360_title : "Select extracted Halo 3 disc folder";
+        const char *kd[] = { "kdialog", "--title", title, "--getexistingdirectory", home, NULL };
         r = run_picker_cmd(kd, out, cap);
         if (r >= 0) return r;
-        const char *zn[] = { "zenity", "--file-selection", "--directory", "--title=Select extracted Halo 3 disc folder", NULL };
+        const char *zn[] = { "zenity", "--file-selection", "--directory", "--title", title, NULL };
         return run_picker_cmd(zn, out, cap);
     } else {
         const char *title = repair_mode == REPAIR_DLC ? "Select your Halo 3: ODST Disc 2 ISO" : "Select your retail Halo 3 Xbox 360 ISO";
@@ -2187,7 +2193,7 @@ typedef struct {
     Atom      wm_delete;
     Atom      xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop, xdnd_selection, xdnd_finished, atom_uri_list, atom_action_copy;
     Window    xdnd_src;
-    UiButton  btns[9];
+    UiButton  btns[10];
     int       can_upgrade, confirm_upgrade;
     int       nbtns;
     int       hover_id;
@@ -2421,10 +2427,13 @@ static void xgui_layout_buttons(XGui *g) {
     }
     if (idle && !g_cfg.custom_shader_pack && !g_cfg.iso_path[0] && is_valid_disc_dir(g_cfg.disc_path))
         g->btns[g->nbtns++] = (UiButton){ BTN_REBUILD, c3, y1, bw, bh, 0, 1, 1, "Rebuild Shaders" };
-    g->btns[g->nbtns++] = (UiButton){ BTN_DATA,   c0, y2, bw, bh, 0, 1,    1, "Open Data Folder" };
-    g->btns[g->nbtns++] = (UiButton){ BTN_ODST,   c1, y2, bw, bh, 0, idle, 1, "Add ODST Disc 2 DLC" };
-    g->btns[g->nbtns++] = (UiButton){ BTN_REPAIR, c2, y2, bw, bh, 0, idle, 1, "Repair Game Files" };
-    g->btns[g->nbtns++] = (UiButton){ BTN_CANCEL, c3, y2, bw, bh, 0, 1,    1, idle ? "Close" : "Cancel" };
+    // Fit five secondary actions within the same margins as the four setup controls.
+    int step = (c3 + bw - pad + 6) / 5, width = step - 6;
+    g->btns[g->nbtns++] = (UiButton){ BTN_DATA,       pad,            y2, width, bh, 0, 1,    1, "Data Folder" };
+    g->btns[g->nbtns++] = (UiButton){ BTN_ODST,       pad + step,     y2, width, bh, 0, idle, 1, "Add ODST DLC" };
+    g->btns[g->nbtns++] = (UiButton){ BTN_IMPORT_360, pad + step * 2, y2, width, bh, 0, idle, 1, "Import 360" };
+    g->btns[g->nbtns++] = (UiButton){ BTN_REPAIR,     pad + step * 3, y2, width, bh, 0, idle, 1, "Repair Files" };
+    g->btns[g->nbtns++] = (UiButton){ BTN_CANCEL,     pad + step * 4, y2, width, bh, 0, 1,    1, idle ? "Close" : "Cancel" };
     if (g->can_upgrade && idle)
         g->btns[g->nbtns++] = (UiButton){ BTN_RELOADED, 410, 249, 202, 34, 0, 1, 1,
             g->confirm_upgrade ? "Confirm upgrade" : "Upgrade to Halo Reloaded" };
@@ -2511,7 +2520,7 @@ static void xgui_render(XGui *g) {
     surf_draw_wrapped(s, cx, UI_CARD_Y + 46, cw, 2, 13, err ? COL_ERR : COL_TEXT_DIM, detail);
 
     if (!g_ui.error_only_mode) {
-        if (busy || pct > 0) {
+        if ((busy || pct > 0) && !g_ui.importing_360) {
             int bx = cx, by = UI_CARD_Y + 116, bw = cw, bh = 22;
             surf_round_rect(s, bx, by, bw, bh, 6, COL_BAR_BG, COL_CARD_BORDER);
             if (pct > 0) {
@@ -2674,6 +2683,44 @@ static void *upgrade_reloaded_proc(void *unused) {
     pthread_mutex_unlock(&g_ui.lock);
     ui_wake();
     return NULL;
+}
+
+#include "launcher_import_360.h"
+
+static void *import_360_proc(void *source) {
+    Import360Result r = import_360_queue((const char *)source, g_cfg.data_dir);
+    char detail[256];
+    if (setup_cancelled())
+        snprintf(detail, sizeof(detail), "Packages already queued: %d. Your source files are unchanged.", r.added);
+    else if (!r.added && !r.existing && !r.failed)
+        snprintf(detail, sizeof(detail), "No Halo 3 Xbox 360 save packages found. Select the original console files.");
+    else
+        snprintf(detail, sizeof(detail), "%d queued, %d existing files skipped, %d failed. The game checks them on next launch. "
+                 "Films and clips may not play.", r.added, r.existing, r.failed);
+    ui_set_status(0, r.failed != 0, setup_cancelled() ? "Import cancelled" : "Xbox 360 content", detail);
+    pthread_mutex_lock(&g_ui.lock);
+    g_ui.done_flag = 1;
+    pthread_mutex_unlock(&g_ui.lock);
+    ui_wake();
+    return NULL;
+}
+
+static void start_360_import(XGui *g) {
+    static char source[PATH_CAP]; // one worker at a time, as for setup
+    if (g_ui.busy) return;
+    int pr = pick_path_native(g->win, PICK_IMPORT_360, source, sizeof(source), xgui_pump_expose, g);
+    if (pr < 0)
+        ui_set_status(0, 1, "No folder picker found", "Copy the Xbox 360 packages into the data folder's import folder.");
+    if (pr != 1) return;
+    g_ui.importing_360 = g_ui.busy = 1;
+    g_ui.cancel_requested = g_ui.publishing = g_ui.done_flag = 0;
+    ui_set_status(0, 0, "Copying Xbox 360 content", "Existing saves and source files will be kept.");
+    if (pthread_create(&g_ui.worker, NULL, import_360_proc, source) == 0) {
+        g_ui.worker_started = 1;
+    } else {
+        g_ui.importing_360 = g_ui.busy = 0;
+        ui_set_status(0, 1, "Import could not start", "Try again or copy the packages into the data folder's import folder.");
+    }
 }
 
 static void start_reloaded_upgrade(void) {
@@ -2901,6 +2948,11 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
                 g_ui.worker_started = 0;
             }
             g_ui.busy = 0;
+            if (g_ui.importing_360) {
+                g_ui.importing_360 = 0;
+                xgui_render(&g);
+                continue;
+            }
             if (g_ui.upgrade_reloaded) {
                 g_ui.upgrade_reloaded = g_ui.publishing = 0;
                 if (ok) { g_ui.launch_after_ui = 0; break; }
@@ -3138,6 +3190,8 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
                             ui_set_status(0, 1, "No Folder Picker Found",
                                           "Drop your disc folder onto this window or pass --disc PATH.");
                         }
+                    } else if (clicked == BTN_IMPORT_360) {
+                        start_360_import(&g);
                     } else if (clicked == BTN_REPAIR) {
                         start_repair();
                     } else if (clicked == BTN_REBUILD) {

@@ -56,6 +56,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define IDC_BTN_REPAIR    1022
 #define IDC_LNK_REPORT    1023
 #define IDC_SEL_RENDERER  1025
+#define IDC_BTN_IMPORT_360 1026
 #define IDM_PROF_BASE     2000
 #define IDM_PROF_NEW      2100
 #define IDM_CHAN_RELEASE  2200  // the Version box's list: "Release", then "Beta"
@@ -72,6 +73,7 @@ static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vul
 #define WM_APP_UPDATED  (WM_APP + 3)
 #define WM_APP_LAYOUT   (WM_APP + 4)
 #define WM_APP_CHECKED  (WM_APP + 5)
+#define WM_APP_IMPORT_360_DONE (WM_APP + 6)
 
 // How far an update has got. Only a download can be cancelled.
 enum { UPDATE_IDLE, UPDATE_STARTING, UPDATE_DOWNLOADING, UPDATE_INSTALLING };
@@ -171,6 +173,7 @@ typedef struct {
     int      notes_scroll; // how far down they are scrolled, in pixels
     volatile int updating; // it is being installed now: one of UPDATE_*
     int upgrade_reloaded;  // explicit handoff, never an automatic game update
+    int importing_360;
     HANDLE   update_cancel; // set to ask the updater to stop
     int      switching;    // another version was chosen: what the look for it finds is installed at once
     int      look_again;   // a version was chosen while a look was under way: look again when it is over
