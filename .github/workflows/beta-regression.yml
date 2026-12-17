@@ -8,7 +8,8 @@ permissions:
   contents: read
 jobs:
   desktop:
-    runs-on: windows-2025
+    # The VS 2026 image ships LLVM 20 but its C++ headers require Clang 22.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
       - name: Check player colours, Guide layout, controls, geometry reuse and graphics exits
