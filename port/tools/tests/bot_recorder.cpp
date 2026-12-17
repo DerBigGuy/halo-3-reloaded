@@ -48,6 +48,9 @@ int main(int argc,char **argv) {
         f.takeoff={-.92552f,25.15536f,60.53361f};
         f.landing={-1.32552f,25.55537f,60.90002f};
         f.phase=(i>=64 && i<100)?2:0;
+        f.eye={1,2,3};
+        f.view_yaw=.5f;
+        f.contacts[3]={{4,5,6},42,3,0};
         f.kind=f.phase?1:0;
         f.state=64|(i==64?128:0)|(i==100?256:0)|((i<=64 || i>=100)?1:0);
         if (f.phase) {
@@ -65,7 +68,7 @@ int main(int argc,char **argv) {
     g_record_file=nullptr;
     assert(!record_open() && g_record_stopped && !g_record_file);
     FILE *check=fopen(output,"rb");
-    assert(check && fseek(check,0,SEEK_END)==0 && ftell(check)==8+171*512);
+    assert(check && fseek(check,0,SEEK_END)==0 && ftell(check)==8+171*(long)sizeof(s_record_frame));
     fclose(check);
     ++f.unit;
     f.tick=241;

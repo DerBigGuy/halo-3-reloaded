@@ -5,11 +5,15 @@ import json
 import math
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 
-from lab import DATA, HERE, graph_data
+from lab import DATA, HERE, graph_data, compile_lab, physics
 
 FRAME = struct.Struct("<32i36f12h"+"i3f"*13+"2f")
+VIEW = struct.Struct(FRAME.format+"5f"+"3fHBB"*16+"6f")
+FORMATS = {b"BOTFR001": FRAME, b"BOTFR002": VIEW}
+SOURCES = ("", "Sight", "Callout", "Sound", "Tracker")
 FIELDS = ("epoch map engine layout terrain tick slot unit reasons bookmark intent task plan focus branch "
           "mode state buttons source step cursor length phase kind src dst place human count a b route_state").split()
 VECTORS = "pos velocity goal target takeoff landing human_pos ground_normal obstacle_normal obstacle".split()
@@ -19,16 +23,17 @@ INTENTS = "none cover board engage objective pickup plan chase action hold roam 
 
 def frames(file):
     with file.open("rb") as stream:
-        if stream.read(8)!=b"BOTFR001":
+        layout=FORMATS.get(stream.read(8))
+        if layout is None:
             raise ValueError("Unsupported recorder format")
-        while data:=stream.read(FRAME.size):
-            if len(data)!=FRAME.size:
+        while data:=stream.read(layout.size):
+            if len(data)!=layout.size:
                 print("Ignoring incomplete last frame")
                 break
-            row = FRAME.unpack(data)
+            row = layout.unpack(data)
             f = dict(zip(FIELDS,row))
             if not (0<=f["slot"]<16 and 0<=f["count"]<=13 and 0<=f["length"]<=12):
-                raise ValueError("Invalid frame at byte "+str(stream.tell()-FRAME.size))
+                raise ValueError("Invalid frame at byte "+str(stream.tell()-layout.size))
             yield f,row
 
 
@@ -38,7 +43,18 @@ def decode(f,row):
     f.update(zip("forward left yaw pitch shield threat".split(),row[62:68]))
     f["route"]=row[68:68+f["length"]]
     f["options"]=[row[i:i+4] for i in range(80,80+4*f["count"],4)]
-    f["speed_trait"],f["gravity_trait"]=row[-2:]
+    f["speed_trait"],f["gravity_trait"]=row[132:134]
+    if len(row)>134:
+        f.update(eye=row[134:137],view_yaw=row[137],view_pitch=row[138],contacts=[])
+        if row[-6]>0:
+            f["physics"]=row[-6:-2]
+            f["approach"]=row[-2:]
+        for slot in range(16):
+            j=139+6*slot
+            age,source=row[j+3:j+5]
+            if 0<source<len(SOURCES) and age<=600:
+                f["contacts"].append(dict(slot=slot,pos=row[j:j+3],age=age,source=SOURCES[source]))
+        f["contacts"].sort(key=lambda c:c["age"])
     return f
 
 
@@ -100,7 +116,55 @@ def metrics(track):
     return dict(result)
 
 
-def extract(file,event,maps):
+def probe_approaches(file,report,g,cc):
+    edges={s[:2]:s for s in g["specials"]}
+    requests=[]
+    inputs=[]
+    legacy=None
+    for track in report["tracks"].values():
+        for f in track:
+            a,b=f["source"],f["step"]
+            edge=edges.get((a,b))
+            if not edge or b not in g["links"].get(a,()) or not f["phase"] or f["state"]&5!=1:
+                continue
+            if f["kind"] not in (1,2,3,4) or edge[2]!=f["kind"]:
+                continue
+            if math.dist(f["takeoff"],edge[3:6])>.02 or math.dist(f["landing"],edge[6:])>.02:
+                continue
+            if "physics" in f:
+                params=f["physics"]
+                vx,vy=f["approach"]
+            elif "eye" not in f:
+                if legacy is None:
+                    legacy=physics(file.with_suffix(".log"),g,f["epoch"])
+                params=(legacy["gravity"]*f["gravity_trait"],legacy["jump"],legacy["run"]*f["speed_trait"],.22)
+                vx,vy=f["velocity"][:2]
+            else:
+                continue
+            dx,dy=(v-u for u,v in zip(edge[3:5],edge[6:8]))
+            span=math.hypot(dx,dy)
+            if span<.01:
+                continue
+            for name,x,y in [("Measured",vx,vy),("Stopped",0.,0.),("Aligned run",params[2]*dx/span,params[2]*dy/span)]:
+                requests.append((f,name))
+                inputs.append(" ".join(map(str,(a,b,*f["pos"],x,y,*params)))+"\n")
+    if not inputs:
+        raise ValueError("No grounded approach matched the cached link and takeoff geometry")
+    with tempfile.TemporaryDirectory() as tmp:
+        exe=compile_lab(Path(tmp),cc)
+        floor=Path(tmp)/"floor.bin"
+        floor.write_bytes(g["surface"])
+        run=subprocess.run([exe,floor,"approach"],input=g["stdin"]+"".join(inputs),
+                           text=True,capture_output=True,check=True,timeout=30)
+    lines=run.stdout.splitlines()
+    if len(lines)!=len(requests):
+        raise ValueError("Incomplete approach probes")
+    for (f,name),line in zip(requests,lines):
+        action,*target=line.split()
+        f.setdefault("probes",{})[name]=dict(action=action,target=list(map(float,target)))
+
+
+def extract(file,event,maps,probe_cc=None):
     tracks=defaultdict(list)
     tick=event["tick"]
     for f,row in frames(file):
@@ -121,7 +185,7 @@ def extract(file,event,maps):
         if (g["layout"],g["map"],g["engine"])!=(layout,event["map"],event["engine"]):
             raise ValueError("Cache header differs from captured layout")
         report["graph"]=g["graph"]
-        ids=set()
+        ids={i for samples in tracks.values() for sample in samples for i in sample["route"]}
         for f in sorted(track,key=lambda f:abs(f["tick"]-tick)):
             ids.update(f["route"])
             for a,b in [(f["a"],f["b"]),(f["source"],f["step"])]:
@@ -140,6 +204,10 @@ def extract(file,event,maps):
                     if rect[0]<=cx+20 and rect[2]>=cx-20 and rect[1]<=cy+20 and rect[3]>=cy-20 and lo<=cz+8 and hi>=cz-8:
                         floors.append(rect)
                 report["floors"]=sorted(floors,key=lambda r:r[4])
+        if probe_cc:
+            probe_approaches(file,report,g,probe_cc)
+    elif probe_cc:
+        raise ValueError("Approach probes require a matching surveyed map")
     return report
 
 
@@ -150,6 +218,8 @@ def main():
     choice.add_argument("--bookmark",type=int)
     choice.add_argument("--incident",type=int)
     p.add_argument("--slot",type=int)
+    p.add_argument("--probe",action="store_true",help="Evaluate fresh approaches with the current crossing planner")
+    p.add_argument("--cc",default="clang++")
     p.add_argument("--maps",type=Path,default=DATA/"bot_maps")
     p.add_argument("--out",type=Path,default=Path(tempfile.gettempdir())/"botsim-replay")
     args=p.parse_args()
@@ -164,7 +234,7 @@ def main():
     if not matches:
         p.error("No matching incident or landing sample")
     event=min(matches,key=lambda e:e["distance"] if e["distance"] is not None else math.inf) if args.bookmark else matches[0]
-    report=extract(args.file,event,args.maps)
+    report=extract(args.file,event,args.maps,args.cc if args.probe else None)
     if "graph" not in report: print("Matching cache unavailable. Showing recorded coordinates only.")
     blob=json.dumps(report,allow_nan=False)
     args.out.mkdir(parents=True,exist_ok=True)

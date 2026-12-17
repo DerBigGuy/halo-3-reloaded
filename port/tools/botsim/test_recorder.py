@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from recorder import FRAME, extract, incidents, metrics, frames
+from recorder import FRAME, VIEW, extract, incidents, metrics, frames, decode
 
 
 def sample(t,slot=1,epoch=1,mark=0):
@@ -11,6 +11,17 @@ def sample(t,slot=1,epoch=1,mark=0):
 
 
 class RecorderTests(unittest.TestCase):
+    def test_view_preserves_traits_and_filters_contacts(self):
+        base=FRAME.unpack(sample(1))
+        contacts=[(4,5,6,0,1,0),(3,2,1,601,2,0),(3,4,5,21,4,0)]+[(0,0,0,0,0,0)]*13
+        raw=VIEW.pack(*base,1,2,3,.5,.25,*sum(contacts,()),4,3,2,.2,1,-1)
+        self.assertEqual(len(raw),812)
+        f=decode(dict(length=0,count=0),VIEW.unpack(raw))
+        self.assertEqual([c["source"] for c in f["contacts"]],["Sight","Tracker"])
+        self.assertEqual(f["approach"],(1,-1))
+        self.assertEqual((f["speed_trait"],f["gravity_trait"]),(1,1))
+        self.assertNotIn("contacts",decode(dict(length=0,count=0),base))
+
     def test_epoch_and_bookmarks(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"sample.frames"
@@ -26,7 +37,7 @@ class RecorderTests(unittest.TestCase):
             path=Path(d)/"partial.frames"
             path.write_bytes(b"BOTFR001"+sample(1)+sample(2)[:-1])
             self.assertEqual(len(list(frames(path))),1)
-            path.write_bytes(b"BOTFR002")
+            path.write_bytes(b"BOTFR999")
             with self.assertRaises(ValueError):
                 list(frames(path))
 
@@ -44,3 +55,5 @@ def verify_fixture(path):
     assert 100<r["metrics"]["pushing_ticks"]<150
     assert track[54]["state"]&128 and track[90]["state"]&256
     assert track[0]["forward"]==.75 and track[0]["pos"][2]>60
+    assert track[0]["eye"]==(1,2,3) and track[0]["view_yaw"]==.5
+    assert track[0]["contacts"]==[dict(slot=3,pos=(4,5,6),age=42,source="Sound")]

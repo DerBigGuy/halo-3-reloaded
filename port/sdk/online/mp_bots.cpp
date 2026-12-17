@@ -8686,6 +8686,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         object_get_origin(me->unit_index, &my_pos);
     real_point3d my_eye = my_pos;
     my_eye.z += 0.52f; // Spartan eye height (~5.2 ft = 0.52 world units)
+    const float sensing_yaw = brain.yaw, sensing_pitch = brain.pitch;
 
     // Inspect held primary weapon.
     long primary_weapon_index = NONE;
@@ -10734,6 +10735,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         record->tick=now_tick;
         record->slot=player_absolute_index;
         record->unit=me->unit_index;
+        record->eye=my_eye;
+        record->view_yaw=sensing_yaw;
+        record->view_pitch=sensing_pitch;
+        for (int i=0;i<16;++i) {
+            const auto &k=g_pic_know[player_absolute_index & 15][i];
+            if (k.tick<=0 || k.tick>now_tick || now_tick-k.tick>600 || k.how<_pic_seen || k.how>_pic_tracker)
+                continue;
+            record->contacts[i]={k.pos,(unsigned short)(now_tick-k.tick),k.how,0};
+        }
         record->event_from=brain.route_from_node;
         record->event_to=brain.route_step_node;
         if (now_tick==g_record_mark_tick) record->bookmark=g_record_mark;
@@ -11471,6 +11481,14 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     if (dt > 0.001f && step_dx * step_dx + step_dy * step_dy < 1.5f * 1.5f) {
                         vel_x = step_dx / dt;
                         vel_y = step_dy / dt;
+                    }
+                    if (record) {
+                        record->gravity=tx_phys.gravity;
+                        record->jump_velocity=tx_phys.jump_velocity;
+                        record->run_speed=tx_phys.run_speed;
+                        record->tuck_height=tx_phys.tuck_height;
+                        record->approach_x=vel_x;
+                        record->approach_y=vel_y;
                     }
                     motion_tx_plan_exec(bot_slot, now_tick, (unsigned char)sp->kind, sp->takeoff, sp->land,
                         my_pos, vel_x, vel_y, on_ground, brain.leap_tick, brain.leap_until_tick, tx_phys, &tx_exec);

@@ -46,7 +46,11 @@ Strict mode returns 1 after writing reports if the sample lacks outcomes or time
 
 Run `python -B port/tools/botsim/travel.py <log>` to check the recorder startup or stop message, companion header, complete frame count and incomplete tail before interpreting a session.
 
-With the existing local bot_logs.on playtest switch enabled, the next rebuilt game writes a matching play_NNNN.frames file beside the text log on the first saved incident. No frames are sent to the community telemetry service. The recorder uses roughly 730 KiB of rolling history and caps each session at 64 MiB. Check the text log for FRAMES stop messages. A sudden exit can leave the last window incomplete.
+With the existing local bot_logs.on playtest switch enabled, the next rebuilt game writes a matching play_NNNN.frames file beside the text log on the first saved incident. No frames are sent to the community telemetry service. The recorder uses roughly 1.13 MiB of rolling history and caps each session at 64 MiB. Check the text log for FRAMES stop messages. A sudden exit can leave the last window incomplete.
+
+Bot view projects surveyed decks at their midpoint heights with a diagnostic 90° horizontal field of view. Walls, dynamic collision and rendering are unavailable. Markers show remembered positions, including reports outside current line of sight. Only Observer shows the nearest human and other recorded actors. BOTFR002 stores the sensing pose, recent private reports and crossing inputs in 812 bytes per tick, about 82,646 frames per session. BOTFR001 shows an estimated camera from the output facing and no contacts.
+
+Add `--probe` to the recorder command to compile the current crossing planner with clang++ and compare the same grounded approach with measured, stopped and aligned running velocities. Each probe starts a fresh transaction. It cannot reproduce prior attempts, subsequent steering or collision outcomes. Only exact layout and matching link geometry are eligible. Older captures require the matching text log for estimated physics. Use Next jump to inspect recorded jump inputs.
 
 Press F8 once during play to mark the active bots. The normal key binding still runs. Set the launch environment variable HALO3_BOT_BOOKMARK_F to 1 through 12 to choose another function key or 0 to disable manual marks. The log lists MARK numbers. The inspector defaults to the marked bot closest to any living human. Use --slot for an explicit player. The nearest human can be a remote player.
 
