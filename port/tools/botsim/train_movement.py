@@ -17,7 +17,9 @@ CANDIDATES = ({"inset":.45,"adaptive":False}, {"inset":.48,"adaptive":True},
 
 
 def apply_policy(config,policy):
-    return dict(config,agents=[dict(config["agents"][0],**policy),*config["agents"][1:]])
+    actor=dict(config["agents"][0],predict=False)
+    actor.update(policy)
+    return dict(config,agents=[actor,*config["agents"][1:]])
 
 
 def cases(base,track,held_out=False):
@@ -56,7 +58,7 @@ def grade(before,after):
     for a,b in zip(before,after):
         old=a["outcome"]=="arrived"
         new=b["outcome"]=="arrived"
-        fixes+=int(new and not old)
+        fixes+=int(new and not old and not b.get("ended_before_push"))
         losses+=int(old and not new)
         if old and new:
             delay+=max(0,b["ticks"]-a["ticks"])
@@ -70,7 +72,16 @@ def eligible(score):
 
 
 def trial(exe,g,config,policy):
-    return simulate(exe,g,apply_policy(config,policy))["results"]
+    try:
+        return simulate(exe,g,apply_policy(config,policy))["results"]
+    except ValueError as err:
+        events=config.get("events",[])
+        if str(err)!="Event after simulation ended" or len(events)!=1 or "impulse" not in events[0]:
+            raise
+        results=simulate(exe,g,apply_policy(dict(config,events=[]),policy))["results"]
+        for result in results:
+            result["ended_before_push"]=True
+        return results
 
 
 def screen(exe,g,train,policies):
@@ -129,7 +140,11 @@ def train(exe,g,base,out,policies=CANDIDATES):
         reference=summary(control)
         save(control,out/(kind+"-control"))
         del control
-        change=simulate(exe,g,apply_policy(config,policies[i]))
+        early=new[0].get("ended_before_push")
+        change=simulate(exe,g,apply_policy(dict(config,events=[]) if early else config,policies[i]))
+        if early:
+            for result in change["results"]:
+                result["ended_before_push"]=True
         if change["results"]!=new: raise RuntimeError("Candidate changed")
         change["baseline"]=baseline
         save(change,out/(kind+"-trial"))
@@ -139,6 +154,7 @@ def train(exe,g,base,out,policies=CANDIDATES):
         # Ignore policy settings when locating the first behavioural difference.
         for frames in change["tracks"].values():
             for frame in frames:
+                frame.pop("predict",None)
                 frame.pop("inset",None)
                 frame.pop("adaptive",None)
         evidence[-1]["first"],evidence[-1]["separation"]=compare(reference,summary(change),0)

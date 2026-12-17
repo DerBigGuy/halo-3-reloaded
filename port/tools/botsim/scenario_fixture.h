@@ -80,7 +80,7 @@ static int scenario_steps() {
                             ny*(clampf(tx.land.y,y0+iy,y1-iy)-tx.land.y);
                 // Begin with an interior margin. Ease off if momentum already
                 // covers it, to avoid pushing a bot through the opposite edge.
-                if (adaptive) {
+                if (adaptive & 1) {
                     float side=(p.x-tx.land.x)*nx+(p.y-tx.land.y)*ny;
                     float drift=vx*nx+vy*ny;
                     float inward=(side+.30f*drift)*(delta>0?1.f:-1.f);
@@ -97,6 +97,22 @@ static int scenario_steps() {
             if (ground || !motion_tx_air_steer(tx,p,vx,vy,phys.run_speed,&x,&y)) {
                 float length=vec_dist_2d(p,aim);
                 if (length>.03f) { x=(aim.x-p.x)/length; y=(aim.y-p.y)/length; }
+            }
+        }
+        // Aim for the required horizontal velocity at the descending
+        // intersection with landing height. Keep acceleration in the world.
+        if ((adaptive & 2) && !ground && !hold && !aborted && !landed &&
+            tx.kind==_motion_tx_gap && tx.jump_tick>0 && phys.gravity>0.f) {
+            float v=phys.jump_velocity;
+            float disc=v*v-2.f*phys.gravity*(tx.land.z-tx.takeoff.z);
+            if (disc>=0.f) {
+                float left=(v+sqrtf(disc))/phys.gravity-(t-tx.jump_tick)/30.f;
+                float scale=phys.run_speed*std::max(.06f,left);
+                float dx=tx.land.x-p.x,dy=tx.land.y-p.y;
+                scale=std::max(scale,hypotf(dx,dy));
+                x=dx/scale;
+                y=dy/scale;
+                aim=tx.land;
             }
         }
         printf("%s %.6f %.6f %.6f %.6f %.6f %d %d %d %d %d\n",

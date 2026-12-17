@@ -167,7 +167,7 @@ def prepare(exe,g,config,world):
         inset=spec.get("inset",0)
         if not 0<=inset<=.6: raise ValueError("Invalid steering inset")
         agents.append(dict(spec=spec,phys=phys,path=path,index=0,p=p,v=v,ground=grounded,
-                           inset=inset,adaptive=bool(spec.get("adaptive",False)),
+                           predict=bool(spec.get("predict",False)),inset=inset,adaptive=bool(spec.get("adaptive",False)),
                            track=[],events=events,result=None))
     return agents,edges
 
@@ -204,7 +204,7 @@ def intervene(exe,g,world,s,cmd):
 def control(proc,i,t,agent,occupied,override,reset):
     p,v=agent["p"],agent["v"]
     a,b=agent["path"][agent["index"]:agent["index"]+2]
-    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,int(reset),int(agent["adaptive"]),*p,*v[:2],*agent["phys"],agent["inset"])
+    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,int(reset),int(agent["adaptive"])+2*int(agent["predict"]),*p,*v[:2],*agent["phys"],agent["inset"])
     proc.stdin.write(" ".join(map(str,args))+"\n")
     proc.stdin.flush()
     reply=proc.stdout.readline().split()
@@ -260,6 +260,7 @@ def simulate(exe,g,config):
                     eye=[p[0],p[1],p[2]+(.34 if crouch else .52)],view_pitch=-.18,view_yaw=yaw,threat=0,human=-1,
                     boxes=boxes,manual=bool(cmd),crouch=bool(crouch))
                 if "view" in cmd: f["view_yaw"],f["view_pitch"]=vector(cmd["view"],2)
+                if s["predict"]: f.update(predict=True)
                 if s["inset"]: f.update(inset=s["inset"],adaptive=s["adaptive"])
                 if cmd: f["intervention"]=cmd
                 s["track"].append(f)
@@ -325,8 +326,27 @@ def save(report,out):
     (out/"run.html").write_text(template.replace("__DATA__",blob),encoding="utf8")
 
 
+def apply_profile(config,g,profiles):
+    actor=config["agents"][0]
+    route=actor.get("route",[])
+    if len(route)!=2 or any("route" in e or "goal" in e for e in config.get("events",[])):
+        raise ValueError("Profiles require a fixed single crossing")
+    surface=hashlib.sha256(g["surface"]).hexdigest()
+    matches=[r for r in profiles if r["map"]==g["map"] and r["graph"]==g["graph"]
+             and r["surface"]==surface and r["route"]==route]
+    if len(matches)!=1:
+        raise ValueError("Expected one matching crossing profile")
+    policy=matches[0]["policy"]
+    if set(policy)-{"predict","inset","adaptive"}:
+        raise ValueError("Unknown steering setting")
+    updated=dict(actor,predict=False,inset=0,adaptive=False)
+    updated.update(policy)
+    return dict(config,agents=[updated,*config["agents"][1:]])
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profiles",type=Path)
     parser.add_argument("--map",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--cc",default="clang++")
@@ -344,6 +364,8 @@ def main():
     if args.incident: config=fork(args.incident,args.slot,args.tick)
     elif args.route: config=dict(agents=[dict(route=args.route)])
     else: config=json.loads(args.scenario.read_text(encoding="utf-8-sig"))
+    if args.profiles:
+        config=apply_profile(config,g,json.loads(args.profiles.read_text(encoding="utf8")))
     config.setdefault("graph",g["graph"])
     config.setdefault("surface",hashlib.sha256(g["surface"]).hexdigest())
     with tempfile.TemporaryDirectory() as tmp:

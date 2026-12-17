@@ -178,3 +178,17 @@ Only the best qualifying candidate runs against ten separate checks covering dif
 
 Open index.html to inspect paired replays. The mint line shows the original trajectory. decision.json records the scenario, scores and outcomes. A null policy means rejection. Candidate numbers start at zero.
 Use --lock with a previous decision.json and a different output directory to evaluate the accepted policy alone on another scenario. The same discovery and validation rules apply.
+
+## Train across the multiplayer map set
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+$out = "$root/botsim-lab/atlas/timed"
+python -B port/tools/botsim/train_atlas.py --maps "$root/bot_maps" --out $out
+```
+
+The serial runner selects one compatible survey per map by builder and connected gap count. A missing stock map makes the command fail. Each map uses the longest eligible gap for discovery, reserves the next independent gap used in the earlier inset experiment, then measures transfer on a separate directed gap. The timed controller estimates the remaining flight time from launch speed, height difference and gravity. It changes the requested stick direction and magnitude only.
+
+Read summary.csv for coverage. Timed rescues and losses compare timed steering against control on the transfer gap across 11 conditions. Edge rescues use ten separate conditions on the training gap. Only a discovery winner passing that second check enters profiles.json. Results describe sampled crossings under the survey physics model. atlas.json includes the per-case outcomes and skipped caches. The numbered folders contain validation decisions and paired replays for candidates.
+
+To replay an accepted profile, pass --profiles "$out/profiles.json" to scenario.py with --map and --route matching the summary row's survey and training edge. Only slot zero receives the settings. Stale surveys, reversed directions and route changes are rejected. The game does not load these profiles.
