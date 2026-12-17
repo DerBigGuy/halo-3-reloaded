@@ -18,6 +18,10 @@ button[aria-pressed=true]{background:#77e6da;color:#081c28}
 <button id="launch">Next jump</button><pre id="comparison"></pre>
 <small>One planner decision at this position. No prior attempts or collision simulation. The mint marker shows the proposed steering target.</small></div>
 <pre id="stats"></pre>
+<div id="edit" hidden><small>BRANCH AT THIS TICK</small>
+<p><select id="change"><option value="impulse">Add velocity XYZ</option><option value="velocity">Set velocity XYZ</option><option value="position">Move to XYZ</option><option value="view">Look yaw / pitch</option><option value="stick">World stick XY</option><option value="goal">Go to waypoint</option><option value="jump">Force jump</option></select></p>
+<input id="values" value="1 0 0" aria-label="Values separated by spaces">
+<button id="export">Save branch</button><p id="hint">Exports a scenario for the offline runner.</p></div>
 <small>INTENT SCORES</small><table><thead><tr><th>Option</th><th>Base</th><th>Trait</th><th>Final</th></tr></thead><tbody id="options"></tbody></table>
 <pre id="scores"></pre>
 <div id="legend"><p style="color:#65e9ef">Cyan · actual movement</p>
@@ -37,6 +41,26 @@ const fmt=n=>n.toFixed(2),xyz=p=>p.map(fmt).join(' '),intent=i=>data.intents[i]|
 $('headline').textContent=e.tags.join(' · ')
 $('summary').textContent='Map '+e.map+' · incident P'+e.slot+' · tick '+e.tick
 if(data.simulation){
+ $('edit').hidden=false
+ $('export').onclick=()=>{
+  stop()
+  const f=track[idx()],key=$('change').value,values=$('values').value.trim().split(/[ ,]+/).map(Number)
+  const n={jump:0,goal:1,view:2,stick:2}[key]??3
+  if(n&&(values.length!==n||!values.every(Number.isFinite)||!$('values').value.trim())){
+   $('hint').textContent='Enter '+n+' numbers.';return
+  }
+  const config=JSON.parse(JSON.stringify(data.config))
+  config.events=config.events||[]
+  if(config.events.some(v=>v.slot===f.slot&&v.tick<=f.tick&&v.tick+(v.duration||1)>f.tick&&key in v)){
+   $('hint').textContent='This control is already scripted here. Edit the scenario file.';return
+  }
+  config.events.push({slot:f.slot,tick:f.tick,[key]:n===0?true:n===1?values[0]:values})
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(config,null,2)],{type:'application/json'}))
+  link.download='branch-p'+f.slot+'-t'+f.tick+'.json';link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+  $('hint').textContent='Run scenario.py with --scenario '+link.download+' to simulate this change.'
+ }
  document.querySelector('aside small').textContent='BOTSIM / OFFLINE SCENARIO'
  $('summary').textContent='Map '+e.map+' · 30 Hz · simulated movement'
  $('event').textContent='Restart'
@@ -145,14 +169,14 @@ function draw(){
  $('notice').textContent=eyes?(f.eye?'Recorded sensing pose · reports can be stale':'Legacy capture · estimated eye and output facing. No perception history.'):'Observer includes positions outside bot knowledge.'
  if(data.simulation){
   const r=data.results[f.slot]
-  $('notice').textContent='Modelled '+r.outcome+' · '+r.ticks+' ticks'+(r.approximate?' · estimated floor contact':'')+'\n'+
-   (eyes?'Steering camera, no visual perception model':'Surveyed surfaces and scripted obstacles')
+  $('notice').textContent='Modelled '+r.outcome+(r.reason?' ('+r.reason+')':'')+' · '+r.ticks+' ticks'+(r.approximate?' · estimated floor contact':'')+'\n'+
+   (eyes?'Modelled sight · steering camera · surveyed decks and boxes only':'Surveyed surfaces and scripted obstacles')
  }
  $('evidence').textContent=f.contacts?['CONTACTS  /  '+f.contacts.length,...f.contacts.map(k=>'P'+k.slot+'  '+k.source+'  '+(k.age/30).toFixed(2)+'s ago')].join('\n'):''
  if(eyes)perspective(f,w,h)
  else {
  if(data.simulation){
-  const ref=data.config.origin?.reference
+  const ref=f.slot===0?data.config.origin?.reference:null
   if(ref?.length){line(ref,'#cfdcef99',2);if(ref[i])dot(ref[i],'white','Original')}
   for(const box of f.boxes)for(const face of boxFaces(box))line(face,'#ff997c',1,'#a54e3555')
  }
@@ -164,6 +188,8 @@ function draw(){
   const a=track[j-1],b=track[j]
   if(a.tick+1===b.tick&&a.unit===b.unit)line([a.pos,b.pos],$('heat').checked?'hsl('+Math.max(0,175-150*b.threat)+',85%,65%)':'#65e9ef',3)
  }
+ const control=data.baseline?.[f.slot]
+ if(control){line(control,'#7af1bd',2);if(control[i])dot(control[i],'#7af1bd','Control')}
  const route=f.route.slice(Math.max(0,f.cursor)).map(k=>data.nodes[k]).filter(Boolean)
  if(route.length)line([f.pos,...route],'#f6c451')
  if(f.state&8){dot(f.target,'#f6c451','aim');dot(f.goal,'white','goal')}
@@ -202,11 +228,14 @@ function draw(){
   const ref=data.config.origin?.reference?.[i]
   $('stats').textContent=[
    'Controller   '+f.action+(f.manual?' · override':''),
+   ...(f.inset?['Test inset   '+fmt(f.inset)+' wu']:[]),
    'Contact      '+(f.collision||((f.state&1)?'ground':'air')),
    'Leg          '+f.source+' → '+f.step,
    'Position     '+xyz(f.pos),'Velocity     '+xyz(f.velocity),
    'Steering     '+xyz(f.target),'Crouch       '+(f.crouch?'yes':'no'),
-   'Route        '+r.route.join(' → '),
+   'Route        '+f.route.join(' → '),
+   ...(f.intervention?['Override     '+JSON.stringify(f.intervention)]:[]),
+   ...(data.baseline?.[f.slot]?.[i]?['Control gap  '+fmt(Math.hypot(...data.baseline[f.slot][i].map((x,j)=>x-f.pos[j])))+' wu']:[]),
    ...(ref&&f.slot===0?['Original     '+xyz(ref),'Separation   '+fmt(Math.hypot(...ref.map((x,j)=>x-f.pos[j])))+' wu']:[])
   ].join('\n')
   $('scores').textContent=Object.entries(r.events).map(([k,v])=>k+'  '+v).join('\n')

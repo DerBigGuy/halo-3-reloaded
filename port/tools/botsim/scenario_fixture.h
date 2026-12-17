@@ -3,15 +3,23 @@
 static int scenario_steps() {
     s_bot_motion motion[16]={};
     int last_jump[16]={},until[16]={};
-    int slot,t,a,b,ground,occupied,override_jump;
+    int slot,t,a,b,ground,occupied,override_jump,reset;
     real_point3d p;
-    float vx,vy;
+    float vx,vy,inset;
     s_motion_tx_phys phys;
-    while (scanf("%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
-                 &override_jump,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
-                 &phys.run_speed,&phys.tuck_height)==16) {
+    while (scanf("%d%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
+                 &override_jump,&reset,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
+                 &phys.run_speed,&phys.tuck_height,&inset)==18) {
         if (slot<0 || slot>=16 || a<0 || a>=g_nav.count || b<0 || b>=g_nav.count ||
             !bot_map_has_link(g_nav.nodes[a],b)) return 8;
+        step_failure=0;
+        if (reset) {
+            motion_tx_clear(slot);
+            motion_tx_done_clear(slot);
+            motion_stall_reset(slot,1);
+            last_jump[slot]=until[slot]=0;
+            motion[slot]={};
+        }
         auto e=nav_special_find(a,b);
         real_point3d aim=g_nav.nodes[b].pos;
         const char *action="walk";
@@ -39,6 +47,7 @@ static int scenario_steps() {
                                                  vec_dist_2d(p,e->takeoff)<1.9f,true);
                 hold=wait!=0;
                 aborted=wait==2;
+                if (aborted) step_failure=6;
                 action=hold?"yield":plan.backing_up?"backoff":ground?"approach":"air";
                 jump=plan.want_jump && !hold && t-last_jump[slot]>16;
                 if (override_jump>=0) jump=override_jump!=0;
@@ -53,16 +62,38 @@ static int scenario_steps() {
             landed=ground && vec_dist_2d(p,aim)<.32f && fabsf(p.z-aim.z)<.45f;
             jump=ground && override_jump==1;
         }
-        const auto &tx=*motion_tx_get(slot);
+        auto tx=*motion_tx_get(slot);
+        // Experimental steering only. Preserve the real transaction and the
+        // original acceptance region so an easier target cannot fake success.
+        if (!ground && inset>0 && tx.kind==_motion_tx_gap && tx.dst_rect>=0 &&
+            tx.dst_rect<g_surf.h.rect_count && surf_rect_alive(tx.dst_rect)) {
+            const auto &r=g_surf.rects[tx.dst_rect];
+            const auto &h=g_surf.h;
+            float dx=tx.land.x-tx.takeoff.x, dy=tx.land.y-tx.takeoff.y;
+            float length=hypotf(dx,dy);
+            if (length>.01f) {
+                float nx=-dy/length,ny=dx/length;
+                float x0=h.x0+r.x0*h.cell,x1=h.x0+(r.x1+1)*h.cell;
+                float y0=h.y0+r.y0*h.cell,y1=h.y0+(r.y1+1)*h.cell;
+                float ix=std::min(inset,(x1-x0)*.5f),iy=std::min(inset,(y1-y0)*.5f);
+                float delta=nx*(clampf(tx.land.x,x0+ix,x1-ix)-tx.land.x)+
+                            ny*(clampf(tx.land.y,y0+iy,y1-iy)-tx.land.y);
+                float x=tx.land.x+delta*nx,y=tx.land.y+delta*ny;
+                if (x>=x0 && x<x1 && y>=y0 && y<y1) {
+                    tx.land.x=x; tx.land.y=y;
+                    aim=tx.land;
+                }
+            }
+        }
         if (!hold && !landed && !aborted) {
             if (ground || !motion_tx_air_steer(tx,p,vx,vy,phys.run_speed,&x,&y)) {
                 float length=vec_dist_2d(p,aim);
                 if (length>.03f) { x=(aim.x-p.x)/length; y=(aim.y-p.y)/length; }
             }
         }
-        printf("%s %.6f %.6f %.6f %.6f %.6f %d %d %d %d\n",
+        printf("%s %.6f %.6f %.6f %.6f %.6f %d %d %d %d %d\n",
                aborted?"abort":landed?"advance":jump?"jump":action,x,y,aim.x,aim.y,aim.z,
-               (int)tx.phase,tx.src_rect,tx.dst_rect,(int)motion_tx_want_crouch(slot,t,ground));
+               (int)tx.phase,tx.src_rect,tx.dst_rect,(int)motion_tx_want_crouch(slot,t,ground),step_failure);
         fflush(stdout);
     }
     return feof(stdin)?0:11;

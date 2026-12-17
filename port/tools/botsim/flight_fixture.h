@@ -3,7 +3,11 @@
 #include <fstream>
 #include "floor.inc"
 constexpr int NONE=-1;
-static void tele_event(long,long,const char*,long,long) {}
+static int step_failure;
+static void tele_event(long,long,const char *name,long,long reason) {
+    if (!strcmp(name,"crossfail")) step_failure=(int)reason;
+    if (!strcmp(name,"crossentry")) step_failure=5;
+}
 static bool bot_map_has_link(const s_bot_waypoint &w,int to) {
     return std::find(w.neighbors,w.neighbors+w.neighbor_count,to)!=w.neighbors+w.neighbor_count;
 }

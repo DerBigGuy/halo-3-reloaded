@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from lab import HERE, compile_lab, graph_data, search
+from scenario_world import observe, schedule
 
 DT = 1/30
 RADIUS = .17
@@ -166,14 +167,43 @@ def prepare(exe,g,config,world):
     return agents,edges
 
 
-def control(proc,i,t,agent,occupied,override):
+def intervene(exe,g,world,s,cmd):
+    if s["result"]:
+        raise ValueError("Intervention after agent stopped")
+    if "team" in cmd: s["spec"]["team"]=cmd["team"]
+    if "inset" in cmd:
+        if not 0<=cmd["inset"]<=.6: raise ValueError("Inset must be 0 to 0.6 wu")
+        s["inset"]=cmd["inset"]
+    reset=any(k in cmd for k in ("position","route","goal","physics"))
+    if reset:
+        spec=dict(position=cmd.get("position",s["p"]),velocity=s["v"],
+                  ground=cmd.get("ground",s["ground"]),physics=cmd.get("physics",s["phys"]))
+        if "goal" in cmd:
+            spec.update(start=min(g["links"],key=lambda n:math.dist(g["nodes"][n],spec["position"])),
+                        goal=cmd["goal"])
+        else:
+            spec["route"]=cmd.get("route",s["path"][s["index"]:])
+        fresh=prepare(exe,g,dict(agents=[spec]),world)[0][0]
+        for key in ("path","index","phys","ground","p","v"): s[key]=fresh[key]
+        s["events"].update(fresh["events"])
+        s["events"]["reset"]+=1
+    if "ground" in cmd: s["ground"]=bool(cmd["ground"])
+    if "velocity" in cmd: s["v"]=vector(cmd["velocity"])
+    if "impulse" in cmd:
+        s["v"]=[a+b for a,b in zip(s["v"],vector(cmd["impulse"]))]
+    if math.hypot(*s["v"])>30: raise ValueError("Intervention speed too high")
+    if s["v"][2]>0: s["ground"]=False
+    return reset
+
+
+def control(proc,i,t,agent,occupied,override,reset):
     p,v=agent["p"],agent["v"]
     a,b=agent["path"][agent["index"]:agent["index"]+2]
-    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,*p,*v[:2],*agent["phys"])
+    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,int(reset),*p,*v[:2],*agent["phys"],agent.get("inset",0))
     proc.stdin.write(" ".join(map(str,args))+"\n")
     proc.stdin.flush()
     reply=proc.stdout.readline().split()
-    if len(reply)!=10: raise RuntimeError("Controller rejected scenario input")
+    if len(reply)!=11: raise RuntimeError("Controller rejected scenario input")
     return reply[0],list(map(float,reply[1:3])),list(map(float,reply[3:6])),*map(int,reply[6:])
 
 
@@ -185,6 +215,8 @@ def simulate(exe,g,config):
         raise ValueError("Scenario floor survey differs from cache")
     world=Survey(g)
     agents,edges=prepare(exe,g,config,world)
+    for s in agents: s["spec"]=dict(s["spec"])
+    timeline=schedule(config,len(agents),ticks)
     accel=vector(config.get("acceleration",[14,3]),2)
     if not all(0<=x<=100 for x in accel): raise ValueError("Invalid acceleration")
     floor=exe.parent/"floor.bin"
@@ -194,6 +226,8 @@ def simulate(exe,g,config):
         proc.stdin.write(g["stdin"])
         for t in range(ticks):
             boxes=boxes_at(config.get("boxes",[]),t)
+            changes=timeline.get(t,{})
+            resets={i:intervene(exe,g,world,agents[i],cmd) for i,cmd in changes.items()}
             moves={}
             for i,s in enumerate(agents):
                 if s["result"]: continue
@@ -204,10 +238,10 @@ def simulate(exe,g,config):
                 occupied=any(j!=i and spec.get("team") is not None and spec["team"]==other["spec"].get("team")
                              and math.dist(other["p"][:2],land[:2])<.85 and abs(other["p"][2]-land[2])<1
                              for j,other in enumerate(agents))
-                cmd=spec.get("inputs",{}).get(str(t),{})
+                cmd={**spec.get("inputs",{}).get(str(t),{}),**changes.get(i,{})}
                 override=int(cmd.get("jump",-1))
                 if override not in (-1,0,1): raise ValueError("Invalid jump override")
-                act,stick,target,phase,src,dst,crouch=control(proc,i,t,s,occupied,override)
+                act,stick,target,phase,src,dst,crouch,reason=control(proc,i,t,s,occupied,override,resets.get(i,False))
                 if "stick" in cmd:
                     stick=vector(cmd["stick"],2)
                     if math.hypot(*stick)>1.00001: raise ValueError("Stick outside unit circle")
@@ -220,9 +254,14 @@ def simulate(exe,g,config):
                     left=math.cos(yaw)*stick[1]-math.sin(yaw)*stick[0],yaw=yaw,pitch=0,options=[],intent=0,
                     eye=[p[0],p[1],p[2]+(.34 if crouch else .52)],view_pitch=-.18,view_yaw=yaw,threat=0,human=-1,
                     boxes=boxes,manual=bool(cmd),crouch=bool(crouch))
+                if "view" in cmd: f["view_yaw"],f["view_pitch"]=vector(cmd["view"],2)
+                if s.get("inset"): f["inset"]=s["inset"]
+                if cmd: f["intervention"]=cmd
                 s["track"].append(f)
                 s["events"][act]+=1
                 if act=="abort":
+                    f["reason"]=["invalidated","fell below","deadline","grounded stall","retries exhausted",
+                                 "entry stalled","landing occupied"][reason]
                     s["result"]="aborted"
                     continue
                 if act=="advance":
@@ -232,6 +271,7 @@ def simulate(exe,g,config):
                         continue
                 if t==ticks-1: continue
                 moves[i]=integrate(world,p,v,s["ground"],stick,jump,crouch,s["phys"],boxes,accel)
+            if len(agents)>1: observe(world,agents,t,boxes)
             # Resolve against a common snapshot, never the previous slot's new state.
             blocked=set()
             for i,s in enumerate(agents):
@@ -250,7 +290,9 @@ def simulate(exe,g,config):
                 if slope: s["events"]["approximate_floor"]+=1
                 s["track"][-1]["collision"]="peer" if i in blocked else "box" if hit else ""
                 s.update(p=p,v=v,ground=ground)
-            if all(s["result"] for s in agents): break
+            if all(s["result"] for s in agents):
+                if any(at>t for at in timeline): raise ValueError("Event after simulation ended")
+                break
         proc.stdin.close()
         if proc.wait(timeout=5): raise RuntimeError("Controller exited with an error")
     finally:
@@ -260,12 +302,22 @@ def simulate(exe,g,config):
         proc.stdout.close()
         proc.stdin.close()
     results=[dict(outcome=s["result"] or "timeout",ticks=len(s["track"]),events=s["events"],
+                  reason=s["track"][-1].get("reason",""),
                   approximate=bool(s["events"]["approximate_floor"]),route=s["path"]) for s in agents]
     return dict(simulation=True,graph=g["graph"],surface=surface,config=config,results=results,
                 event=dict(map=g["map"],tick=0,slot=0,tags=["Movement scenario"]),
-                nodes={str(i):g["nodes"][i] for s in agents for i in s["path"]},
+                nodes={str(i):g["nodes"][i] for s in agents for f in s["track"] for i in f["route"]},
                 tracks={str(i):s["track"] for i,s in enumerate(agents)},floors=world.rects,
                 metrics={},intents=["Navigate"])
+
+
+def save(report,out):
+    out.mkdir(parents=True,exist_ok=True)
+    (out/"scenario.json").write_text(json.dumps(report["config"],indent=2),encoding="utf8")
+    blob=json.dumps(report,allow_nan=False).replace("<","\\u003c")
+    (out/"result.json").write_text(blob,encoding="utf8")
+    template=(HERE/"recorder.html").read_text(encoding="utf8")
+    (out/"run.html").write_text(template.replace("__DATA__",blob),encoding="utf8")
 
 
 def main():
@@ -286,7 +338,7 @@ def main():
     g=graph_data(args.map)
     if args.incident: config=fork(args.incident,args.slot,args.tick)
     elif args.route: config=dict(agents=[dict(route=args.route)])
-    else: config=json.loads(args.scenario.read_text(encoding="utf8"))
+    else: config=json.loads(args.scenario.read_text(encoding="utf-8-sig"))
     config.setdefault("graph",g["graph"])
     config.setdefault("surface",hashlib.sha256(g["surface"]).hexdigest())
     with tempfile.TemporaryDirectory() as tmp:
@@ -307,12 +359,7 @@ def main():
             if expected!=digest(report):
                 raise RuntimeError("Controller replay diverged")
             print("Repeated trace verified",expected)
-    args.out.mkdir(parents=True,exist_ok=True)
-    (args.out/"scenario.json").write_text(json.dumps(config,indent=2),encoding="utf8")
-    blob=json.dumps(report,allow_nan=False).replace("<","\\u003c")
-    (args.out/"result.json").write_text(blob,encoding="utf8")
-    html=(HERE/"recorder.html").read_text(encoding="utf8")
-    (args.out/"run.html").write_text(html.replace("__DATA__",blob),encoding="utf8")
+    save(report,args.out)
     print(json.dumps(report["results"]))
     if args.expect and args.expect!=[r["outcome"] for r in report["results"]]:
         raise SystemExit("Unexpected scenario outcome")

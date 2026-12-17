@@ -12,7 +12,33 @@ python -B port/tools/botsim/scenario.py --map $map --route 117 207 --out $out --
 python -B port/tools/botsim/scenario.py --map $map --scenario "$out/scenario.json" --out "$out/retest" --repeat
 ```
 
-Open run.html to step through the controller trace, switch actors and compare the steering camera with the observer. The steering camera follows the movement target. It does not model gaze or contacts with enemies. result.json contains the frame data. Edit scenario.json for another run. The graph and floor hashes protect against accidentally changing the survey. Use --expect arrived aborted to assert those outcomes for slots 0 and 1. The trace is saved even if the assertion fails.
+Open run.html to step through the controller trace, switch actors and compare the steering camera with the observer. The camera follows the movement target unless overridden. result.json contains the frame data. Edit scenario.json for another run. The graph and floor hashes protect against accidentally changing the survey. Use --expect arrived aborted to assert those outcomes for slots 0 and 1. The trace is saved even if the assertion fails.
+
+### Branch and compare
+
+Use the same map and the saved scenario. The director replays each history in a fresh controller and checks all saved frames before the first intervention. Up to 32 alternatives run serially.
+
+```powershell
+python -B port/tools/botsim/director.py --map $map --scenario "$out/scenario.json" --experiment experiment.json --out "$out/compare"
+```
+
+Example experiment.json for a jump still in progress at tick 20
+
+```json
+{
+  "branches": [
+    {"name":"Look away","events":[{"slot":0,"tick":4,"view":[3.14,0],"duration":10}]},
+    {"name":"Wall","boxes":[{"bounds":[-5,3.5,-12,-3,3.65,-4],"start":8,"end":45}]}
+  ],
+  "sweep":{"event":{"slot":0,"tick":20},"field":"impulse","values":[[-1,0,0],[0,0,0],[1,0,0]]}
+}
+```
+
+Open index.html for outcomes and replays. First change includes input metadata. Maximum separation compares positions at shared ticks only. In Observer, mint shows the control trajectory. Save branch exports a scenario for the selected slot and tick. Run the exported JSON with scenario.py.
+
+Events apply before control decisions. Position, route, goal and physics reset crossing state. Goal requests a path from the nearest live node. Velocity replaces world velocity, impulse adds to it, team changes courtesy and view sets yaw and pitch in radians. Duration repeats view, stick or jump only. An offline-only inset of 0 to 0.6 world units shifts airborne steering laterally toward the inside of a gap landing. The original acceptance test stays unchanged.
+
+The multi-agent diagnostic camera checks a 120° cone out to 25 world units against scripted boxes and survey deck midpoints. Sightings age in place for 90 ticks. This overlay does not influence decisions. It lacks unsurveyed walls, hearing, radar and engine visibility tests. The 90° viewer is narrower than the diagnostic cone.
 
 To branch from a grounded on-foot capture, replace --route and its nodes with `--incident path/to/incident.json --slot 4 --tick 5540`. This starts a fresh approach on the recorded directed link. Horizontal velocity comes from the controller input where available, otherwise from the unit. Grounded starts settle onto the nearest available support within 0.45 world units, with zero vertical speed. The observer shows the original movement until the first capture gap or unit change. Differences after the fork include modelling error.
 
