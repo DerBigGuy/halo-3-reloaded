@@ -122,7 +122,7 @@ def with_gap(g,edge):
     row[4]=str(int(row[4])+1)
     lines[1+a]=" ".join([*row,str(b)])
     lines[0]=f'{len(g["nodes"])} {len(g["specials"])+1}'
-    lines.append(" ".join(map(str,edge)))
+    lines.insert(1+len(g["nodes"])+len(g["specials"])," ".join(map(str,edge)))
     links=dict(g["links"])
     links[a]=[*links[a],b]
     return dict(g,links=links,specials=[*g["specials"],edge],stdin="\n".join(lines)+"\n")

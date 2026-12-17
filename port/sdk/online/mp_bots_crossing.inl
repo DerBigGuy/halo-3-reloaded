@@ -29,6 +29,12 @@ struct s_motion_tx_phys {
     float tuck_height;   // stand_height - crouch_height (wu)
 };
 
+struct s_motion_lane {
+    int id;
+    float runway, width, min_speed;
+    bool tuck;
+};
+
 struct s_motion_tx_exec {
     real_point3d aim_target;
     bool want_jump;
@@ -36,6 +42,8 @@ struct s_motion_tx_exec {
     bool backing_up;
     bool in_takeoff_zone;
     float align_tol;
+    float run_fraction;  // stick magnitude to arrive at the measured launch velocity
+    bool supported_step; // next grounded step ends on this runway, before the lip
     long crouch_ticks;
     long leap_window_ticks;
 };
@@ -51,6 +59,8 @@ struct s_motion_tx {
     short to_node;
     short src_rect;
     short dst_rect;
+    short lane;            // zero for the static graph, otherwise a stable crossing ID
+    bool tuck;
     unsigned char kind;
     unsigned char phase;
     real_point3d takeoff;
@@ -131,6 +141,28 @@ static void tele_event(long tick, long player_abs, const char *what, long a, lon
 static inline bool motion_node_on_object(int n)
 {
     return n >= 0 && n < g_nav.count && g_nav.nodes[n].kind == 7;
+}
+
+// Protect only the final approach while the bot is actually running down
+// the launch corridor. A stale entry, sideways drift or a stationary bot
+// must still be able to replan normally.
+static inline bool motion_tx_runup(const s_motion_tx &tx, long unit, long now, const real_point3d &p,
+    float vx, float vy)
+{
+    if (tx.kind != _motion_tx_gap || tx.phase != _motion_tx_entry || tx.unit_index != unit ||
+        now < tx.last_tick || now - tx.last_tick > 2 || tx.yield_start_tick > 0 || tx.reset_ticks ||
+        fabsf(p.z-tx.takeoff.z) > .35f)
+        return false;
+    float x = tx.land.x-tx.takeoff.x, y = tx.land.y-tx.takeoff.y;
+    float span = sqrtf(x*x+y*y);
+    if (span < .35f)
+        return false;
+    x /= span;
+    y /= span;
+    float dx = p.x-tx.takeoff.x, dy = p.y-tx.takeoff.y;
+    float ahead = -(x*dx+y*dy);
+    return ahead >= -.12f && ahead <= 1.15f && fabsf(x*dy-y*dx) < .32f &&
+        vx*x + vy*y > .6f && fabsf(x*vy-y*vx) < .8f;
 }
 
 static inline bool motion_tx_is_required_link(int a, int b)
@@ -458,6 +490,24 @@ static bool motion_tx_surface_confirmed(const s_motion_tx &tx, const real_point3
 {
     if (!on_ground)
         return false;
+    if (tx.lane) {
+        // An owner may cover both sides of a rail. Demand actual flight and
+        // a grounded foot on the far side, even for short or stacked jumps.
+        const float dx = tx.land.x - tx.takeoff.x, dy = tx.land.y - tx.takeoff.y;
+        const float along = (pos.x - tx.takeoff.x)*dx + (pos.y - tx.takeoff.y)*dy;
+        if (!tx.ever_airborne || along < .70f*(dx*dx + dy*dy) || fabsf(pos.z - tx.land.z) > .32f)
+            return false;
+        float d = vec_dist_2d(pos, tx.land);
+        if (d > 1.25f)
+            return false;
+        if (!g_surf.ready || tx.dst_rect < 0)
+            return d < .50f;
+        int here = surf_find_support(pos, .12f, .22f, .34f);
+        if (here < 0)
+            return false;
+        return here == tx.dst_rect || g_surf.rects[here].owner == tx.to_node ||
+            (d < .40f && here != tx.src_rect);
+    }
     // A short step can put both decks inside the landing tolerance.
     if (vec_dist_sq(pos, tx.takeoff) + 0.04f < vec_dist_sq(pos, tx.land) &&
         vec_dist_sq(pos, tx.takeoff) < 0.45f * 0.45f)
@@ -555,7 +605,7 @@ static inline long motion_tx_commit_deadline(unsigned char kind, const real_poin
 
 static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in_vehicle, float speed_trait,
     float gravity_trait, const real_point3d &pos, bool on_ground, s_bot_motion &motion, bool *out_aborted,
-    bool *out_landed = nullptr, const s_motion_tx_phys *phys = nullptr)
+    bool *out_landed = nullptr, const s_motion_tx_phys *phys = nullptr, bool lane_valid = false)
 {
     if (out_aborted)
         *out_aborted = false;
@@ -576,10 +626,10 @@ static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in
         motion_tx_clear(slot);
         return false;
     }
-    bool topo_bad = (tx.nav_count != g_nav.count || tx.special_count != g_nav_special_count ||
+    bool topo_bad = ((!tx.lane && (tx.nav_count != g_nav.count || tx.special_count != g_nav_special_count)) ||
         tx.from_node < 0 || tx.to_node < 0 || tx.from_node >= g_nav.count || tx.to_node >= g_nav.count ||
         g_nav.nodes[tx.from_node].kind == 5 || g_nav.nodes[tx.to_node].kind == 5 ||
-        !bot_map_has_link(g_nav.nodes[tx.from_node], tx.to_node) ||
+        (tx.lane ? !lane_valid : !bot_map_has_link(g_nav.nodes[tx.from_node], tx.to_node)) ||
         (tx.dst_rect >= 0 && (!g_surf.ready || tx.dst_rect >= g_surf.h.rect_count || !surf_rect_alive(tx.dst_rect))));
     bool phys_bad = (fabsf(tx.trait_speed - speed_trait) > 0.05f || fabsf(tx.trait_gravity - gravity_trait) > 0.05f);
     bool plat_bad = ((tx.kind == _motion_tx_platform || motion_node_on_object(tx.from_node) ||
@@ -596,7 +646,7 @@ static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in
         motion_tx_note_completed(slot, unit_index, now_tick, tx.from_node, tx.to_node, tx.kind,
             tx.takeoff, tx.land, pos, true);
         motion_stall_note_land(slot, unit_index, now_tick, tx, pos);
-        leg_result(slot,tx.from_node,tx.to_node,now_tick,true);
+        leg_result(slot,tx.from_node,tx.to_node,now_tick,true,tx.lane);
         tele_event(now_tick, slot, "crossland", tx.kind, now_tick - tx.commit_tick);
         motion_tx_clear(slot);
         if (out_landed)
@@ -644,13 +694,17 @@ static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in
     bool stale = (now_tick < tx.last_tick || now_tick - tx.last_tick > 30);
     if (timed_out || fell_below || entry_stalled || stale) {
         if (timed_out || fell_below) {
-            leg_result(slot,tx.from_node,tx.to_node,now_tick,false);
+            leg_result(slot,tx.from_node,tx.to_node,now_tick,false,tx.lane);
             tele_event(now_tick, slot, "crossfail", tx.kind,
                 fell_below ? 1 : retry_exhausted ? 4 : grounded_stall ? 3 : 2);
-            motion_delay_leg(motion, tx.from_node, tx.to_node, now_tick);
+            if (!tx.lane)
+                motion_delay_leg(motion, tx.from_node, tx.to_node, now_tick);
         } else if (entry_stalled) {
             tele_event(now_tick,slot,"crossentry",tx.from_node,tx.to_node);
-            motion_delay_leg(motion, tx.from_node, tx.to_node, now_tick);
+            if (tx.lane)
+                leg_result(slot,tx.from_node,tx.to_node,now_tick,false,tx.lane);
+            if (!tx.lane)
+                motion_delay_leg(motion, tx.from_node, tx.to_node, now_tick);
         }
         motion_tx_clear(slot);
         if (out_aborted)
@@ -662,15 +716,22 @@ static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in
 
 static bool motion_tx_track(int slot, long unit_index, long now_tick, float speed_trait, float gravity_trait,
     int from_node, int to_node, unsigned char kind, const real_point3d &takeoff, const real_point3d &land,
-    bool committed, const real_point3d &pos, bool on_ground, const s_motion_tx_phys *phys = nullptr)
+    bool committed, const real_point3d &pos, bool on_ground, const s_motion_tx_phys *phys = nullptr,
+    const s_motion_lane *corridor = nullptr)
 {
     if (motion_tx_recently_completed(slot, unit_index, now_tick, from_node, to_node, pos)) {
         motion_tx_clear(slot);
         return false;
     }
     s_motion_tx &tx = g_motion_tx[slot & 15];
-    if (tx.phase == _motion_tx_none || tx.from_node != from_node || tx.to_node != to_node || tx.kind != kind) {
+    const int lane = corridor ? corridor->id : 0;
+    if (tx.phase == _motion_tx_none || tx.from_node != from_node || tx.to_node != to_node ||
+        tx.kind != kind || tx.lane != lane) {
         motion_tx_clear(slot);
+        tx.lane = (short)lane;
+        tx.tuck = corridor && corridor->tuck;
+        if (lane)
+            tele_event(now_tick, slot, "laneentry", lane, to_node);
         tx.scenario = g_nav.built_for_scenario;
         tx.unit_index = unit_index;
         tx.nav_count = g_nav.count;
@@ -760,6 +821,13 @@ static inline void motion_tx_note_jump(int slot, long unit_index, long now_tick,
     tx.reset_ticks = 0;
     tx.last_tick = now_tick;
     long ct = motion_tx_crouch_ticks(tx.kind, tx.takeoff, tx.land, p);
+    if (tx.lane && !tx.tuck)
+        ct = 0; // Keep the body profile used to validate the selected arc.
+    else if (tx.tuck) {
+        real_point3d feet=tx.land;
+        feet.z-=.8f*p.tuck_height;
+        ct = motion_tx_flight_ticks(tx.kind,tx.takeoff,feet,p) + 3;
+    }
     tx.crouch_until_tick = ct > 0 ? (now_tick + ct) : 0;
 }
 
@@ -776,7 +844,7 @@ static inline bool motion_tx_want_crouch(int slot, long now_tick, bool on_ground
 static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char kind,
     const real_point3d &takeoff, const real_point3d &land, const real_point3d &pos,
     float vel_x, float vel_y, bool on_ground, long leap_tick, long leap_until_tick,
-    const s_motion_tx_phys &phys, s_motion_tx_exec *out)
+    const s_motion_tx_phys &phys, s_motion_tx_exec *out, const s_motion_lane *corridor = nullptr)
 {
     memset(out, 0, sizeof(*out));
     out->aim_target = land;
@@ -787,7 +855,7 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
     out->leap_window_ticks = lw < 22 ? 22 : (lw > 75 ? 75 : lw);
 
     s_motion_tx &tx = g_motion_tx[slot & 15];
-    bool tx_same = (tx.phase != _motion_tx_none && tx.kind == kind &&
+    bool tx_same = (tx.phase != _motion_tx_none && tx.kind == kind && tx.lane == (corridor ? corridor->id : 0) &&
         vec_dist_sq(tx.takeoff, takeoff) < 0.25f && vec_dist_sq(tx.land, land) < 0.25f);
     bool already_committed = tx_same && (tx.phase == _motion_tx_commit || tx.phase == _motion_tx_exit);
 
@@ -896,9 +964,67 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
     }
 
     if (kind == _motion_tx_gap) {
-        float runup_dist = motion_tx_clampf(span * 0.30f, 0.45f, 0.85f);
+        float runup_dist = corridor ? motion_tx_clampf(corridor->runway, .20f, 1.45f)
+                                    : motion_tx_clampf(span * 0.30f, 0.45f, 0.85f);
         real_point3d runup_pt = { takeoff.x - ux * runup_dist, takeoff.y - uy * runup_dist, takeoff.z };
-        bool runup_floor = !g_surf.ready || surf_find_support(runup_pt, 0.24f, 0.45f, 0.65f) >= 0;
+        // A measured runway was already swept at foot and shoulder height.
+        // A coarse rectangle can miss its back edge on a narrow ramp.
+        bool runup_floor = corridor || !g_surf.ready || surf_find_support(runup_pt, 0.24f, 0.45f, 0.65f) >= 0;
+        if (corridor && !already_committed && on_ground) {
+            // Rejoin at the BACK of the validated runway when approaching
+            // sideways. Never take off from the adjacent fence or from rest.
+            const float half = motion_tx_clampf(corridor->width * .5f - .12f, .105f, .30f);
+            const float side_speed = fabsf(vel_y*ux - vel_x*uy);
+            const float wanted = motion_tx_clampf(.89f * corridor->min_speed, .40f, .96f * phys.run_speed);
+            // On short crossings, including untucked climbs, full speed
+            // can bring the biped to the wall before the arc rises above
+            // it. Use the measured speed. Keep momentum across long gaps.
+            const float spare = motion_tx_clampf((float)flight / 30.f * phys.run_speed - span, 0.f, 1.f);
+            const bool precision = corridor->min_speed < .80f * phys.run_speed;
+            const float speed = precision ? motion_tx_clampf(corridor->min_speed, .65f, phys.run_speed) : phys.run_speed;
+            // Issue a standing jump with two simulation ticks of
+            // supported runway left. A tucked arc under a lintel has
+            // a shorter window centred on the surveyed takeoff.
+            const float window = !precision ? motion_tx_clampf(.55f * spare,.08f,.29f) :
+                corridor->tuck ? motion_tx_clampf(speed*.040f,.04f,.09f) :
+                                 motion_tx_clampf(2.f*speed/30.f,.04f,.13f);
+            bool braking = tx_same && tx.reset_ticks > 0;
+            if (braking && along <= -.68f * runup_dist && lateral <= half + .12f) {
+                tx.reset_ticks = 0;
+                braking = false;
+            }
+            const bool skewed = lateral > half || (side_speed > .70f && along > -.38f);
+            const bool stopped = (vel_along < wanted && along > -.12f) ||
+                (precision && vel_along > speed + .45f && along > -window);
+            if (braking || skewed || stopped || along > .15f) {
+                if (tx_same && !braking && (stopped || along > .15f))
+                    tx.reset_ticks = 1;
+                out->aim_target = runup_floor ? runup_pt : takeoff;
+                out->backing_up = braking || stopped || along > .15f;
+                out->in_takeoff_zone = to_take < runup_dist + .25f;
+                // A full-speed sideways approach can coast over a thin
+                // platform before the stick has turned towards takeoff.
+                // Ease into the staging point and leave room to turn.
+                const float turn_in = vec_dist_2d(pos,out->aim_target);
+                if (out->in_takeoff_zone && phys.run_speed > .01f)
+                    out->run_fraction = motion_tx_clampf(turn_in/(.30f*phys.run_speed),.25f,1.f);
+                return;
+            }
+            out->aim_target = along < -runup_dist - .15f ? runup_pt : land;
+            out->in_takeoff_zone = along >= -runup_dist - .15f;
+            out->align_tol = .28f;
+            if (out->in_takeoff_zone) {
+                out->run_fraction = speed / (phys.run_speed > .01f ? phys.run_speed : 1.f);
+                // Steer to the middle of the opening before crossing its
+                // boundary. A distant landing gives too little side correction.
+                if (lateral > .025f && along < -.14f)
+                    out->aim_target = {takeoff.x + ux*.20f, takeoff.y + uy*.20f, takeoff.z};
+                out->supported_step = along < -window && lateral <= half && side_speed < .65f &&
+                    along + (vel_along > speed ? vel_along : speed) / 30.f < 0.f;
+            }
+            out->want_jump = along >= -window && vel_along >= wanted && side_speed < .65f;
+            return;
+        }
         if (tx_same && tx.reset_ticks > 0) {
             if (along <= -0.35f && lateral <= 0.35f) {
                 tx.reset_ticks = 0;

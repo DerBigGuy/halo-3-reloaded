@@ -7,11 +7,20 @@ struct ScenarioController {
     const char *result;
     float wx,wy;
     int phase,src,dst,tuck;
+    bool securing_runway=false,planned_step=false;
     int step(int slot,int t,int a,int b,int ground,int occupied,int override_jump,
-             int reset,int adaptive,real_point3d p,float vx,float vy,float inset,s_motion_tx_phys phys) {
+             int reset,int adaptive,real_point3d p,float vx,float vy,float inset,s_motion_tx_phys phys,
+             int lane_id=0) {
+        const auto *lane=nav_lane_get(lane_id,a,b);
+        s_motion_lane runway={};
+        if (lane) {
+            runway={lane_id,lane->runway,lane->width,
+                nav_lane_speed(*lane,phys.gravity,phys.jump_velocity,phys.tuck_height),lane->crouch!=0};
+        }
         if (slot<0 || slot>=16 || a<0 || a>=g_nav.count || b<0 || b>=g_nav.count ||
-            !bot_map_has_link(g_nav.nodes[a],b)) return 8;
+            (!lane && (lane_id || !bot_map_has_link(g_nav.nodes[a],b)))) return 8;
         step_failure=0;
+        securing_runway=planned_step=false;
         if (reset) {
             motion_tx_clear(slot);
             motion_tx_done_clear(slot);
@@ -19,17 +28,18 @@ struct ScenarioController {
             last_jump[slot]=until[slot]=0;
             motion[slot]={};
         }
-        auto e=nav_special_find(a,b);
+        auto e=lane?&lane->edge:nav_special_find(a,b);
         real_point3d aim=g_nav.nodes[b].pos;
         const char *action="walk";
+        float run_fraction=1.f;
         bool jump=false,landed=false,aborted=false,hold=false;
         float x=0,y=0;
         if (e) {
             if (e->kind<1 || e->kind>4) return 9;
             // The fork starts with a fresh entry, like the one-step approach probe.
             if (!motion_tx_get(slot)->phase)
-                motion_tx_track(slot,1,t-1,1,1,a,b,e->kind,e->takeoff,e->land,false,p,ground,&phys);
-            motion_tx_validate(slot,1,t,false,1,1,p,ground,motion[slot],&aborted,&landed,&phys);
+                motion_tx_track(slot,1,t-1,1,1,a,b,e->kind,e->takeoff,e->land,false,p,ground,&phys,lane?&runway:nullptr);
+            motion_tx_validate(slot,1,t,false,1,1,p,ground,motion[slot],&aborted,&landed,&phys,lane!=nullptr);
             if (landed) {
                 short nodes[]={e->from,e->to};
                 int at=1,from=a;
@@ -39,9 +49,13 @@ struct ScenarioController {
             } else if (!aborted) {
                 s_motion_tx_exec plan={};
                 motion_tx_plan_exec(slot,t,e->kind,e->takeoff,e->land,p,vx,vy,ground,
-                                    last_jump[slot],until[slot],phys,&plan);
+                                    last_jump[slot],until[slot],phys,&plan,lane?&runway:nullptr);
                 aim=plan.aim_target;
-                motion_tx_track(slot,1,t,1,1,a,b,e->kind,e->takeoff,e->land,plan.committed,p,ground,&phys);
+                securing_runway=plan.in_takeoff_zone || plan.backing_up || plan.committed;
+                planned_step=plan.supported_step;
+                if (lane && ground && plan.run_fraction>0.f)
+                    run_fraction=plan.run_fraction;
+                motion_tx_track(slot,1,t,1,1,a,b,e->kind,e->takeoff,e->land,plan.committed,p,ground,&phys,lane?&runway:nullptr);
                 int wait=motion_tx_landing_yield(slot,t,occupied && ground && !plan.committed &&
                                                  vec_dist_2d(p,e->takeoff)<1.9f,true);
                 hold=wait!=0;
@@ -67,7 +81,7 @@ struct ScenarioController {
         if (!hold && !landed && !aborted) {
             if (ground || !motion_tx_air_steer(tx,p,vx,vy,phys.run_speed,&x,&y)) {
                 float length=vec_dist_2d(p,aim);
-                if (length>.03f) { x=(aim.x-p.x)/length; y=(aim.y-p.y)/length; }
+                if (length>.03f) { x=run_fraction*(aim.x-p.x)/length; y=run_fraction*(aim.y-p.y)/length; }
             }
         }
         if ((adaptive & 2) && !ground && !hold && !aborted && !landed)

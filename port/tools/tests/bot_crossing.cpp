@@ -18,7 +18,7 @@ float vec_dist(real_point3d a,real_point3d b) { return sqrtf(vec_dist_sq(a,b)); 
 static void tele_event(long,long,const char*,long,long) {}
 bool bot_map_has_link(...) { return true; }
 void *nav_special_find(int,int) { return nullptr; }
-static void leg_result(int,int,int,long,bool) {}
+static void leg_result(int,int,int,long,bool,int) {}
 #include "../../sdk/online/mp_bots_crossing.inl"
 
 int main()
@@ -31,6 +31,7 @@ int main()
     real_point3d depart={-.93f,25.16f,60.53f}, land={-1.33f,25.56f,60.90f};
     assert(vec_dist(land,g_nav.nodes[31].pos)>1.2f);
     motion_tx_track(1,45,3207,1,1,709,31,_motion_tx_hop,depart,land,true,depart,false);
+    assert(motion_tx_committed(1,3207));
     assert(!motion_tx_surface_confirmed(*motion_tx_get(1),depart,true));
     assert(!motion_tx_surface_confirmed(*motion_tx_get(1),land,false));
     bool aborted=false,landed=false;
@@ -45,6 +46,11 @@ int main()
     assert(consume(3208,2,31)==_motion_tx_consume_final_dest && from==-1);
     assert(consume(3208,2,31)==_motion_tx_consume_none);
     assert(motion_tx_anchor_node(1,45,3209,land)==31);
+    int anchored=-1,forward[]={31,2};
+    assert(motion_tx_should_anchor_to(1,45,3209,land,709,&anchored) && anchored==31);
+    assert(motion_tx_route_reselects_recent(1,45,3209,land,709,forward,2,nullptr));
+    assert(!motion_tx_route_reselects_recent(1,45,3209,land,31,forward+1,1,nullptr));
+    motion_tx_discard_pending(1);
     assert(!motion_tx_track(1,45,3209,1,1,709,31,_motion_tx_hop,depart,land,true,land,true));
     assert(!motion_tx_recently_completed(1,45,3209,709,31,depart));
     assert(!motion_tx_recently_completed(1,46,3209,709,31,land));
@@ -299,5 +305,70 @@ int main()
     motion_tx_plan_exec(10,5066,_motion_tx_gap,lip,deck,{-3.0f,3.0f,-7.60f},
         1.f,.27f,false,5060,5110,phys,&ex);
     assert(ex.committed);
+    // Discovered lanes carry the actual approach, including a safe way
+    // to recover from rest at the lip. An adjacent railing isn't a runway.
+    motion_tx_clear(11);
+    g_surf.ready=false;
+    const s_motion_lane runway={7,1.3f,1.1f,2.05f,false};
+    motion_tx_track(11,85,6000,1.f,1.f,117,207,_motion_tx_gap,lip,deck,false,lip,true,&phys,&runway);
+    auto plan=[&](long t,float side,float along,float vx,float vy) {
+        real_point3d p={lip.x+side,lip.y+along,lip.z};
+        motion_tx_plan_exec(11,t,_motion_tx_gap,lip,deck,p,vx,vy,true,0,0,phys,&ex,&runway);
+    };
+    auto &choice=*motion_tx_get(11);
+    assert(choice.lane==7 && choice.phase==_motion_tx_entry);
+    plan(6000,1.2f,0,0,2.f);
+    assert(!ex.want_jump && ex.aim_target.x==lip.x && ex.aim_target.y<lip.y-1.f);
+    assert(!motion_tx_runup(choice,85,6001,{lip.x+.6f,lip.y-.4f,lip.z},0,2.f));
+    assert(motion_tx_runup(choice,85,6001,{lip.x,lip.y-.6f,lip.z},0,2.f));
+    assert(!motion_tx_runup(choice,85,6001,lip,0,0));
+    assert(!motion_tx_runup(choice,85,6004,lip,0,2.f));
+    plan(6001,0,0,0,0);
+    assert(!ex.want_jump && ex.backing_up && ex.aim_target.y<lip.y-1.f);
+    plan(6008,0,-.5f,0,-1.f);
+    assert(ex.backing_up && !ex.want_jump);
+    plan(6025,0,-1.15f,0,-1.f);
+    assert(!ex.backing_up && !ex.want_jump && ex.aim_target.y==deck.y);
+    // The old cliff guard stopped at 0.30, leaving no way to reach
+    // the shorter launch window on a long jump.
+    plan(6037,0,-.298f,0,2.2f);
+    assert(ex.supported_step && !ex.want_jump && ex.run_fraction>.8f);
+    plan(6040,0,-.04f,1.f,2.2f);
+    assert(!ex.want_jump);
+    plan(6041,0,-.04f,0,2.2f);
+    assert(ex.want_jump && !ex.committed);
+    assert(!ex.supported_step);
+    const s_motion_lane slow={8,1.f,1.f,.96f,true};
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,deck,lip,0,.97f,true,0,0,phys,&ex,&slow);
+    assert(ex.want_jump && ex.run_fraction>.35f && ex.run_fraction<.5f && !ex.supported_step);
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,deck,lip,0,2.25f,true,0,0,phys,&ex,&slow);
+    assert(!ex.want_jump && !ex.supported_step && ex.backing_up);
+    const s_motion_lane side_entry={8,.75f,1.4f,.50f,false};
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,deck,{lip.x+.4f,lip.y-.4f,lip.z},0,0,true,0,0,phys,&ex,&side_entry);
+    assert(ex.in_takeoff_zone && !ex.want_jump && ex.run_fraction>.2f && ex.run_fraction<.85f);
+    const s_motion_lane moderate={10,1.25f,1.2f,1.73f,false};
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,deck,{lip.x,lip.y-.1f,lip.z},0,1.73f,true,0,0,phys,&ex,&moderate);
+    assert(ex.want_jump && ex.run_fraction<.8f);
+    const s_motion_lane step_up={9,1.25f,1.6f,.82f,false};
+    const real_point3d short_deck={lip.x,lip.y+.78f,lip.z+.84f};
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,short_deck,lip,0,2.25f,true,0,0,phys,&ex,&step_up);
+    assert(!ex.want_jump && ex.backing_up);
+    motion_tx_plan_exec(10,6041,_motion_tx_gap,lip,short_deck,lip,0,.82f,true,0,0,phys,&ex,&step_up);
+    assert(ex.want_jump && ex.run_fraction>.34f && ex.run_fraction<.40f);
+    assert(!motion_tx_surface_confirmed(choice,deck,true));
+    auto flying=choice;
+    flying.ever_airborne=true;
+    assert(!motion_tx_surface_confirmed(flying,lip,true));
+    assert(!motion_tx_surface_confirmed(flying,deck,false));
+    assert(!motion_tx_surface_confirmed(flying,{deck.x,deck.y,deck.z-.5f},true));
+    assert(motion_tx_surface_confirmed(flying,deck,true));
+    motion_tx_track(11,85,6041,1.f,1.f,117,207,_motion_tx_gap,lip,deck,false,lip,true,&phys,&runway);
+    bool cancelled=false;
+    s_bot_motion lane_motion={};
+    ++g_nav_special_count;
+    assert(motion_tx_validate(11,85,6042,false,1,1,lip,true,lane_motion,&cancelled,nullptr,&phys,true));
+    assert(!cancelled);
+    assert(!motion_tx_validate(11,85,6043,false,1,1,lip,true,lane_motion,&cancelled,nullptr,&phys,false));
+    assert(cancelled);
     puts("Crossing and stall checks passed");
 }

@@ -1,8 +1,8 @@
 static inline float profile_min(float a,float b) { return a<b?a:b; }
 static inline float profile_max(float a,float b) { return a>b?a:b; }
-// Shared by the game and offline controller. Only the temporary steering
+// Optional comparison for the offline controller. Only the temporary steering
 // target moves. The crossing transaction retains the surveyed landing test.
-static void bot_profile_aim(s_motion_tx &tx, const real_point3d &p, float vx, float vy,
+[[maybe_unused]] static void bot_profile_aim(s_motion_tx &tx, const real_point3d &p, float vx, float vy,
                             float inset, int adaptive, real_point3d &aim)
 {
     if (inset>0 && tx.kind==_motion_tx_gap && tx.dst_rect>=0 &&
@@ -42,7 +42,7 @@ static void bot_profile_velocity(const s_motion_tx &tx, const real_point3d &p, f
     // intersection with landing height. Keep acceleration in the world.
     if (tx.kind>=_motion_tx_hop && tx.kind<=_motion_tx_gap && tx.jump_tick>0 && phys.gravity>0.f) {
         float v=phys.jump_velocity;
-        float disc=v*v-2.f*phys.gravity*(tx.land.z-tx.takeoff.z);
+        float disc=v*v-2.f*phys.gravity*(tx.land.z-tx.takeoff.z-(tx.tuck?.8f*phys.tuck_height:0.f));
         if (disc>=0.f) {
             float left=(v+sqrtf(disc))/phys.gravity-(t-tx.jump_tick)/30.f;
             float scale=phys.run_speed*profile_max(.06f,left);

@@ -36,6 +36,8 @@ struct s_places {
     bool ready;
     int phase;           // 0 waiting, 1 gathering, 2 measuring sight, 3 done
     int count;
+    bool lanes_final;
+    int lane_count;       // known directed approaches when distances were measured
     int nav_count;       // the graph it was made from: how many waypoints, and which map
     long nav_tag;
     long stable_since;   // since when the graph has had that many waypoints
@@ -70,7 +72,7 @@ static int place_of_node(int node)
 
 static bool place_node_usable(int i)
 {
-    return g_nav.nodes[i].kind != 5 && g_nav.nodes[i].neighbor_count > 0;
+    return g_nav.nodes[i].kind != 5 && (g_nav.nodes[i].neighbor_count > 0 || g_nav_lanes.head[i]);
 }
 
 static bool place_line_clear(const real_point3d &a, const real_point3d &b)
@@ -90,7 +92,141 @@ static bool place_same_floor(int a, int b)
         bot_map_has_link(wb, a) && !nav_special_find(a, b) && !nav_special_find(b, a);
 }
 
+// A small island can have a jump for its only exit. If it was unassigned
+// while the floor was first grouped, append it without renumbering any
+// existing place or losing anyone's sightings. Sight lines to this new
+// island start unknown, like a newly discovered route.
+static int places_lane_end(int node)
+{
+    auto &g = g_places;
+    if (node < 0 || node >= g.nav_count || !nav_lane_node(node))
+        return PLACE_NONE;
+    int old = g.of_node[node];
+    if (old != PLACE_NONE || g.count == PLACE_MAX || !g_nav_lanes.head[node])
+        return old;
+    int at = g.count > 0 ? g.p[g.count-1].first + g.p[g.count-1].count : 0;
+    if (at >= g.nav_count)
+        return PLACE_NONE;
+    int id = g.count++;
+    auto &p = g.p[id];
+    p = {};
+    p.centre = g_nav.nodes[node].pos;
+    p.centre_node = p.best_node = (short)node;
+    p.first = (short)at;
+    p.count = 1;
+    p.vantage = g_nav.nodes[node].vantage;
+    g.order[at] = (short)node;
+    g.of_node[node] = (unsigned char)id;
+    for (int j = 0; j < g.count; ++j) {
+        g.walk[id][j] = g.walk[j][id] = id == j ? 0.f : 1e30f;
+        g.sees[id][j] = g.sees[j][id] = id == j ? 255 : 0;
+    }
+    return id;
+}
+
+static void places_add_way(int a, int b, float d, bool incremental)
+{
+    auto &g = g_places;
+    if (a == b || a == PLACE_NONE || b == PLACE_NONE)
+        return;
+    auto &pl = g.p[a];
+    bool have = false;
+    for (int j = 0; j < pl.link_count; ++j)
+        have |= pl.links[j] == b;
+    if (!have && pl.link_count < PLACE_MAX_LINKS)
+        pl.links[pl.link_count++] = (unsigned char)b;
+    if (d >= g.walk[a][b])
+        return;
+    g.walk[a][b] = d;
+    if (!incremental)
+        return;
+    // Only paths using this new directed edge can get shorter. Distances
+    // to a and from b cannot change under positive edge costs.
+    for (int i = 0; i < g.count; ++i) {
+        if (g.walk[i][a] >= 1e29f)
+            continue;
+        float before = g.walk[i][a] + d;
+        for (int j = 0; j < g.count; ++j) {
+            float through = before + g.walk[b][j];
+            if (through < g.walk[i][j])
+                g.walk[i][j] = through;
+        }
+    }
+}
+
+static void places_add_lanes(int until, bool incremental)
+{
+    auto &g = g_places;
+    if (!g_phys.read)
+        return;
+    while (g.lane_count < until) {
+        const auto &lane = g_nav_lanes.lanes[++g.lane_count];
+        const auto &e = lane.edge;
+        if (!nav_lane_node(e.from) || !nav_lane_node(e.to) ||
+            !nav_lane_fits(lane, nd_effective_gravity(), nd_jump_velocity(),
+                nd_run_speed(), nd_stand_height() - nd_crouch_height()))
+            continue;
+        int a = places_lane_end(e.from);
+        int b = places_lane_end(e.to);
+        if (a == PLACE_NONE || b == PLACE_NONE || a == b)
+            continue;
+        float d = vec_dist(g.p[a].centre,e.takeoff) + vec_dist(e.takeoff,e.land) +
+            vec_dist(e.land,g.p[b].centre) + .18f*lane.runway;
+        places_add_way(a, b, d, incremental);
+    }
+}
+
 // The gathering is done: tidy up, and work out what does not take lines of sight.
+// Add directed jumps to trip estimates and watched entrances without
+// merging the two rooms or erasing this match's activity and threat maps.
+// Ignore temporary blocks here. The per-player search handles those.
+static void places_measure_walk()
+{
+    s_places &g = g_places;
+    int n = g.nav_count, count = g.count;
+    g.lane_count = 0;
+    g.lanes_final = g_nav_lanes.complete && g_phys.read;
+    // The ways from one to the next, and how far it is to walk between any two.
+    for (int a = 0; a < count; a++) {
+        g.p[a].link_count = 0;
+        for (int b = 0; b < count; b++)
+            g.walk[a][b] = (a == b) ? 0.0f : 1e30f;
+    }
+    for (int i = 0; i < n; i++) {
+        int a = g.of_node[i];
+        if (a == PLACE_NONE)
+            continue;
+        const s_bot_waypoint &wp = g_nav.nodes[i];
+        if (wp.kind == 5)
+            continue;
+        for (int k = 0; k < wp.neighbor_count; ++k) {
+            int nb = wp.neighbors[k];
+            if (nb < 0 || nb >= n || g_nav.nodes[nb].kind == 5)
+                continue;
+            int b = g.of_node[nb];
+            if (b == PLACE_NONE || b == a)
+                continue;
+            float d = vec_dist(g.p[a].centre, wp.pos) + vec_dist(wp.pos, g_nav.nodes[nb].pos) +
+                vec_dist(g_nav.nodes[nb].pos, g.p[b].centre);
+            places_add_way(a, b, d, false);
+        }
+    }
+    places_add_lanes(g_nav_lanes.count, false);
+    count = g.count;
+    for (int k = 0; k < count; k++) {
+        for (int a = 0; a < count; a++) {
+            float ak = g.walk[a][k];
+            if (ak > 1e29f)
+                continue;
+            for (int b = 0; b < count; b++) {
+                float through = ak + g.walk[k][b];
+                if (through < g.walk[a][b])
+                    g.walk[a][b] = through;
+            }
+        }
+    }
+}
+
 static void places_finish_gather(void)
 {
     s_places &g = g_places;
@@ -233,51 +369,8 @@ static void places_finish_gather(void)
         if (pl.centre_node >= 0)
             pl.centre = g_nav.nodes[pl.centre_node].pos; // (somewhere that can be stood on)
     }
-    // The ways from one to the next, and how far it is to walk between any two.
-    for (int a = 0; a < count; a++) {
-        for (int b = 0; b < count; b++)
-            g.walk[a][b] = (a == b) ? 0.0f : 1e30f;
-    }
-    for (int i = 0; i < n; i++) {
-        int a = g.of_node[i];
-        if (a == PLACE_NONE)
-            continue;
-        const s_bot_waypoint &wp = g_nav.nodes[i];
-        for (int k = 0; k < wp.neighbor_count; k++) {
-            int nb = wp.neighbors[k];
-            if (nb < 0 || nb >= n)
-                continue;
-            int b = g.of_node[nb];
-            if (b == PLACE_NONE || b == a)
-                continue;
-            s_place &pl = g.p[a];
-            bool have = false;
-            for (int j = 0; j < pl.link_count; j++) {
-                if (pl.links[j] == b)
-                    have = true;
-            }
-            if (!have && pl.link_count < PLACE_MAX_LINKS)
-                pl.links[pl.link_count++] = (unsigned char)b;
-            // Charge the actual entrance and exit, not the straight distance
-            // through a ceiling between the centres of stacked rooms.
-            float d = vec_dist(g.p[a].centre, wp.pos) + vec_dist(wp.pos, g_nav.nodes[nb].pos) +
-                vec_dist(g_nav.nodes[nb].pos, g.p[b].centre);
-            if (d < g.walk[a][b])
-                g.walk[a][b] = d;
-        }
-    }
-    for (int k = 0; k < count; k++) {
-        for (int a = 0; a < count; a++) {
-            float ak = g.walk[a][k];
-            if (ak > 1e29f)
-                continue;
-            for (int b = 0; b < count; b++) {
-                float through = ak + g.walk[k][b];
-                if (through < g.walk[a][b])
-                    g.walk[a][b] = through;
-            }
-        }
-    }
+    places_measure_walk();
+    count = g.count;
     memset(g.sees, 0, sizeof(g.sees));
     for (int a = 0; a < count; a++)
         g.sees[a][a] = 255;
@@ -367,8 +460,13 @@ static void places_tick(long now_tick)
         g.phase = 0;
         return;
     }
-    if (g.phase == 3)
+    if (g.phase == 3) {
+        if (g_nav_lanes.complete && g_phys.read && (!g.lanes_final || g.lane_count != g_nav_lanes.count))
+            places_measure_walk();
+        else if (g.lane_count < g_nav_lanes.count)
+            places_add_lanes(g.lane_count+4 < g_nav_lanes.count ? g.lane_count+4 : g_nav_lanes.count, true);
         return;
+    }
     if (g.phase == 0) {
         if (now_tick - g.stable_since < 90)
             return;

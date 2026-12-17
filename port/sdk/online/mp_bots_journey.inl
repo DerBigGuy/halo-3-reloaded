@@ -36,6 +36,16 @@ static bool journey_pass_contact(const real_point3d &pos, const real_point3d &go
     return vec_dist_sq(closest, contact) > 1.5f * 1.5f;
 }
 
+// On the last strides of a planned jump, only the immediate flight
+// and touchdown can be obstructed. Seeing the quarry farther along the
+// route is a reason to continue. Close or dangerous threats still win.
+static bool journey_runup_clear(const real_point3d &pos, const real_point3d &land,
+    const real_point3d &contact, float distance, float danger)
+{
+    return distance > 3.25f && danger < 2.4f && vec_dist_sq(contact, land) > 1.5f*1.5f &&
+        journey_pass_contact(pos, land, contact, false, false);
+}
+
 // ---- Staying after a ball holder who has settled somewhere ----
 // Fed only with reports this bot is allowed to have (seen, called out by its
 // own side, or the waypoint on the HUD). It never asks where anyone is, and

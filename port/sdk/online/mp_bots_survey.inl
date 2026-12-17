@@ -108,8 +108,9 @@ static double sv_now_ms(void)
 static bool bot_physics_read(void)
 {
     const biped_definition *def = 0;
-    float trait_speed = 1.0f;
-    float trait_grav = 1.0f;
+    // The map is shared and may be cached across game types. Use the
+    // biped definition for shape and launch velocity, never the current
+    // speed or gravity of the first player (carrier, Infected, etc.).
     s_data_array *players = tls_player_data();
     if (players && players->data) {
         c_data_iterator<player_datum> it;
@@ -122,12 +123,6 @@ static bool bot_physics_read(void)
             if (!obj || obj->definition_index == NONE)
                 continue;
             def = (const biped_definition *)tag_get(0, obj->definition_index);
-            float ts = pl->traits.get_movement_traits()->get_speed();
-            float tg = pl->traits.get_movement_traits()->get_gravity();
-            if (ts >= 0.25f && ts <= 3.0f)
-                trait_speed = ts;
-            if (tg >= 0.25f && tg <= 3.0f)
-                trait_grav = tg;
         }
     }
     if (!def)
@@ -135,17 +130,16 @@ static bool bot_physics_read(void)
     s_bot_physics &p = g_phys;
     memset(&p, 0, sizeof(p));
     const s_physics_constants *pc = global_physics_constants_get();
-    p.trait_speed = trait_speed;
-    p.trait_gravity = trait_grav;
+    p.trait_speed = p.trait_gravity = 1.0f;
     p.gravity = pc ? pc->gravity : 0.0f;
-    p.gravity_scale = def->physics.ground.gravity_scale * trait_grav;
+    p.gravity_scale = def->physics.ground.gravity_scale;
     p.jump_velocity = def->jump_velocity;
     p.stand_height = def->physics.height_standing;
     p.crouch_height = def->physics.height_crouching;
     p.radius = def->physics.radius;
     const s_player_information_definition *info = (global_game_globals && global_game_globals->player_information.address)
         ? (const s_player_information_definition *)global_game_globals->player_information.address : 0;
-    p.run_speed = (info ? info->run_forward : 2.25f) * trait_speed;
+    p.run_speed = info ? info->run_forward : 2.25f;
     float g = p.gravity * ((p.gravity_scale > 0.05f && p.gravity_scale < 5.0f) ? p.gravity_scale : 1.0f);
     bool sane = (g > 0.25f && g < 60.0f && p.jump_velocity > 0.5f && p.jump_velocity < 20.0f);
     p.jump_height = sane ? p.jump_velocity * p.jump_velocity / (2.0f * g) : 0.0f;
@@ -158,13 +152,13 @@ static bool bot_physics_read(void)
     if (p.radius < 0.05f || p.radius > 1.0f)
         p.radius = 0.2f;
     if (p.run_speed < 0.5f || p.run_speed > 12.0f)
-        p.run_speed = 2.25f * trait_speed;
+        p.run_speed = 2.25f;
     p.read = sane;
     if (!sane)
         p.jump_height = 0.7f;
     float tuck = p.stand_height - p.crouch_height;
     p.hop = sane ? clampf(p.jump_height + tuck * 0.8f - 0.08f, 0.5f, 3.6f) : 0.86f;
-    if (p.hop < 0.8f && trait_grav <= 1.05f)
+    if (p.hop < 0.8f)
         p.hop = 0.8f;
     p.gap = sane ? clampf(p.run_speed * (2.0f * p.jump_velocity / g) * 0.85f, 1.0f, 9.0f) : 2.0f;
     // Drops: survived below the speed that kills on landing; landed easily below a hard landing.
@@ -206,8 +200,9 @@ static float bot_player_effective_hop(const player_datum *pl)
     float tg = pl->traits.get_movement_traits()->get_gravity();
     if (tg < 0.25f || tg > 3.0f)
         return base_hop;
-    // If g_phys was read with a different gravity (e.g. survivor vs zombie), scale relative jump height fairly.
-    float base_g = (g_phys.gravity > 0.5f && g_phys.gravity_scale > 0.05f) ? (g_phys.gravity * g_phys.gravity_scale) : 0.0f;
+    // Scale the shared biped measurement for this player, including role changes.
+    const float scale = (g_phys.gravity_scale > 0.05f && g_phys.gravity_scale < 5.0f) ? g_phys.gravity_scale : 1.f;
+    const float base_g = g_phys.gravity * scale;
     if (g_phys.read && base_g > 0.25f && g_phys.jump_velocity > 0.5f) {
         float g_now = base_g * tg / g_phys.trait_gravity;
         float jh = g_phys.jump_velocity * g_phys.jump_velocity / (2.0f * g_now);
@@ -271,7 +266,14 @@ static int sv_scan_col(int cx, int cy)
     float x = g_sv.x0 + ((float)cx + 0.5f) * g_sv.cell, y = g_sv.y0 + ((float)cy + 0.5f) * g_sv.cell;
     float z = g_sv.ztop;
     int rock = 0;
-    for (int guard = 0; guard < 14 && z > g_sv.zbot && g_sv_col_count[ci] < SV_MAX_PER_COL; guard++) {
+    float r_foot = clampf(g_phys.radius * 0.65f, 0.10f, 0.14f);
+    if (r_foot > g_sv.cell * 0.42f)
+        r_foot = g_sv.cell * 0.42f;
+    const float max_foot_dz = r_foot * g_phys.slope_tan + 0.10f;
+    const float r_body = clampf(g_phys.radius * 0.55f, 0.09f, 0.13f);
+    static const float k_foot_dx[4] = { 1.0f, -1.0f, 0.0f, 0.0f };
+    static const float k_foot_dy[4] = { 0.0f, 0.0f, 1.0f, -1.0f };
+    for (int guard = 0; guard < 18 && z > g_sv.zbot && g_sv_col_count[ci] < SV_MAX_PER_COL; guard++) {
         real_point3d from = { x, y, z };
         real_vector3d down = { 0.0f, 0.0f, g_sv.zbot - z };
         float t = 1.0f, level = 1.0f;
@@ -287,24 +289,85 @@ static int sv_scan_col(int cx, int cy)
             guard--;
             continue;
         }
-        if (level >= g_phys.walk_k) {
+        bool dup_floor = (g_sv_col_count[ci] > 0 &&
+            (g_sv_layers[g_sv.layer_count - 1].z - zh) < 0.16f);
+        if (!dup_floor && level >= g_phys.walk_k) {
             real_point3d feet = { x, y, zh + 0.05f };
             real_vector3d up = { 0.0f, 0.0f, g_phys.stand_height };
             real_point3d at = { x, y, zh };
             if (!sv_ray(feet, up, 0) && !bot_out_of_bounds(at)) {
-                if (g_sv.layer_count >= SV_MAX_LAYERS) {
-                    g_sv.overflow = true;
-                    break;
+                // Multi-point footprint check: rejects single-ray posts/needles while retaining ramps and narrow
+                // bridges (>= 2 consistent walkable offsets around the cell center), and smooths tiny 1-ray spikes
+                // using unbiased opposite pairs.
+                int support = 0;
+                bool ok_off[4] = { false, false, false, false };
+                float z_off[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                float sx = 0.0f, sy = 0.0f;
+                const float probe_top = zh + max_foot_dz + 0.08f;
+                const float probe_span = 2.0f * max_foot_dz + 0.22f;
+                for (int o = 0; o < 4; o++) {
+                    real_point3d pf = { x + k_foot_dx[o] * r_foot, y + k_foot_dy[o] * r_foot, probe_top };
+                    real_vector3d pd = { 0.0f, 0.0f, -probe_span };
+                    float pt = 1.0f, plvl = 0.0f;
+                    if (sv_ray(pf, pd, &pt, &plvl) && plvl >= g_phys.walk_k) {
+                        float pz = probe_top - probe_span * pt;
+                        if (fabsf(pz - zh) <= max_foot_dz) {
+                            ok_off[o] = true;
+                            z_off[o] = pz;
+                            sx += k_foot_dx[o];
+                            sy += k_foot_dy[o];
+                            support++;
+                        }
+                    }
                 }
-                s_sv_layer &l = g_sv_layers[g_sv.layer_count++];
-                memset(&l, 0, sizeof(l));
-                l.z = zh;
-                l.col = ci;
-                g_sv_col_count[ci]++;
+                if (support >= 2) {
+                    // Opposite-pair spike smoothing: only snap down when BOTH sides of an opposite pair sit cleanly
+                    // below a tiny center bump/trim (never pulls convex ramp crests into the floor).
+                    float pair_sum = 0.0f;
+                    int pair_n = 0;
+                    if (ok_off[0] && ok_off[1] && zh - z_off[0] >= 0.04f && zh - z_off[1] >= 0.04f &&
+                        fabsf(z_off[0] - z_off[1]) <= 0.10f)
+                    {
+                        pair_sum += 0.5f * (z_off[0] + z_off[1]);
+                        pair_n++;
+                    }
+                    if (ok_off[2] && ok_off[3] && zh - z_off[2] >= 0.04f && zh - z_off[3] >= 0.04f &&
+                        fabsf(z_off[2] - z_off[3]) <= 0.10f)
+                    {
+                        pair_sum += 0.5f * (z_off[2] + z_off[3]);
+                        pair_n++;
+                    }
+                    float z_use = zh;
+                    if (pair_n > 0) {
+                        float avg = pair_sum / (float)pair_n;
+                        if (zh - avg <= 0.18f)
+                            z_use = avg;
+                    }
+                    // Body clearance at waist: if blocked at the grid center (e.g. close to a doorframe), allow one
+                    // nudge toward the supported side so tight doorways and narrow bridges stay passable.
+                    real_point3d waist = { x, y, z_use + g_phys.stand_height * 0.58f };
+                    bool body_ok = !nav_body_blocked(waist, r_body);
+                    if (!body_ok && (sx != 0.0f || sy != 0.0f)) {
+                        float slen = sqrtf(sx * sx + sy * sy);
+                        real_point3d nudged = { x + (sx / slen) * 0.14f, y + (sy / slen) * 0.14f, waist.z };
+                        body_ok = !nav_body_blocked(nudged, r_body);
+                    }
+                    if (body_ok) {
+                        if (g_sv.layer_count >= SV_MAX_LAYERS) {
+                            g_sv.overflow = true;
+                            break;
+                        }
+                        s_sv_layer &l = g_sv_layers[g_sv.layer_count++];
+                        memset(&l, 0, sizeof(l));
+                        l.z = z_use;
+                        l.col = ci;
+                        g_sv_col_count[ci]++;
+                    }
+                }
             }
         }
-        // On down through the floor for the storeys under it.
-        z = zh - 0.3f;
+        // On down through the floor for the storeys under it (small enough not to skip a deck under a low curb/rail).
+        z = zh - 0.18f;
     }
     if (g_sv_col_count[ci] == 0)
         g_sv_col_first[ci] = -1;
@@ -372,52 +435,74 @@ static void sv_work_moves(int a)
             }
         }
         const float bx = sv_col_x(qi), by = sv_col_y(qi);
-        bool moved = false;
+        const float body_r = clampf(g_phys.radius * 0.62f, 0.10f, 0.15f);
         if (best_up >= 0) {
             float bz = g_sv_layers[best_up].z;
-            if (up_dz <= walk_rise) {
-                // Walked: clear at the knee and at the waist.
+            bool ramp_ok = (up_dz <= walk_rise);
+            // Discriminate continuous walkable ramps/stairs from sheer vertical steps/curbs/railings (> 0.22 wu)
+            // so vertical lips stay _sv_climb instead of merging with decks in surf_build.
+            if (ramp_ok && up_dz > 0.22f) {
+                float mx = (ap.x + bx) * 0.5f, my = (ap.y + by) * 0.5f;
+                real_point3d mfrom = { mx, my, bz + 0.25f };
+                real_vector3d mdown = { 0.0f, 0.0f, (az - 0.25f) - (bz + 0.25f) };
+                float mt = 1.0f, mlvl = 0.0f;
+                float half_walk = len * 0.5f * g_phys.slope_tan + 0.09f;
+                if (!sv_ray(mfrom, mdown, &mt, &mlvl) || mlvl < g_phys.walk_k) {
+                    ramp_ok = false;
+                } else {
+                    float mz = mfrom.z + mdown.k * mt;
+                    if (mz - az > half_walk || bz - mz > half_walk ||
+                        fabsf(mz - .5f*(az+bz)) > .105f)
+                        ramp_ok = false;
+                }
+            }
+            if (ramp_ok) {
+                // Walked: clear at the knee, at the waist, and for the player's body width at midpoint.
                 real_point3d k0 = { ap.x, ap.y, az + 0.35f }, k1 = { bx, by, bz + 0.35f };
                 real_point3d w0 = { ap.x, ap.y, az + 0.62f }, w1 = { bx, by, bz + 0.62f };
+                real_point3d mid_body = { (ap.x + bx) * 0.5f, (ap.y + by) * 0.5f,
+                    (az + bz) * 0.5f + g_phys.stand_height * 0.58f };
                 bool waist = sv_clear(w0, w1);
-                if (waist && sv_clear(k0, k1)) {
+                if (waist && sv_clear(k0, k1) && !nav_body_blocked(mid_body, body_r)) {
                     sv_add_move(best_up, _sv_walk);
-                    moved = true;
                 } else if (waist) {
                     // Something low between (a kerb, a railing): jumped over if it is clear a jump higher.
                     real_point3d o0 = { ap.x, ap.y, az + g_phys.hop + 0.1f }, o1 = { bx, by, bz + g_phys.hop + 0.1f };
-                    if (sv_clear(o0, o1)) {
+                    real_point3d mid_hop = { mid_body.x, mid_body.y, (az > bz ? az : bz) + g_phys.hop * 0.75f };
+                    if (sv_clear(o0, o1) && !nav_body_blocked(mid_hop, body_r))
                         sv_add_move(best_up, _sv_hop);
-                        moved = true;
-                    }
                 }
             } else {
-                // Up onto a ledge: clear over its top edge, and room overhead for the jump.
+                // Up onto a ledge: clear over its top edge, room overhead for the jump, and body fits over lip.
                 real_point3d o0 = { ap.x, ap.y, bz + 0.45f }, o1 = { bx, by, bz + 0.45f };
                 real_point3d head = { ap.x, ap.y, az + 0.05f };
                 real_vector3d up = { 0.0f, 0.0f, up_dz + g_phys.stand_height };
-                if (sv_clear(o0, o1) && !sv_ray(head, up, 0)) {
+                real_point3d lip_body = { (ap.x + bx) * 0.5f, (ap.y + by) * 0.5f, bz + g_phys.stand_height * 0.55f };
+                if (sv_clear(o0, o1) && !sv_ray(head, up, 0) && !nav_body_blocked(lip_body, body_r))
                     sv_add_move(best_up, _sv_climb);
-                    moved = true;
-                }
             }
         }
         if (best_up < 0 && best_drop >= 0) {
-            // Off an edge onto the floor below: clear to step off.
+            // Off an edge onto the floor below: clear to step off at body width.
             // (Nor through the edge of the map on the way down: the floors are tested one by one, and an invisible
             // barrier is only felt close behind it, so a fall or a jump could pass it where a step cannot.)
             real_point3d w0 = { ap.x, ap.y, az + 0.5f }, w1 = { bx, by, az + 0.5f };
-            if (sv_clear(w0, w1) && !bot_line_out_of_bounds(ap, sv_layer_pos(best_drop))) {
+            real_point3d step_body = { (ap.x + bx) * 0.5f, (ap.y + by) * 0.5f, az + g_phys.stand_height * 0.58f };
+            if (sv_clear(w0, w1) && !nav_body_blocked(step_body, body_r) && !bot_line_out_of_bounds(ap, sv_layer_pos(best_drop)))
                 sv_add_move(best_drop, _sv_drop);
-                moved = true;
-            }
         }
-        // A gap (no floor this side of it near this height, or only one a long way down): a running jump to the
-        // first floor across it within reach, along an arc clear of the level.
-        if (best_up < 0 && (best_drop < 0 || drop_dz < -g_phys.soft_fall)) {
+        // A gap (no floor this side of it near this height, or a drop below): a running jump across it within reach,
+        // along a full-body ballistic arc, requiring run-up support behind longer jumps and not breaking on the first
+        // intermediate obstruction/floor.
+        if (best_up < 0 && (best_drop < 0 || drop_dz < -0.65f)) {
             int kmax = (int)(g_phys.gap * 1.5f / len) + 1;
             if (kmax > 16)
                 kmax = 16;
+            bool runup_checked = false, has_runup = false;
+            float g_eff = g_phys.gravity * ((g_phys.gravity_scale > 0.05f && g_phys.gravity_scale < 5.0f) ? g_phys.gravity_scale : 1.0f);
+            float v0 = g_phys.jump_velocity;
+            float arc_r = clampf(g_phys.radius * 0.72f, 0.12f, 0.17f);
+            int misses = 0;
             for (int k = 2; k <= kmax; k++) {
                 int gx = cx + k_sv_dx[d] * k, gy = cy + k_sv_dy[d] * k;
                 if (gx < 0 || gy < 0 || gx >= g_sv.w || gy >= g_sv.h)
@@ -426,9 +511,15 @@ static void sv_work_moves(int a)
                 int gfirst = g_sv_col_first[gi];
                 int land = -1;
                 float land_dz = 0.0f;
+                float max_gap_rise = g_phys.hop - 0.10f;
+                if (max_gap_rise < g_phys.jump_height * 0.6f)
+                    max_gap_rise = g_phys.jump_height * 0.6f;
+                float max_gap_drop = g_phys.safe_fall * 0.75f;
+                if (max_gap_drop > 3.2f)
+                    max_gap_drop = 3.2f;
                 for (int j = 0; gfirst >= 0 && j < g_sv_col_count[gi]; j++) {
                     float dz = g_sv_layers[gfirst + j].z - az;
-                    if (dz <= g_phys.jump_height * 0.6f && dz >= -2.5f && (land < 0 || fabsf(dz) < fabsf(land_dz))) {
+                    if (dz <= max_gap_rise && dz >= -max_gap_drop && (land < 0 || fabsf(dz) < fabsf(land_dz))) {
                         land = gfirst + j;
                         land_dz = dz;
                     }
@@ -436,16 +527,59 @@ static void sv_work_moves(int a)
                 if (land < 0)
                     continue;
                 float dist = len * (float)k;
-                if (sv_jump_reach(land_dz) >= dist + 0.3f) {
+                if (dist > g_phys.gap * 0.45f) {
+                    if (!runup_checked) {
+                        runup_checked = true;
+                        int rx = cx - k_sv_dx[d], ry = cy - k_sv_dy[d];
+                        if (rx >= 0 && ry >= 0 && rx < g_sv.w && ry < g_sv.h) {
+                            int ri = sv_scan_col(rx, ry);
+                            int rfirst = g_sv_col_first[ri];
+                            for (int rj = 0; rfirst >= 0 && rj < g_sv_col_count[ri]; rj++) {
+                                if (fabsf(g_sv_layers[rfirst + rj].z - az) <= walk_rise) {
+                                    has_runup = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!has_runup)
+                        break;
+                }
+                float tuck = g_phys.stand_height - g_phys.crouch_height;
+                bool need_crouch = (land_dz > g_phys.jump_height - 0.06f);
+                float dz_eff = need_crouch ? (land_dz - tuck * 0.75f) : land_dz;
+                if (sv_jump_reach(dz_eff) >= dist + 0.25f) {
                     real_point3d lp = sv_layer_pos(land);
                     real_point3d t0 = { ap.x, ap.y, az + 0.5f };
-                    real_point3d apex = { (ap.x + lp.x) * 0.5f, (ap.y + lp.y) * 0.5f,
-                        (az > lp.z ? az : lp.z) + 0.5f + g_phys.jump_height * 0.7f };
+                    float peak_z = (az > lp.z ? az : lp.z) + g_phys.jump_height * 0.7f;
+                    real_point3d apex = { (ap.x + lp.x) * 0.5f, (ap.y + lp.y) * 0.5f, peak_z + 0.5f };
                     real_point3d t1 = { lp.x, lp.y, lp.z + 0.5f };
-                    if (sv_clear(t0, apex) && sv_clear(apex, t1) && !bot_line_out_of_bounds(ap, lp))
+                    bool arc_ok = sv_clear(t0, apex) && sv_clear(apex, t1) && !bot_line_out_of_bounds(ap, lp);
+                    if (arc_ok && g_phys.read && g_eff > 0.25f && v0 > 0.5f) {
+                        float disc = v0 * v0 - 2.0f * g_eff * dz_eff;
+                        if (disc < 0.0f) {
+                            arc_ok = false;
+                        } else {
+                            float t_air = (v0 + sqrtf(disc)) / g_eff;
+                            for (int s = 1; s <= 3 && arc_ok; s++) {
+                                float f = (float)s * 0.25f;
+                                float ts = t_air * f;
+                                float zf = az + v0 * ts - 0.5f * g_eff * ts * ts;
+                                float lift = (need_crouch && s >= 2) ? (tuck * 0.75f) : 0.0f;
+                                real_point3d lo = { ap.x + (lp.x - ap.x) * f, ap.y + (lp.y - ap.y) * f, zf + lift + arc_r + 0.05f };
+                                real_point3d hi = { lo.x, lo.y, zf + g_phys.stand_height - arc_r };
+                                if (nav_body_blocked(lo, arc_r) || nav_body_blocked(hi, arc_r))
+                                    arc_ok = false;
+                            }
+                        }
+                    }
+                    if (arc_ok) {
                         sv_add_move(land, _sv_gap);
+                        break;
+                    }
                 }
-                break; // (the first floor across, reachable or not)
+                if (++misses >= 2)
+                    break;
             }
         }
     }
@@ -754,14 +888,24 @@ static void sv_owners(void)
             g_sv_queue[g_sv.queue_tail++] = l;
         }
     }
-    while (g_sv.queue_head < g_sv.queue_tail) {
-        int l = g_sv_queue[g_sv.queue_head++];
-        const s_sv_layer &L = g_sv_layers[l];
-        for (int m = 0; m < L.move_count; m++) {
-            int to = (int)(g_sv_moves[L.move_first + m] & 0x0FFFFFFF);
-            if (g_sv_owner[to] < 0) {
-                g_sv_owner[to] = g_sv_owner[l];
-                g_sv_queue[g_sv.queue_tail++] = to;
+    // First assign the whole walkable floor. A gap move can span six
+    // cells in a single step, so an unweighted flood across all moves
+    // gave a deck to a waypoint on the other side of a jump. Leave
+    // isolated perches reachable via specials on the second pass.
+    for (int pass = 0; pass < 2; ++pass) {
+        g_sv.queue_head = 0;
+        while (g_sv.queue_head < g_sv.queue_tail) {
+            int l = g_sv_queue[g_sv.queue_head++];
+            const s_sv_layer &L = g_sv_layers[l];
+            for (int m = 0; m < L.move_count; m++) {
+                unsigned int move = g_sv_moves[L.move_first+m];
+                if (pass == 0 && (move >> 28) != _sv_walk)
+                    continue;
+                int to = (int)(move & 0x0FFFFFFF);
+                if (g_sv_owner[to] < 0) {
+                    g_sv_owner[to] = g_sv_owner[l];
+                    g_sv_queue[g_sv.queue_tail++] = to;
+                }
             }
         }
     }
@@ -908,9 +1052,13 @@ static void sv_link_from(int a)
             continue;
         if (wa.neighbor_count >= BOT_MAX_NEIGHBORS)
             break;
+        // A full special table must not turn a jump into a walk through
+        // a railing. The independent boundary pass can still add a lane.
+        if (special >= 0 && (take < 0 || land < 0 || g_nav_special_count >= BOT_MAX_SPECIAL))
+            continue;
         wa.neighbors[wa.neighbor_count++] = (short)b;
         g_sv.links++;
-        if (special >= 0 && take >= 0 && land >= 0 && g_nav_special_count < BOT_MAX_SPECIAL) {
+        if (special >= 0) {
             s_nav_special &sp = g_nav_special[g_nav_special_count++];
             sp.from = (short)a;
             sp.to = (short)b;
@@ -1105,26 +1253,55 @@ static void surf_build(void)
                 overflow = true;
                 break;
             }
+            // Keep each merged surface rectangle vertically tight so flat decks never merge with raised rails/curbs
+            // and ramps split into compact elevation strips instead of multi-storey Z spans.
+            const float k_surf_max_span = 0.60f;
+            float r_zlo = g_sv_layers[l].z, r_zhi = g_sv_layers[l].z;
+            auto height_fits = [&](int prev_c, int next_c, float zlo, float zhi) -> bool {
+                float zn = g_sv_layers[next_c].z;
+                float nlo = zn < zlo ? zn : zlo;
+                float nhi = zn > zhi ? zn : zhi;
+                if (nhi - nlo > k_surf_max_span)
+                    return false;
+                // Do not absorb a sudden raised lip/curb (> 0.22 wu) into an already-flat deck strip.
+                if (zhi - zlo < 0.08f && fabsf(zn - g_sv_layers[prev_c].z) > 0.22f)
+                    return false;
+                return true;
+            };
             int width = 1;
             cells[0] = l;
             while (width < SURF_MAX_SIDE) {
-                int b = both_ways(cells[width - 1], 1, 0);
-                if (!usable(b, owner))
+                int prev_c = cells[width - 1];
+                int b = both_ways(prev_c, 1, 0);
+                if (!usable(b, owner) || !height_fits(prev_c, b, r_zlo, r_zhi))
                     break;
+                float zb = g_sv_layers[b].z;
+                if (zb < r_zlo) r_zlo = zb;
+                if (zb > r_zhi) r_zhi = zb;
                 cells[width++] = b;
             }
             int height = 1;
             while (height < SURF_MAX_SIDE) {
                 bool good = true;
+                float row_lo = r_zlo, row_hi = r_zhi;
                 for (int i = 0; i < width && good; i++) {
-                    int b = both_ways(cells[(height - 1) * width + i], 0, 1);
-                    if (!usable(b, owner) || (i > 0 && both_ways(next[i - 1], 1, 0) != b))
+                    int prev_c = cells[(height - 1) * width + i];
+                    int b = both_ways(prev_c, 0, 1);
+                    if (!usable(b, owner) || (i > 0 && both_ways(next[i - 1], 1, 0) != b) ||
+                        !height_fits(prev_c, b, row_lo, row_hi))
+                    {
                         good = false;
-                    else
+                    } else {
+                        float zb = g_sv_layers[b].z;
+                        if (zb < row_lo) row_lo = zb;
+                        if (zb > row_hi) row_hi = zb;
                         next[i] = b;
+                    }
                 }
                 if (!good)
                     break;
+                r_zlo = row_lo;
+                r_zhi = row_hi;
                 for (int i = 0; i < width; i++)
                     cells[height * width + i] = next[i];
                 height++;
