@@ -116,7 +116,7 @@ function perspective(f,w,h){
  ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);ctx.font='13px system-ui'
  const decks=[]
  for(const [x,y,X,Y,lo,hi] of data.floors||[]){
-  const z=(lo+hi)/2,d=camera([(x+X)/2,(y+Y)/2,z])[2]
+  const z=lo+(hi-lo)*(data.config?.floor_fraction??.5),d=camera([(x+X)/2,(y+Y)/2,z])[2]
   decks.push([d,[[x,y,z],[X,y,z],[X,Y,z],[x,Y,z]],Math.abs(z-f.pos[2])<.5])
  }
  for(const [,poly,same] of decks.sort((x,y)=>y[0]-x[0]))
@@ -181,7 +181,7 @@ function draw(){
   for(const box of f.boxes)for(const face of boxFaces(box))line(face,'#ff997c',1,'#a54e3555')
  }
  for(const [x,y,a,b,l,r] of data.floors||[]){
-   const z=(l+r)/2
+   const z=l+(r-l)*(data.config?.floor_fraction??.5)
    line([[x,y,z],[a,y,z],[a,b,z],[x,b,z]],'#425e7744',1,Math.abs(f.pos[2]-z)<.5?'#31577466':'#29415738')
  }
  for(let j=1;j<=i;j++){
@@ -228,7 +228,7 @@ function draw(){
   const ref=data.config.origin?.reference?.[i]
   $('stats').textContent=[
    'Controller   '+f.action+(f.manual?' · override':''),
-   ...(f.inset?['Test inset   '+fmt(f.inset)+' wu']:[]),
+   ...(f.inset?[(f.adaptive?'Adaptive     ':'Test inset   ')+fmt(f.inset)+' wu']:[]),
    'Contact      '+(f.collision||((f.state&1)?'ground':'air')),
    'Leg          '+f.source+' → '+f.step,
    'Position     '+xyz(f.pos),'Velocity     '+xyz(f.velocity),

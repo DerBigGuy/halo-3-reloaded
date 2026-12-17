@@ -3,13 +3,13 @@
 static int scenario_steps() {
     s_bot_motion motion[16]={};
     int last_jump[16]={},until[16]={};
-    int slot,t,a,b,ground,occupied,override_jump,reset;
+    int slot,t,a,b,ground,occupied,override_jump,reset,adaptive;
     real_point3d p;
     float vx,vy,inset;
     s_motion_tx_phys phys;
-    while (scanf("%d%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
-                 &override_jump,&reset,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
-                 &phys.run_speed,&phys.tuck_height,&inset)==18) {
+    while (scanf("%d%d%d%d%d%d%d%d%d%f%f%f%f%f%f%f%f%f%f",&slot,&t,&a,&b,&ground,&occupied,
+                 &override_jump,&reset,&adaptive,&p.x,&p.y,&p.z,&vx,&vy,&phys.gravity,&phys.jump_velocity,
+                 &phys.run_speed,&phys.tuck_height,&inset)==19) {
         if (slot<0 || slot>=16 || a<0 || a>=g_nav.count || b<0 || b>=g_nav.count ||
             !bot_map_has_link(g_nav.nodes[a],b)) return 8;
         step_failure=0;
@@ -78,6 +78,14 @@ static int scenario_steps() {
                 float ix=std::min(inset,(x1-x0)*.5f),iy=std::min(inset,(y1-y0)*.5f);
                 float delta=nx*(clampf(tx.land.x,x0+ix,x1-ix)-tx.land.x)+
                             ny*(clampf(tx.land.y,y0+iy,y1-iy)-tx.land.y);
+                // Begin with an interior margin. Ease off if momentum already
+                // covers it, to avoid pushing a bot through the opposite edge.
+                if (adaptive) {
+                    float side=(p.x-tx.land.x)*nx+(p.y-tx.land.y)*ny;
+                    float drift=vx*nx+vy*ny;
+                    float inward=(side+.30f*drift)*(delta>0?1.f:-1.f);
+                    delta*=clampf(1.f-inward/.18f,0.f,1.f);
+                }
                 float x=tx.land.x+delta*nx,y=tx.land.y+delta*ny;
                 if (x>=x0 && x<x1 && y>=y0 && y<y1) {
                     tx.land.x=x; tx.land.y=y;

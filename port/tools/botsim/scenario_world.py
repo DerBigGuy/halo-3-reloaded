@@ -60,7 +60,7 @@ def visible(world,eye,target,yaw,pitch,boxes):
                  for t in ((a+b)/2 for a,b in zip(cuts,cuts[1:]))}
         for u,v in buckets:
             for a,b,c,d,z0,z1 in world.cells.get((u,v),()):
-                t=((z0+z1)*.5-eye[2])/dz
+                t=(z0+(z1-z0)*getattr(world,"height",.5)-eye[2])/dz
                 if 0<t<1 and a<=eye[0]+t*dx<c and b<=eye[1]+t*dy<d: return False
     return True
 

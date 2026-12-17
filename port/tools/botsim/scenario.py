@@ -36,7 +36,9 @@ def boxes_at(boxes,t):
 
 
 class Survey:
-    def __init__(self,g):
+    def __init__(self,g,height=.5):
+        if not 0<=height<=1: raise ValueError("Floor fraction must be between 0 and 1")
+        self.height=height
         self.rects=[]
         self.cells=defaultdict(list)
         raw=g["surface"]
@@ -55,8 +57,8 @@ class Survey:
                     self.cells[u,v].append(rect)
 
     def support(self,x,y,top,bottom):
-        hits=[((lo+hi)*.5,hi-lo) for a,b,c,d,lo,hi in self.cells.get((math.floor(x/2),math.floor(y/2)),())
-              if a<=x<c and b<=y<d and bottom<=(lo+hi)*.5<=top]
+        hits=[(z,hi-lo) for a,b,c,d,lo,hi in self.cells.get((math.floor(x/2),math.floor(y/2)),())
+              if a<=x<c and b<=y<d and bottom<=(z:=lo+(hi-lo)*self.height)<=top]
         return max(hits,default=(None,0))
 
 
@@ -162,7 +164,10 @@ def prepare(exe,g,config,world):
             if abs(z-p[2])>.02 or span>.15: events["approximate_floor"]+=1
             p[2]=z
             v[2]=0
+        inset=spec.get("inset",0)
+        if not 0<=inset<=.6: raise ValueError("Invalid steering inset")
         agents.append(dict(spec=spec,phys=phys,path=path,index=0,p=p,v=v,ground=grounded,
+                           inset=inset,adaptive=bool(spec.get("adaptive",False)),
                            track=[],events=events,result=None))
     return agents,edges
 
@@ -199,7 +204,7 @@ def intervene(exe,g,world,s,cmd):
 def control(proc,i,t,agent,occupied,override,reset):
     p,v=agent["p"],agent["v"]
     a,b=agent["path"][agent["index"]:agent["index"]+2]
-    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,int(reset),*p,*v[:2],*agent["phys"],agent.get("inset",0))
+    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,int(reset),int(agent["adaptive"]),*p,*v[:2],*agent["phys"],agent["inset"])
     proc.stdin.write(" ".join(map(str,args))+"\n")
     proc.stdin.flush()
     reply=proc.stdout.readline().split()
@@ -213,7 +218,7 @@ def simulate(exe,g,config):
     surface=hashlib.sha256(g["surface"]).hexdigest()
     if config.get("surface",surface)!=surface:
         raise ValueError("Scenario floor survey differs from cache")
-    world=Survey(g)
+    world=Survey(g,config.get("floor_fraction",.5))
     agents,edges=prepare(exe,g,config,world)
     for s in agents: s["spec"]=dict(s["spec"])
     timeline=schedule(config,len(agents),ticks)
@@ -255,7 +260,7 @@ def simulate(exe,g,config):
                     eye=[p[0],p[1],p[2]+(.34 if crouch else .52)],view_pitch=-.18,view_yaw=yaw,threat=0,human=-1,
                     boxes=boxes,manual=bool(cmd),crouch=bool(crouch))
                 if "view" in cmd: f["view_yaw"],f["view_pitch"]=vector(cmd["view"],2)
-                if s.get("inset"): f["inset"]=s["inset"]
+                if s["inset"]: f.update(inset=s["inset"],adaptive=s["adaptive"])
                 if cmd: f["intervention"]=cmd
                 s["track"].append(f)
                 s["events"][act]+=1

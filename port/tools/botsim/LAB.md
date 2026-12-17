@@ -163,3 +163,18 @@ For a comparison after an edit, repeat the command with a different output folde
 * Each reachable path gets a simulated failure on the reported edge when present, otherwise its middle leg. Remaining delays of 75, 150, 225 and 300 ticks correspond to costs of 3, 6, 9 and 12. The first different link may still use a similar crossing. The experimental second pass delays up to four links of the same type within 0.8 units of takeoff and 1.2 of landing. These thresholds are hypotheses. Candidates are the first distinct paths found, preferring the normal single penalty. No game settings or bot memory are changed.
 * A retained edge has a graph alternative but remains preferred through the sweep. An only route has no alternate under the tested limits. A distinct candidate may still fail in physics. Check travel time, actual displacement, landing success and new stalls in fresh telemetry before promoting a change.
 * With `--checks`, the runner also executes the log tests and standalone crossing, journey and director checks serially. The crossing fixture uses simulated decks. The viewer replays recorded positions and does not simulate new stick inputs.
+
+## Train gap steering
+
+After generating the example above, run this from the repository root.
+
+```powershell
+python -B port/tools/botsim/train_movement.py --map $map --scenario "$out/scenario.json" --out "$root/botsim-lab/training/example"
+```
+
+Use an unscripted slot 0 gap jump. The trainer measures the flight, injects side pushes in both directions and compares three steering policies with the original controller. A candidate must rescue at least one arrival, preserve every successful arrival across all actors, avoid new falls and add at most three ticks in total to previously successful runs. Faster runs cannot cancel delays elsewhere.
+
+Only the best qualifying candidate runs against ten separate checks covering different push timings and strengths, surveyed height bounds and air acceleration. It must pass the same rule again. The trainer never changes gameplay. The checks exercise one scenario under simulated conditions and do not establish performance across maps.
+
+Open index.html to inspect paired replays. The mint line shows the original trajectory. decision.json records the scenario, scores and outcomes. A null policy means rejection. Candidate numbers start at zero.
+Use --lock with a previous decision.json and a different output directory to evaluate the accepted policy alone on another scenario. The same discovery and validation rules apply.
