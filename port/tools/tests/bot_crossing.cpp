@@ -163,6 +163,18 @@ int main()
         assert(!ex.backing_up && !ex.want_jump && ex.aim_target.y>0);
         motion_tx_plan_exec(7,5511,_motion_tx_gap,take,land,{0,-.22f,60},0,2.01f,true,0,0,phys,&ex);
         assert(ex.want_jump && !ex.backing_up);
+        // The landing decision runs after planning. Fourteen held frames
+        // must not consume the eight movement ticks reserved for backing up.
+        motion_tx_clear(7);
+        motion_tx_track(7,82,5600,1,1,403,565,_motion_tx_gap,take,land,false,{0,-.23f,60},true,&phys);
+        for (int t=5601;t<=5615;++t) {
+            motion_tx_plan_exec(7,t,_motion_tx_gap,take,land,{0,-.23f,60},0,0,true,0,0,phys,&ex);
+            assert(ex.backing_up && !ex.want_jump);
+            assert(motion_tx_landing_yield(7,t,t<5615,true)==(t<5615?1:0));
+        }
+        assert(motion_tx_get(7)->reset_ticks==8);
+        motion_tx_plan_exec(7,5616,_motion_tx_gap,take,land,{0,-.23f,60},0,0,true,0,0,phys,&ex);
+        assert(motion_tx_get(7)->reset_ticks==7);
     }
     // Grounded no-progress stall aborts before the full flight deadline; entry stall is also bounded.
     s_bot_motion m_stall={};

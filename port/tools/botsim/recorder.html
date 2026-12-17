@@ -36,6 +36,18 @@ const data=__DATA__,e=data.event,$=id=>document.getElementById(id),canvas=docume
 const fmt=n=>n.toFixed(2),xyz=p=>p.map(fmt).join(' '),intent=i=>data.intents[i]||String(i)
 $('headline').textContent=e.tags.join(' · ')
 $('summary').textContent='Map '+e.map+' · incident P'+e.slot+' · tick '+e.tick
+if(data.simulation){
+ document.querySelector('aside small').textContent='BOTSIM / OFFLINE SCENARIO'
+ $('summary').textContent='Map '+e.map+' · 30 Hz · simulated movement'
+ $('event').textContent='Restart'
+ document.querySelector('table').hidden=true
+ document.querySelector('table').previousElementSibling.textContent='RUN SUMMARY'
+ $('legend').textContent='Cyan · simulated path   /   Gold · planned route   /   Coral · obstacles   /   White · original capture where available'
+}
+function boxFaces([x,y,z,X,Y,Z]){
+ const base=[[x,y,z],[X,y,z],[X,Y,z],[x,Y,z]],top=base.map(([a,b])=>[a,b,Z])
+ return [top,...base.map((p,i)=>[p,base[(i+1)%4],top[(i+1)%4],top[i]])]
+}
 for(const slot in data.tracks)if(data.tracks[slot].length)$('player').add(new Option('P'+slot,slot))
 $('player').value=String(e.slot)
 let yaw=.2,tilt=.74,zoom=1,drag,timer,track
@@ -85,6 +97,7 @@ function perspective(f,w,h){
  }
  for(const [,poly,same] of decks.sort((x,y)=>y[0]-x[0]))
   path(poly,same?'#528392':'#465b74',1,same?'#264858bb':'#23354cad')
+ for(const box of f.boxes||[])for(const face of boxFaces(box))path(face,'#ff997c',1,'#a54e3555')
  let p=f.pos
  for(const id of f.route.slice(Math.max(0,f.cursor))){
   const q=data.nodes[id];if(p&&q)path([p,q],'#f6c451',2);p=q
@@ -130,9 +143,19 @@ function draw(){
  $('heat').disabled=eyes
  $('eyes').setAttribute('aria-pressed',eyes);$('orbit').setAttribute('aria-pressed',!eyes)
  $('notice').textContent=eyes?(f.eye?'Recorded sensing pose · reports can be stale':'Legacy capture · estimated eye and output facing. No perception history.'):'Observer includes positions outside bot knowledge.'
+ if(data.simulation){
+  const r=data.results[f.slot]
+  $('notice').textContent='Modelled '+r.outcome+' · '+r.ticks+' ticks'+(r.approximate?' · estimated floor contact':'')+'\n'+
+   (eyes?'Steering camera, no visual perception model':'Surveyed surfaces and scripted obstacles')
+ }
  $('evidence').textContent=f.contacts?['CONTACTS  /  '+f.contacts.length,...f.contacts.map(k=>'P'+k.slot+'  '+k.source+'  '+(k.age/30).toFixed(2)+'s ago')].join('\n'):''
  if(eyes)perspective(f,w,h)
  else {
+ if(data.simulation){
+  const ref=data.config.origin?.reference
+  if(ref?.length){line(ref,'#cfdcef99',2);if(ref[i])dot(ref[i],'white','Original')}
+  for(const box of f.boxes)for(const face of boxFaces(box))line(face,'#ff997c',1,'#a54e3555')
+ }
  for(const [x,y,a,b,l,r] of data.floors||[]){
    const z=(l+r)/2
    line([[x,y,z],[a,y,z],[a,b,z],[x,b,z]],'#425e7744',1,Math.abs(f.pos[2]-z)<.5?'#31577466':'#29415738')
@@ -147,7 +170,7 @@ function draw(){
  if(f.phase)line([f.takeoff,f.landing],'#eda2f8',3)
  if(f.human>=0)dot(f.human_pos,'#d7a9ff','Human '+f.human)
  for(const [key,frames] of Object.entries(data.tracks)){
-  const a=frames.find(v=>v.tick===f.tick)
+  const a=frames.find(v=>v.tick===f.tick)||(data.simulation?frames[frames.length-1]:null)
   if(a)dot(a.pos,a.slot===f.slot?'#65e9ef':'#b7c8d8','P'+key)
  }
  const plus=(p,v)=>v.map((n,j)=>p[j]+n)
@@ -174,6 +197,20 @@ function draw(){
    if(kind===f.intent)row.style.color='#9eed90'
  }
  $('scores').textContent='Incident P'+e.slot+' · captured window\n'+Object.entries(data.metrics).map(([k,v])=>k+'  '+fmt(v)).join('\n')
+ if(data.simulation){
+  const r=data.results[f.slot]
+  const ref=data.config.origin?.reference?.[i]
+  $('stats').textContent=[
+   'Controller   '+f.action+(f.manual?' · override':''),
+   'Contact      '+(f.collision||((f.state&1)?'ground':'air')),
+   'Leg          '+f.source+' → '+f.step,
+   'Position     '+xyz(f.pos),'Velocity     '+xyz(f.velocity),
+   'Steering     '+xyz(f.target),'Crouch       '+(f.crouch?'yes':'no'),
+   'Route        '+r.route.join(' → '),
+   ...(ref&&f.slot===0?['Original     '+xyz(ref),'Separation   '+fmt(Math.hypot(...ref.map((x,j)=>x-f.pos[j])))+' wu']:[])
+  ].join('\n')
+  $('scores').textContent=Object.entries(r.events).map(([k,v])=>k+'  '+v).join('\n')
+ }
 }
 function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
 function reset(){

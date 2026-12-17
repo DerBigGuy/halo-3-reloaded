@@ -1,0 +1,321 @@
+"""Deterministic, closed-loop movement scenarios. No game process or live writes."""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+from lab import HERE, compile_lab, graph_data, search
+
+DT = 1/30
+RADIUS = .17
+
+
+def vector(v, n=3):
+    if len(v)!=n or not all(math.isfinite(x) and abs(x)<100000 for x in v):
+        raise ValueError("Invalid coordinate or velocity")
+    return list(v)
+
+
+def boxes_at(boxes,t):
+    result=[]
+    for box in boxes:
+        begin=box.get("start",0)
+        if begin<=t<box.get("end",100000):
+            v=vector(box.get("velocity",[0,0,0]))
+            bounds=vector(box["bounds"],6)
+            if any(bounds[i]>=bounds[i+3] or abs(v[i])>12 for i in range(3)):
+                raise ValueError("Invalid box bounds or speed")
+            result.append([x+v[i%3]*(t-begin)*DT for i,x in enumerate(bounds)])
+    return result
+
+
+class Survey:
+    def __init__(self,g):
+        self.rects=[]
+        self.cells=defaultdict(list)
+        raw=g["surface"]
+        _,magic,version,x,y,cell,_,_,n,_=struct.unpack_from("<i4si3f4i",raw)
+        if magic!=b"SURF" or version!=1 or not (0<n<=32000 and .01<cell<5 and len(raw)>=40+n*24):
+            raise ValueError("Expected surveyed map")
+        for i in range(n):
+            a,b,c,d,lo,hi,_,_,owner=struct.unpack_from("<4h2fihh",raw,40+i*24)
+            if owner not in g["links"]: continue
+            rect=(x+a*cell,y+b*cell,x+(c+1)*cell,y+(d+1)*cell,lo,hi)
+            if c<a or d<b or (c-a+1)*(d-b+1)>1000000:
+                raise ValueError("Invalid surveyed rectangle")
+            self.rects.append(rect)
+            for u in range(math.floor(rect[0]/2),math.floor(rect[2]/2)+1):
+                for v in range(math.floor(rect[1]/2),math.floor(rect[3]/2)+1):
+                    self.cells[u,v].append(rect)
+
+    def support(self,x,y,top,bottom):
+        hits=[((lo+hi)*.5,hi-lo) for a,b,c,d,lo,hi in self.cells.get((math.floor(x/2),math.floor(y/2)),())
+              if a<=x<c and b<=y<d and bottom<=(lo+hi)*.5<=top]
+        return max(hits,default=(None,0))
+
+
+def overlap(p,b,h):
+    return (b[0]-RADIUS<p[0]<b[3]+RADIUS and b[1]-RADIUS<p[1]<b[4]+RADIUS
+            and b[2]<p[2]+h and p[2]<b[5])
+
+
+def integrate(world,p,v,ground,stick,jump,crouch,phys,boxes,accel):
+    """Four substeps. Survey faces support from above only. Boxes are solid."""
+    p,v=list(p),list(v)
+    gravity,launch,run,tuck=phys
+    h=.72-(tuck if crouch else 0)
+    if jump and ground:
+        v[2]=launch
+        ground=False
+    hit=False
+    slope=False
+    for _ in range(4):
+        dt=DT/4
+        delta=[stick[j]*run-v[j] for j in range(2)]
+        scale=min(1,accel[0 if ground else 1]*dt/max(.00001,math.hypot(*delta)))
+        for j in range(2):
+            v[j]+=scale*delta[j]
+            q=p.copy()
+            q[j]+=v[j]*dt
+            if any(overlap(q,b,h) for b in boxes):
+                hit=True
+                v[j]=0
+            else:
+                p=q
+        z=p[2]
+        p[2]+=v[2]*dt-.5*gravity*dt*dt
+        v[2]-=gravity*dt
+        if v[2]<=0:
+            floor,span=world.support(*p[:2],z+(.13 if ground else .00001),p[2]-(.13 if ground else 0))
+            for b in boxes:
+                if (b[0]-RADIUS<p[0]<b[3]+RADIUS and b[1]-RADIUS<p[1]<b[4]+RADIUS
+                        and p[2]<=b[5]<=z and (floor is None or b[5]>=floor)):
+                    floor,span=b[5],0
+            ground=floor is not None
+            if ground:
+                slope|=span>.15
+                p[2],v[2]=floor,0
+        else:
+            for b in boxes:
+                if overlap(p,b,h) and z+h<=b[2]:
+                    hit=True
+                    p[2],v[2]=b[2]-h,0
+    return p,v,ground,hit,slope
+
+
+def fork(file,slot,tick):
+    report=json.loads(file.read_text(encoding="utf8"))
+    f=next((r for r in report["tracks"][str(slot)] if r["tick"]==tick),None)
+    if not f or not (f["state"]&1) or f["state"]&4:
+        raise ValueError("Fork needs a recorded grounded on-foot frame")
+    agent=dict(route=[f["source"],f["step"]],position=f["pos"],velocity=[*f["velocity"][:2],0])
+    if "physics" in f: agent["physics"]=f["physics"]
+    if "approach" in f: agent["velocity"]=[*f["approach"],0]
+    reference=[]
+    for sample in report["tracks"][str(slot)]:
+        if sample["tick"]<tick: continue
+        if sample["unit"]!=f["unit"] or sample["tick"]!=tick+len(reference): break
+        reference.append(sample["pos"])
+    return dict(graph=report["graph"],agents=[agent],origin=dict(slot=slot,tick=tick,reference=reference))
+
+
+def prepare(exe,g,config,world):
+    if config.get("graph",g["graph"])!=g["graph"]:
+        raise ValueError("Scenario graph differs from cache")
+    if not 1<=len(config["agents"])<=16 or len(config.get("boxes",[]))>32:
+        raise ValueError("Need 1–16 agents and at most 32 boxes")
+    agents=[]
+    edges={s[:2]:s for s in reversed(g["specials"])}
+    for spec in config["agents"]:
+        phys=vector(spec.get("physics",[4.17,3.08,2.25,.22]),4)
+        if not all(0<x<=m for x,m in zip(phys[:3],(60,15,12))) or not 0<=phys[3]<=.5:
+            raise ValueError("Invalid physics")
+        path=spec.get("route")
+        if path is None:
+            a,b=spec["start"],spec["goal"]
+            if a not in g["links"] or b not in g["links"] or a==b:
+                raise ValueError("Invalid route endpoints")
+            gravity,jump,speed,tuck=phys
+            path=search(exe,g,[(a,b,-1,-1,0,jump**2/(2*gravity)+.8*tuck-.08,
+                                1.7*speed*jump/gravity,0)])[0]
+        if not 2<=len(path)<=256 or any(b not in g["links"].get(a,[]) for a,b in zip(path,path[1:])):
+            raise ValueError("Disconnected or invalid route")
+        if any(edges.get((a,b),(0,0,0))[2]>4 for a,b in zip(path,path[1:])):
+            raise ValueError("Portal or platform requires engine simulation")
+        first=edges.get(tuple(path[:2]))
+        p=vector(spec.get("position",first[3:6] if first else g["nodes"][path[0]]))
+        v=vector(spec.get("velocity",[0,0,0]))
+        if math.hypot(*v)>15: raise ValueError("Initial speed too high")
+        grounded=spec.get("ground",True)
+        events=Counter()
+        if grounded:
+            # The recorder's foot probe can say grounded above the deck.
+            # Initialise physical contact consistently rather than starting a fall.
+            z,span=world.support(*p[:2],p[2]+.45,p[2]-.45)
+            if z is None: raise ValueError("No surveyed support at grounded start")
+            if abs(z-p[2])>.02 or span>.15: events["approximate_floor"]+=1
+            p[2]=z
+            v[2]=0
+        agents.append(dict(spec=spec,phys=phys,path=path,index=0,p=p,v=v,ground=grounded,
+                           track=[],events=events,result=None))
+    return agents,edges
+
+
+def control(proc,i,t,agent,occupied,override):
+    p,v=agent["p"],agent["v"]
+    a,b=agent["path"][agent["index"]:agent["index"]+2]
+    args=(i,t+100,a,b,int(agent["ground"]),int(occupied),override,*p,*v[:2],*agent["phys"])
+    proc.stdin.write(" ".join(map(str,args))+"\n")
+    proc.stdin.flush()
+    reply=proc.stdout.readline().split()
+    if len(reply)!=10: raise RuntimeError("Controller rejected scenario input")
+    return reply[0],list(map(float,reply[1:3])),list(map(float,reply[3:6])),*map(int,reply[6:])
+
+
+def simulate(exe,g,config):
+    ticks=config.get("ticks",150)
+    if not 1<=ticks<=900: raise ValueError("Use 1–900 ticks")
+    surface=hashlib.sha256(g["surface"]).hexdigest()
+    if config.get("surface",surface)!=surface:
+        raise ValueError("Scenario floor survey differs from cache")
+    world=Survey(g)
+    agents,edges=prepare(exe,g,config,world)
+    accel=vector(config.get("acceleration",[14,3]),2)
+    if not all(0<=x<=100 for x in accel): raise ValueError("Invalid acceleration")
+    floor=exe.parent/"floor.bin"
+    floor.write_bytes(g["surface"])
+    proc=subprocess.Popen([exe,floor,"scenario"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    try:
+        proc.stdin.write(g["stdin"])
+        for t in range(ticks):
+            boxes=boxes_at(config.get("boxes",[]),t)
+            moves={}
+            for i,s in enumerate(agents):
+                if s["result"]: continue
+                spec,p,v=s["spec"],s["p"],s["v"]
+                a,b=s["path"][s["index"]:s["index"]+2]
+                e=edges.get((a,b))
+                land=e[6:] if e else g["nodes"][b]
+                occupied=any(j!=i and spec.get("team") is not None and spec["team"]==other["spec"].get("team")
+                             and math.dist(other["p"][:2],land[:2])<.85 and abs(other["p"][2]-land[2])<1
+                             for j,other in enumerate(agents))
+                cmd=spec.get("inputs",{}).get(str(t),{})
+                override=int(cmd.get("jump",-1))
+                if override not in (-1,0,1): raise ValueError("Invalid jump override")
+                act,stick,target,phase,src,dst,crouch=control(proc,i,t,s,occupied,override)
+                if "stick" in cmd:
+                    stick=vector(cmd["stick"],2)
+                    if math.hypot(*stick)>1.00001: raise ValueError("Stick outside unit circle")
+                jump=act=="jump"
+                yaw=math.atan2(target[1]-p[1],target[0]-p[0])
+                f=dict(tick=t,slot=i,unit=i+1,pos=p,velocity=v,action=act,target=target,goal=g["nodes"][s["path"][-1]],
+                    state=8|16|int(s["ground"]),buttons=2*jump,phase=phase,kind=e[2] if e else 0,src=src,dst=dst,
+                    takeoff=e[3:6] if e else p,landing=land,route=s["path"][s["index"]:s["index"]+12],cursor=1,
+                    source=a,step=b,route_state=1,ground_normal=[0,0,1],forward=math.cos(yaw)*stick[0]+math.sin(yaw)*stick[1],
+                    left=math.cos(yaw)*stick[1]-math.sin(yaw)*stick[0],yaw=yaw,pitch=0,options=[],intent=0,
+                    eye=[p[0],p[1],p[2]+(.34 if crouch else .52)],view_pitch=-.18,view_yaw=yaw,threat=0,human=-1,
+                    boxes=boxes,manual=bool(cmd),crouch=bool(crouch))
+                s["track"].append(f)
+                s["events"][act]+=1
+                if act=="abort":
+                    s["result"]="aborted"
+                    continue
+                if act=="advance":
+                    s["index"]+=1
+                    if s["index"]==len(s["path"])-1:
+                        s["result"]="arrived"
+                        continue
+                if t==ticks-1: continue
+                moves[i]=integrate(world,p,v,s["ground"],stick,jump,crouch,s["phys"],boxes,accel)
+            # Resolve against a common snapshot, never the previous slot's new state.
+            blocked=set()
+            for i,s in enumerate(agents):
+                for j in range(i):
+                    a=moves[i][0] if i in moves else s["p"]
+                    b=moves[j][0] if j in moves else agents[j]["p"]
+                    if abs(a[2]-b[2])<.65 and math.dist(a[:2],b[:2])<2*RADIUS:
+                        blocked.update((i,j))
+            for i,(p,v,ground,hit,slope) in moves.items():
+                s=agents[i]
+                if i in blocked:
+                    p[:2]=s["p"][:2]
+                    v[:2]=[0,0]
+                    s["events"]["peer"]+=1
+                if hit: s["events"]["obstacle"]+=1
+                if slope: s["events"]["approximate_floor"]+=1
+                s["track"][-1]["collision"]="peer" if i in blocked else "box" if hit else ""
+                s.update(p=p,v=v,ground=ground)
+            if all(s["result"] for s in agents): break
+        proc.stdin.close()
+        if proc.wait(timeout=5): raise RuntimeError("Controller exited with an error")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stdin.close()
+    results=[dict(outcome=s["result"] or "timeout",ticks=len(s["track"]),events=s["events"],
+                  approximate=bool(s["events"]["approximate_floor"]),route=s["path"]) for s in agents]
+    return dict(simulation=True,graph=g["graph"],surface=surface,config=config,results=results,
+                event=dict(map=g["map"],tick=0,slot=0,tags=["Movement scenario"]),
+                nodes={str(i):g["nodes"][i] for s in agents for i in s["path"]},
+                tracks={str(i):s["track"] for i,s in enumerate(agents)},floors=world.rects,
+                metrics={},intents=["Navigate"])
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--map",type=Path,required=True)
+    parser.add_argument("--out",type=Path,required=True)
+    parser.add_argument("--cc",default="clang++")
+    source=parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--scenario",type=Path)
+    source.add_argument("--incident",type=Path)
+    source.add_argument("--route",type=int,nargs="+")
+    parser.add_argument("--slot",type=int,default=0)
+    parser.add_argument("--tick",type=int)
+    parser.add_argument("--repeat",action="store_true",help="Check deterministic replay in a new controller")
+    parser.add_argument("--expect",nargs="+",choices=["arrived","timeout","aborted"],
+                        help="Assert outcomes in slot order after saving the trace")
+    args=parser.parse_args()
+    g=graph_data(args.map)
+    if args.incident: config=fork(args.incident,args.slot,args.tick)
+    elif args.route: config=dict(agents=[dict(route=args.route)])
+    else: config=json.loads(args.scenario.read_text(encoding="utf8"))
+    config.setdefault("graph",g["graph"])
+    config.setdefault("surface",hashlib.sha256(g["surface"]).hexdigest())
+    with tempfile.TemporaryDirectory() as tmp:
+        exe=compile_lab(Path(tmp),args.cc)
+        report=simulate(exe,g,config)
+        if args.repeat:
+            # Keep just the hash across runs, including every position and decision.
+            def digest(run):
+                h=hashlib.sha256()
+                for track in run["tracks"].values():
+                    for frame in track:
+                        h.update(json.dumps(frame,sort_keys=True,allow_nan=False).encode())
+                h.update(json.dumps(run["results"],sort_keys=True).encode())
+                return h.hexdigest()
+            expected=digest(report)
+            del report
+            report=simulate(exe,g,config)
+            if expected!=digest(report):
+                raise RuntimeError("Controller replay diverged")
+            print("Repeated trace verified",expected)
+    args.out.mkdir(parents=True,exist_ok=True)
+    (args.out/"scenario.json").write_text(json.dumps(config,indent=2),encoding="utf8")
+    blob=json.dumps(report,allow_nan=False).replace("<","\\u003c")
+    (args.out/"result.json").write_text(blob,encoding="utf8")
+    html=(HERE/"recorder.html").read_text(encoding="utf8")
+    (args.out/"run.html").write_text(html.replace("__DATA__",blob),encoding="utf8")
+    print(json.dumps(report["results"]))
+    if args.expect and args.expect!=[r["outcome"] for r in report["results"]]:
+        raise SystemExit("Unexpected scenario outcome")
+
+
+if __name__=="__main__": main()

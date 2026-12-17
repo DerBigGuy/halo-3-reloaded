@@ -198,7 +198,8 @@ static int approach_cases() {
     return 0;
 }
 
-static int flight_cases(const char *file,bool recorded,bool approach) {
+#include "scenario_fixture.h"
+static int flight_cases(const char *file,bool recorded,bool approach,bool scenario=false) {
     std::ifstream stream(file,std::ios::binary|std::ios::ate);
     auto size=stream.tellg();
     if (size<40 || size>SURF_MAX_BYTES) return 3;
@@ -206,6 +207,7 @@ static int flight_cases(const char *file,bool recorded,bool approach) {
     stream.seekg(0);
     if (!stream.read((char*)bytes.data(),size) ||
         !surf_file_read(bytes.data(),(unsigned)size,g_nav.count) || !g_surf.ready) return 3;
+    if (scenario) return scenario_steps();
     if (approach) return approach_cases();
     if (recorded) return recorded_cases();
     float gravity,jump,run,speed,side;

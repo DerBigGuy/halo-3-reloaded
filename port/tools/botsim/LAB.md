@@ -1,5 +1,40 @@
 # Offline route lab
 
+## Run a movement scenario
+
+Use Python 3 and clang++ from the repository root. The runner compiles one temporary controller at a time. It never launches the game. This example uses a local Blackout KOTH survey.
+
+```powershell
+$root = "$env:LOCALAPPDATA/halo3"
+$map = "$root/bot_maps/map520_e4_63ef051a.bin"
+$out = "$root/botsim-lab/example"
+python -B port/tools/botsim/scenario.py --map $map --route 117 207 --out $out --repeat
+python -B port/tools/botsim/scenario.py --map $map --scenario "$out/scenario.json" --out "$out/retest" --repeat
+```
+
+Open run.html to step through the controller trace, switch actors and compare the steering camera with the observer. The steering camera follows the movement target. It does not model gaze or contacts with enemies. result.json contains the frame data. Edit scenario.json for another run. The graph and floor hashes protect against accidentally changing the survey. Use --expect arrived aborted to assert those outcomes for slots 0 and 1. The trace is saved even if the assertion fails.
+
+To branch from a grounded on-foot capture, replace --route and its nodes with `--incident path/to/incident.json --slot 4 --tick 5540`. This starts a fresh approach on the recorded directed link. Horizontal velocity comes from the controller input where available, otherwise from the unit. Grounded starts settle onto the nearest available support within 0.45 world units, with zero vertical speed. The observer shows the original movement until the first capture gap or unit change. Differences after the fork include modelling error.
+
+Example for a teammate clearing a landing:
+
+```json
+{
+  "ticks": 150,
+  "agents": [
+    {"team": 1, "route": [117,207], "position": [-3.748,2.631,-8.028], "velocity": [-0.039,0.780,0]},
+    {"team": 1, "route": [207,13]}
+  ]
+}
+```
+
+* Specify 1–16 agents. Each takes an explicit linked route or a start and goal node for the production path search. Slot order follows the array. Equal explicit teams enable landing courtesy. Completed agents stay in place.
+* An agent's physics array gives gravity, jump speed, run speed and crouch height reduction in world units and seconds. Defaults are [4.17,3.08,2.25,0.22]. Set ground to false for an airborne start. The shared acceleration array sets ground and air acceleration, default [14,3].
+* Tick numbers start at zero. An agent's `"inputs":{"0":{"jump":true,"stick":[0,1]},"1":{"jump":false}}` forces the indicated inputs. Stick uses world X and Y in the unit disk. Omitted controls return to the controller. The maximum is 900 ticks at 30 Hz.
+* Add `"boxes":[{"bounds":[-5,3.35,-10,-3,3.65,-4],"start":0,"end":90,"velocity":[0,0,0]}]` at the top level for a barrier. Bounds are minimum XYZ followed by maximum XYZ. The optional end is exclusive. Moving boxes update each tick without carrying riders or pushing actors out of penetration.
+
+The runner uses production planning, crossing, landing, yield and airborne steering helpers. It advances simplified physics at 120 Hz. Surveyed floors are one-sided rectangles at midpoint heights. Stairs, ramps, actor collisions and air control are estimates. There is no engine collision mesh, automatic wall detection, combat, full decision loop, lift or vehicle simulation. A failed leg ends the scenario. Use the route lab to examine detours. An arrival means the controller accepted the modelled landing. Check live captures before treating that result as an in-game improvement.
+
 ## Follow-up after play_0049
 
 Run the repeated-failure cases first with this command. The match number counts MS headers from one. Cases with observed failures show the number of attempts and distinct player slots. The ordinary route and the new teammate's path can differ even when neither is physically reliable.

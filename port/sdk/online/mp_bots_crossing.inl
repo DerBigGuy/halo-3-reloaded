@@ -898,7 +898,10 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
                     tx.best_z = pos.z;
                 }
             } else {
-                tx.reset_ticks--;
+                // Landing courtesy suppresses the requested movement. A tick
+                // spent waiting cannot count as a step back for the run-up.
+                if (tx.yield_start_tick <= 0)
+                    tx.reset_ticks--;
                 if (tx.reset_ticks == 0 && already_committed) {
                     tx.progress_tick = now_tick;
                     tx.best_dist_2d = to_land;
