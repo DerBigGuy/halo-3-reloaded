@@ -3,10 +3,17 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from lab import compare, reachable, replay, same_crossing, physics, observed_flights, recurring_failures
+from lab import approach_count, compare, reachable, replay, same_crossing, physics, observed_flights, recurring_failures
 
 
 class LabTests(unittest.TestCase):
+    def test_one_way_hill(self):
+        incoming = {0:[1,2],1:[0],2:[1],3:[2]}
+        self.assertEqual(approach_count(incoming,3),4)
+        self.assertEqual(approach_count(incoming,3,(1,2)),2)
+        self.assertEqual(approach_count(incoming,3,(2,0)),4)
+        self.assertTrue(reachable({3:[]},3,3))
+
     def test_recurring_failures(self):
         graph=dict(links={403:[565]},specials=[(403,565,2)])
         row=dict(source=403,target=565,recorded="fail",kind=2,player=1)

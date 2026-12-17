@@ -48,6 +48,7 @@ def compile_lab(tmp, cc):
     if search.count(hook) != 1:
         raise ValueError("Update the path observer for the changed production planner")
     planner += search.replace(hook, "capture(parent,start_node,goal_node);\n    " + hook)
+    planner += section(src, "static int nav_closest_reachable(")
     (tmp / "planner.inc").write_text(planner, encoding="utf8")
     surface = (SDK/"mp_bots_surface.inl").read_text(encoding="utf8")
     floor = surface[surface.index("#define SURF_MAX_RECTS"):surface.index("static bool surf_index(void)")]
@@ -110,6 +111,8 @@ def search(exe, g, queries):
 
 
 def reachable(links, a, b, skip=None):
+    if a == b:
+        return a in links
     seen = {a}
     queue = deque([a])
     while queue:
@@ -193,6 +196,19 @@ def recurring_failures(samples,g):
             for (a,b),n in count.most_common() if n>=2}
 
 
+def approach_count(incoming, goal, skip=None):
+    """Count starting nodes with a directed route to goal, including goal."""
+    seen = {goal}
+    queue = deque([goal])
+    while queue:
+        v = queue.popleft()
+        for u in incoming.get(v, ()):
+            if u not in seen and (u,v) != skip:
+                seen.add(u)
+                queue.append(u)
+    return len(seen)
+
+
 def evaluate(exe,g,args,record,failures=None):
     links = g["links"]
     special = {s[:2]:s for s in reversed(g["specials"])}
@@ -261,6 +277,10 @@ def evaluate(exe,g,args,record,failures=None):
             if (u,v) in special:
                 queries.append((a,b,u,v,300,args.jump,args.gap,2))
         rows.append(row)
+    incoming = {}
+    for u, neighbours in usable.items():
+        for v in neighbours:
+            incoming.setdefault(v, []).append(u)
     alternatives = iter(search(exe,g,queries))
     for row in rows:
         if not row["path"]:
@@ -283,6 +303,10 @@ def evaluate(exe,g,args,record,failures=None):
             row["same_crossing"]=same_crossing(special,edge,shared)
         if "alternative" not in row and reachable(usable,row["start"],row["goal"],edge):
             row["status"] = "retained"
+        if row["status"] == "only route":
+            before = approach_count(incoming, row["goal"])
+            after = approach_count(incoming, row["goal"], edge)
+            row.update(reachable_before=before, reachable_after_cut=after, lost_starts=before-after)
         if "alternative" in row and same_crossing(special,edge,row["alternative"]):
             row["status"] = "similar crossing"
     return rows
@@ -453,7 +477,7 @@ def flight_checks(exe):
 
 def checks(tmp, cc):
     subprocess.run([sys.executable,"-B","-m","unittest","discover","-s",HERE,"-p","test_*.py"],check=True)
-    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability"):
+    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability","bot_connectivity"):
         exe = tmp / (case+".exe")
         subprocess.run([cc,"-std=c++17","-O0",HERE.parent/"tests"/(case+".cpp"),"-o",exe],check=True)
         if case=="bot_recorder":
@@ -592,6 +616,10 @@ def main():
                           if a["status"]!=b["status"])
         print("Changed route categories:",dict(changes))
     print(report["name"],len(rows),"cases",dict(scores))
+    worst = max(rows, key=lambda r:r.get("lost_starts",0), default={})
+    if worst.get("lost_starts"):
+        print("Largest sampled loss if closed", worst["edge"], "goal", worst["goal"],
+              "reachable from", worst["reachable_before"], "nodes down to", worst["reachable_after_cut"])
     print("Additional detours from grouping nearby crossings:",sum(r.get("group",0) for r in rows))
     shared=[r for r in rows if "teammate" in r]
     print("Distinct teammate detours after two failed attempts",

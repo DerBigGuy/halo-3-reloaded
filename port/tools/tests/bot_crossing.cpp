@@ -150,6 +150,20 @@ int main()
     }
     motion_tx_validate(3,78,5031,false,1.0f,1.0f,climb_take,true,m_fail,&aborted,&landed,&phys);
     assert(aborted && !landed && m_fail.delays==1);
+    // Two-unit uphill gap. Slow and reversing launches in the captured
+    // approach need a run-up even though the gap is not longer than two.
+    {
+        real_point3d take={0,0,60}, land={0,2,60.30f};
+        motion_tx_clear(7);
+        motion_tx_done_clear(7);
+        motion_tx_track(7,82,5500,1,1,403,565,_motion_tx_gap,take,land,false,{0,-.31f,60},true,&phys);
+        motion_tx_plan_exec(7,5501,_motion_tx_gap,take,land,{0,-.31f,60},0,-.02f,true,0,0,phys,&ex);
+        assert(ex.backing_up && !ex.want_jump);
+        motion_tx_plan_exec(7,5505,_motion_tx_gap,take,land,{0,-.40f,60},0,-.65f,true,0,0,phys,&ex);
+        assert(!ex.backing_up && !ex.want_jump && ex.aim_target.y>0);
+        motion_tx_plan_exec(7,5511,_motion_tx_gap,take,land,{0,-.22f,60},0,2.01f,true,0,0,phys,&ex);
+        assert(ex.want_jump && !ex.backing_up);
+    }
     // Grounded no-progress stall aborts before the full flight deadline; entry stall is also bounded.
     s_bot_motion m_stall={};
     motion_tx_clear(4);
@@ -190,5 +204,63 @@ int main()
     assert(!ex.backing_up);
     motion_tx_plan_exec(6,8010,_motion_tx_gap,gap_take,gap_land,{-0.10f,0.0f,60.00f},2.0f,0.0f,true,0,0,phys,&ex);
     assert(!ex.backing_up && ex.want_jump && ex.align_tol<0.45f);
+    // Approaching a drop/hop from another elevation (ramp/stairs) or jumping far from takeoff
+    // must never prematurely commit or steal takeoff_zone from surface pathfinding.
+    real_point3d drop_take={0.0f,0.0f,60.00f}, drop_land={0.70f,0.0f,58.00f};
+    motion_tx_clear(7);
+    motion_tx_done_clear(7);
+    motion_stall_reset(7,82);
+    motion_tx_track(7,82,9000,1.0f,1.0f,403,565,_motion_tx_drop,drop_take,drop_land,false,{-3.0f,0.0f,59.20f},true,&phys);
+    motion_tx_plan_exec(7,9001,_motion_tx_drop,drop_take,drop_land,{-3.0f,0.0f,59.20f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.committed && !ex.in_takeoff_zone && !ex.want_jump && fabsf(ex.aim_target.x-drop_take.x)<0.01f);
+    motion_tx_plan_exec(7,9002,_motion_tx_drop,drop_take,drop_land,{-3.0f,0.0f,60.35f},0.0f,0.0f,false,0,0,phys,&ex);
+    assert(!ex.committed && !ex.in_takeoff_zone);
+    // Sideways drop approach (along > 0.05 but large lateral) must stay uncommitted and aim at takeoff.
+    motion_tx_plan_exec(7,9003,_motion_tx_drop,drop_take,drop_land,{0.20f,2.50f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.committed && !ex.in_takeoff_zone && fabsf(ex.aim_target.x-drop_take.x)<0.01f);
+    // Shallow drop already down at landing height aims at land (not pushed outside confirmation radius).
+    real_point3d sdrop_land={0.70f,0.0f,59.55f};
+    motion_tx_plan_exec(7,9004,_motion_tx_drop,drop_take,sdrop_land,{0.70f,0.0f,59.55f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(fabsf(ex.aim_target.x-sdrop_land.x)<0.01f);
+    // Drop stalled on upper lip (knee-high curb not checked by waist-only survey) gets one bounded hop.
+    motion_tx_clear(8);
+    motion_tx_done_clear(8);
+    motion_stall_reset(8,83);
+    motion_tx_track(8,83,9100,1.0f,1.0f,403,565,_motion_tx_drop,drop_take,drop_land,true,{0.10f,0.0f,60.00f},true,&phys);
+    motion_tx_plan_exec(8,9104,_motion_tx_drop,drop_take,drop_land,{0.10f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(ex.committed && !ex.want_jump);
+    motion_tx_plan_exec(8,9108,_motion_tx_drop,drop_take,drop_land,{0.10f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(ex.committed && ex.want_jump);
+    motion_tx_note_jump(8,83,9108,{0.10f,0.0f,60.00f},&phys);
+    assert(motion_tx_get(8)->max_commit_ticks >= 8 + motion_tx_flight_ticks(_motion_tx_hop,drop_take,drop_land,phys));
+    assert(motion_tx_get(8)->max_commit_ticks <= 85);
+    motion_tx_plan_exec(8,9118,_motion_tx_drop,drop_take,drop_land,{0.10f,0.0f,60.00f},0.0f,0.0f,true,9108,9135,phys,&ex);
+    assert(!ex.want_jump);
+    // Hop missed attempt #1 on the takeoff side must not stay trapped in mid_leap while grounded,
+    // must trigger bounded backoff, re-anchor progress on backoff finish, and retry promptly.
+    real_point3d hop_take={0.0f,0.0f,60.00f}, hop_land={0.70f,0.0f,60.00f};
+    motion_tx_clear(9);
+    motion_tx_done_clear(9);
+    motion_stall_reset(9,84);
+    motion_tx_plan_exec(9,9200,_motion_tx_hop,hop_take,hop_land,hop_take,0.0f,0.0f,true,9190,9230,phys,&ex);
+    assert(!ex.committed && ex.want_jump);
+    motion_tx_plan_exec(9,9200,_motion_tx_hop,hop_take,hop_land,{-2.5f,0.0f,59.25f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.committed && !ex.in_takeoff_zone && !ex.want_jump);
+    motion_tx_track(9,84,9200,1.0f,1.0f,403,565,_motion_tx_hop,hop_take,hop_land,false,hop_take,true,&phys);
+    motion_tx_note_jump(9,84,9200,hop_take,&phys);
+    s_bot_motion m_hop={};
+    motion_tx_validate(9,84,9204,false,1.0f,1.0f,{0.20f,0.0f,60.35f},false,m_hop,&aborted,&landed,&phys);
+    assert(!aborted && !landed);
+    motion_tx_track(9,84,9204,1.0f,1.0f,403,565,_motion_tx_hop,hop_take,hop_land,true,{0.20f,0.0f,60.35f},false,&phys);
+    motion_tx_plan_exec(9,9214,_motion_tx_hop,hop_take,hop_land,{0.35f,0.0f,60.00f},0.0f,0.0f,true,9200,9230,phys,&ex);
+    assert(ex.backing_up && !ex.want_jump);
+    motion_tx_track(9,84,9214,1.0f,1.0f,403,565,_motion_tx_hop,hop_take,hop_land,true,{0.35f,0.0f,60.00f},true,&phys);
+    motion_tx_plan_exec(9,9231,_motion_tx_hop,hop_take,hop_land,{0.0f,0.0f,60.00f},0.0f,0.0f,true,9200,9235,phys,&ex);
+    assert(!ex.backing_up && ex.want_jump);
+    motion_tx_validate(9,84,9232,false,1.0f,1.0f,{0.0f,0.0f,60.00f},true,m_hop,&aborted,&landed,&phys);
+    assert(!aborted && !landed && !m_hop.delays);
+    // Overshooting past a climb landing on the lower deck realigns toward takeoff instead of jumping away.
+    motion_tx_plan_exec(9,9240,_motion_tx_climb,climb_take,climb_land,{1.10f,0.0f,60.00f},0.0f,0.0f,true,0,0,phys,&ex);
+    assert(!ex.want_jump && ex.aim_target.x<climb_take.x);
     puts("Crossing and stall checks passed");
 }

@@ -33,7 +33,10 @@ void bot_train_use_rebuild() { assert(false); }
 int place_of_node(int) { return -1; }
 float motion_recent_visit(int,int,long) { return 0; }
 bool bot_node_unreachable(const s_bot_brain*,int,long) { return false; }
-float bot_portal_edge_cost(int,int,float cost) { return cost; }
+static int banned_to = -1;
+float bot_portal_edge_cost(int,int to,float cost) { return to==banned_to ? 1e6f : cost; }
+struct c_area {};
+bool obj_in_area(const c_area *,const real_point3d &) { return false; }
 std::vector<int> path;
 void capture(const short *parent,int start,int goal) {
     for (int i=goal;i!=start;i=parent[i]) {
@@ -50,6 +53,33 @@ static void leg_result(int slot,int from,int to,long now,bool landed) {
 #include "flight_fixture.h"
 
 int main(int argc, char **argv) {
+    // The closest floor is only accessible through a special link.
+    g_nav.count=2;
+    g_nav.nodes[0].neighbor_count=1;
+    g_nav.nodes[0].neighbors[0]=1;
+    g_nav.nodes[1].pos={2,0,1};
+    g_nav_special_count=1;
+    auto &link=g_nav_special[0];
+    link.to=1; link.kind=_nav_special_climb; link.land=g_nav.nodes[1].pos;
+    s_route_prefs limits={};
+    limits.jump_reach=.5f;
+    float gap;
+    auto nearest=[&](){return nav_closest_reachable(0,g_nav.nodes[1].pos,nullptr,&gap,&limits);};
+    assert(nearest()==0 && gap>2);
+    limits.jump_reach=1;
+    assert(nearest()==1 && gap==0);
+    link.kind=_nav_special_gap;
+    limits.gap_reach=1;
+    assert(nearest()==0);
+    limits.gap_reach=2;
+    assert(nearest()==1);
+    banned_to=1;
+    assert(nearest()==0);
+    banned_to=-1;
+    g_special_indexed=-1;
+    link={};
+    g_nav.nodes[0]={};
+    g_nav.nodes[1]={};
     if (scanf("%d%d",&g_nav.count,&g_nav_special_count)!=2 || g_nav.count<2 ||
         g_nav.count>4096 || g_nav_special_count<0 || g_nav_special_count>3000) return 2;
     for (int i=0;i<g_nav.count;i++) {

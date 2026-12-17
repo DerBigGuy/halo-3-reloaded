@@ -23,14 +23,10 @@ import os
 import struct
 import sys
 
-MAP_NAMES = {
-    30: "Last Resort", 300: "Construct", 310: "High Ground", 320: "Guardian",
-    330: "Isolation", 340: "Valhalla", 350: "Epitaph", 360: "Snowbound",
-    380: "The Pit", 390: "Narrows", 400: "Sandtrap", 410: "Standoff",
-    440: "Rat's Nest", 470: "Ghost Town", 480: "Foundry", 490: "Assembly",
-    500: "Orbital", 520: "Blackout", 580: "Avalanche", 590: "Sandbox",
-    600: "Cold Storage", 720: "Heretic", 730: "Citadel", 740: "Longshore",
-}
+if __package__:
+    from .mapinfo import MAPS as MAP_NAMES
+else:
+    from mapinfo import MAPS as MAP_NAMES
 
 ENGINE_NAMES = {
     1: "CTF", 2: "Slayer", 3: "Oddball", 4: "KOTH", 5: "Forge",
@@ -114,7 +110,8 @@ def cluster_spots(spot_list, radius=2.2):
         hit = None
         for c in clusters:
             dx, dy, dz = c["x"] - x, c["y"] - y, c["z"] - z
-            if dx * dx + dy * dy + dz * dz <= r2:
+            # Nearby decks often overlap in XY. Keep separate floor evidence.
+            if abs(dz) <= 0.6 and dx * dx + dy * dy + dz * dz <= r2:
                 hit = c
                 break
         if hit is None:
@@ -254,6 +251,8 @@ def summarize(records, rec_metas, min_skill=0, min_players=1):
                         slot["jumped"] = True
                     slot["players"].add(ph)
 
+            if r.get("authority") is False:
+                continue
             hs = r.get("hotspots") or {}
             for x, y, z, cnt in hs.get("falls") or []:
                 falls_raw.append((float(x), float(y), float(z), int(cnt), ph))

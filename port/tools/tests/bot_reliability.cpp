@@ -22,7 +22,20 @@ static edge *nav_special_find(int a,int b) {
     return nullptr;
 }
 #include "../../sdk/online/mp_bots_reliability.inl"
+#include "../../sdk/online/mp_bots_portals.inl"
 int main() {
+    s_portal_history doors{};
+    assert(!doors.any(100));
+    doors.note(1,2,100);
+    doors.note(1,2,101);
+    doors.note(1,3,125);
+    assert(doors.cost(1,2,125)>0 && doors.cost(1,2,125)<4.5f);
+    assert(!doors.cost(2,1,125) && !doors.cost(4,2,125));
+    doors.note(1,2,150);
+    assert(doors.cost(1,2,150)>4.5f && doors.cost(1,3,150)>0);
+    for (int i=4;i<=6;i++) doors.note(1,(short)i,150+i);
+    assert(!doors.cost(1,3,156) && doors.cost(1,2,156)>0);
+    assert(!doors.any(99) && !doors.any(336));
     auto cost=[](int side,int n,long t){return leg_cost(side,&g_nav_special[n],t);};
     leg_observe(0,1,403,565,100,false);
     float first=cost(0,0,100);

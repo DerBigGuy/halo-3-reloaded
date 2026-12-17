@@ -633,7 +633,7 @@ static bool motion_tx_validate(int slot, long unit_index, long now_tick, bool in
     bool hard_timeout = (committed && now_tick - tx.commit_tick > max_commit);
     bool grounded_stall = (committed && phys_kind && on_ground && tx.reset_ticks == 0 &&
         now_tick - tx.progress_tick > 26);
-    bool retry_exhausted = (committed && (tx.kind == _motion_tx_hop || tx.kind == _motion_tx_climb) &&
+    bool retry_exhausted = (committed && (tx.kind == _motion_tx_hop || tx.kind == _motion_tx_climb || tx.kind == _motion_tx_gap) &&
         on_ground && tx.attempts >= 2 && tx.ever_airborne && tx.airborne_tick > 0 &&
         now_tick - tx.airborne_tick >= 8);
     bool timed_out = hard_timeout || grounded_stall || retry_exhausted;
@@ -736,7 +736,13 @@ static inline void motion_tx_note_jump(int slot, long unit_index, long now_tick,
     }
     if (tx.attempts < 250)
         tx.attempts++;
-    if (tx.attempts == 2 && (tx.kind == _motion_tx_hop || tx.kind == _motion_tx_climb)) {
+    if (tx.attempts == 1 && tx.kind == _motion_tx_drop) {
+        // A curb hop has a rising arc too. Keep the original drop cap.
+        long needed = now_tick - tx.commit_tick + motion_tx_flight_ticks(_motion_tx_hop, pos, tx.land, p) + 8;
+        if (needed > 85) needed = 85;
+        if (needed > tx.max_commit_ticks) tx.max_commit_ticks = needed;
+    }
+    if (tx.attempts == 2 && (tx.kind == _motion_tx_hop || tx.kind == _motion_tx_climb || tx.kind == _motion_tx_gap)) {
         long fl = motion_tx_flight_ticks(tx.kind, tx.takeoff, tx.land, p);
         long needed = (now_tick - tx.commit_tick) + fl + 8;
         long cap = fl * 2 + 28;
@@ -812,10 +818,24 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
     float vel_along = vel_x * ux + vel_y * uy;
     bool on_takeoff_level = fabsf(pos.z - takeoff.z) < 0.60f;
     bool still_below = (dz > 0.28f) && (pos.z < land.z - 0.28f);
-    bool mid_leap = (now_tick < leap_until_tick) &&
-        (!on_ground || (now_tick - leap_tick <= 3) || (!still_below && kind != _motion_tx_drop));
+    bool near_crossing = (to_take < 1.35f || to_land < 1.35f ||
+        (along >= -0.65f && along <= span + 0.75f && lateral <= 0.85f));
+    // Only stay in mid-launch while grounded during the 3-tick liftoff lag immediately after
+    // this crossing's jump. Never keep grounded hops/gaps locked in mid-leap for the whole
+    // leap_until_tick window, and never let a stale leap_until_tick commit a fresh crossing.
+    bool launching = already_committed && now_tick < leap_until_tick &&
+        leap_tick > 0 && now_tick >= leap_tick && now_tick - leap_tick <= 3;
+    // Already on the landing elevation (or past the obstacle on the landing side of a flat
+    // hop/gap): finish smoothly onto `land` without committing from an unrelated ramp/deck.
+    bool on_landing_level = !on_takeoff_level && fabsf(pos.z - land.z) < 0.65f &&
+        (already_committed ? (to_land < 2.5f) : (to_land < 1.35f && to_land + 0.25f < to_take));
+    bool past_on_landing_side = already_committed && on_ground &&
+        (kind == _motion_tx_hop || kind == _motion_tx_gap) &&
+        fabsf(pos.z - land.z) < 0.55f && along > span * 0.65f &&
+        to_land + 0.15f < to_take && to_land < 1.6f;
 
-    if (!on_ground || mid_leap || (!on_takeoff_level && !still_below)) {
+    if ((!on_ground && (already_committed || near_crossing)) ||
+        launching || on_landing_level || past_on_landing_side) {
         out->aim_target = land;
         if ((kind == _motion_tx_climb || kind == _motion_tx_hop) &&
             pos.z < land.z - 0.10f && to_land < 0.55f) {
@@ -827,17 +847,41 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
         return;
     }
 
+    // Still on another elevation (e.g. approaching takeoff via a ramp or stairs): navigate to
+    // takeoff via normal surface pathfinding without prematurely committing.
+    if (!on_takeoff_level) {
+        out->aim_target = takeoff;
+        out->in_takeoff_zone = false;
+        out->committed = already_committed;
+        return;
+    }
+
     if (kind == _motion_tx_drop) {
-        bool aligned = (lateral <= 0.55f && along >= -0.85f) || to_take <= 0.95f;
+        bool above_land = (pos.z > land.z + 0.35f);
+        bool near_corridor = (lateral <= 0.60f && along >= -0.85f && along <= span + 0.75f);
+        bool aligned = near_corridor || to_take <= 0.85f;
         if (aligned) {
-            out->aim_target.x = land.x + ux * 0.90f;
-            out->aim_target.y = land.y + uy * 0.90f;
-            out->aim_target.z = land.z;
+            if (above_land) {
+                out->aim_target.x = land.x + ux * 0.65f;
+                out->aim_target.y = land.y + uy * 0.65f;
+                out->aim_target.z = land.z;
+            } else {
+                out->aim_target = land;
+            }
         } else {
             out->aim_target = takeoff;
         }
-        out->in_takeoff_zone = (to_take < 1.35f || along > -0.45f);
-        out->committed = already_committed || along > 0.05f || to_take < 0.65f;
+        out->in_takeoff_zone = (to_take < 1.25f ||
+            (lateral <= 0.60f && along >= -0.45f && along <= span + 0.75f));
+        out->committed = already_committed || (aligned && (along > 0.05f || to_take < 0.50f));
+        // Surveyed drops only verify waist clearance (z+0.5), so a knee-high curb or lip at the
+        // edge can block walking off once obstacle vaulting is suppressed. Allow one bounded hop.
+        if (tx_same && already_committed && above_land && aligned && tx.attempts == 0 &&
+            tx.progress_tick > 0 && now_tick - tx.progress_tick >= 8 &&
+            vel_along < phys.run_speed * 0.25f) {
+            out->want_jump = true;
+            out->align_tol = 0.65f;
+        }
         return;
     }
 
@@ -848,8 +892,18 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
         if (tx_same && tx.reset_ticks > 0) {
             if (along <= -0.35f && lateral <= 0.35f) {
                 tx.reset_ticks = 0;
+                if (already_committed) {
+                    tx.progress_tick = now_tick;
+                    tx.best_dist_2d = to_land;
+                    tx.best_z = pos.z;
+                }
             } else {
                 tx.reset_ticks--;
+                if (tx.reset_ticks == 0 && already_committed) {
+                    tx.progress_tick = now_tick;
+                    tx.best_dist_2d = to_land;
+                    tx.best_z = pos.z;
+                }
                 out->aim_target = runup_floor ? runup_pt : takeoff;
                 out->backing_up = true;
                 out->in_takeoff_zone = true;
@@ -872,9 +926,16 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
             out->committed = already_committed;
             return;
         }
-        if (span > 2.0f && vel_along < phys.run_speed * 0.30f && along > -0.25f &&
-            runup_floor && tx_same && !tx.backoff_used && tx.attempts == 0 &&
-            now_tick - tx.start_tick < 25) {
+        // A short uphill gap can still need a running start. Compare projected
+        // forward travel with the remaining distance, allowing some air control.
+        // Check the entire jump window, including the first frame at the lip.
+        float min_launch = motion_tx_clampf((span - along) * 0.75f * 30.0f / (float)flight,
+            0.0f, phys.run_speed * 0.80f);
+        bool gap_need_runup = (vel_along < min_launch && along >= -0.45f && along < 0.15f &&
+            runup_floor && tx_same && !tx.backoff_used &&
+            ((tx.attempts == 0 && now_tick - tx.start_tick < 25) ||
+             (tx.attempts == 1 && tx.ever_airborne && now_tick - leap_tick >= 12)));
+        if (gap_need_runup) {
             tx.reset_ticks = 8;
             tx.backoff_used = true;
             out->aim_target = runup_pt;
@@ -886,8 +947,11 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
         out->aim_target = land;
         out->in_takeoff_zone = true;
         out->align_tol = 0.38f;
-        out->want_jump = (along >= -0.35f || to_take <= 0.48f);
-        out->committed = already_committed || along > 0.15f;
+        // During the turn out of a backoff the stick points forward before
+        // velocity does. Use the runway instead of jumping backwards.
+        bool accelerating = tx_same && tx.backoff_used && along < -0.12f && vel_along < min_launch;
+        out->want_jump = !accelerating && (!tx_same || tx.attempts < 2) && (along >= -0.35f || to_take <= 0.48f);
+        out->committed = already_committed;
         return;
     }
 
@@ -900,7 +964,8 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
     bool runup_floor = !g_surf.ready || surf_find_support(runup_pt, 0.24f, 0.45f, 0.65f) >= 0;
 
     if (tx_same && tx.ever_airborne && tx.attempts == 1 && !tx.backoff_used &&
-        still_below && now_tick - leap_tick >= 12 && tx.reset_ticks == 0 &&
+        (still_below || (kind == _motion_tx_hop && !past_on_landing_side)) &&
+        now_tick - leap_tick >= 12 && tx.reset_ticks == 0 &&
         (along > span - 0.25f || to_land < 0.45f || lateral > 0.35f)) {
         tx.reset_ticks = 7;
         tx.backoff_used = true;
@@ -908,8 +973,18 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
     if (tx_same && tx.reset_ticks > 0) {
         if (along <= 0.05f && lateral <= 0.35f) {
             tx.reset_ticks = 0;
+            if (already_committed) {
+                tx.progress_tick = now_tick;
+                tx.best_dist_2d = to_land;
+                tx.best_z = pos.z;
+            }
         } else {
             tx.reset_ticks--;
+            if (tx.reset_ticks == 0 && already_committed) {
+                tx.progress_tick = now_tick;
+                tx.best_dist_2d = to_land;
+                tx.best_z = pos.z;
+            }
             out->aim_target = runup_floor ? runup_pt : takeoff;
             out->backing_up = true;
             out->in_takeoff_zone = true;
@@ -918,10 +993,10 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
         }
     }
 
-    if (along < -max_back || lateral > max_lat) {
-        if (lateral > max_lat && along > -0.35f && runup_floor)
+    if (along < -max_back || lateral > max_lat || along > span + 0.20f) {
+        if ((lateral > max_lat && along > -0.35f && runup_floor) || (along > span + 0.20f && runup_floor))
             out->aim_target = runup_pt;
-        else if (lateral <= 0.35f && along >= -max_back - 0.30f)
+        else if (lateral <= 0.35f && along >= -max_back - 0.30f && along <= span + 0.20f)
             out->aim_target = land;
         else
             out->aim_target = takeoff;
@@ -932,8 +1007,8 @@ static inline void motion_tx_plan_exec(int slot, long now_tick, unsigned char ki
 
     out->aim_target = land;
     if (to_land < 0.55f) {
-        out->aim_target.x += ux * 0.25f;
-        out->aim_target.y += uy * 0.25f;
+        out->aim_target.x += ux * 0.35f;
+        out->aim_target.y += uy * 0.35f;
     }
     out->in_takeoff_zone = true;
     out->want_jump = true;

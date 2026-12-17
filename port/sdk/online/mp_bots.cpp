@@ -1250,12 +1250,14 @@ struct s_travel_response {
     long lane_check, escort_check, wait_until, next_wait;
 };
 
+#include "mp_bots_portals.inl"
 struct s_bot_motion {
     s_travel_response response;
     struct s_delay {
         short from, to;
         long until;
-    } delay[4], crossing;
+    } delay[4];
+    s_portal_history crossing;
     s_motion_progress foot, drive;
     real_point3d foothold, previous;
     bool have_foothold, have_previous;
@@ -2123,6 +2125,8 @@ static void nav_remove_edge(int a, int b)
 static void nav_tmp_cut(int a, int b, long object, long now_tick, long hold); // (mp_bots_terrain.inl)
 static long g_strike_tick; // (the game tick, for the links closed for a while below)
 
+#include "mp_bots_connectivity.inl"
+
 // A bot got stuck walking the link a -> b. The first time may be bad luck (another player in the way). The second
 // time the link is taken out of the graph, so routes stop using a way that does not work in practice.
 // On a map made by the survey (or shipped with the game) every link was tested against the level with the player's
@@ -2147,6 +2151,10 @@ static bool nav_strike_edge(int a, int b)
                 // Never the last ways off a spot: closing those strands every bot standing there (on a ledge with
                 // one way down, they all stood still until it opened again).
                 if (g_nav.nodes[a].neighbor_count < 3)
+                    return false;
+                // Nor the only way to what is beyond it, however many other ways lead off here: closing a jump up to a
+                // deck took the hill on it away from every bot at once. The bot's own delay on the leg still counts.
+                if (!nav_has_way_round(a, b))
                     return false;
                 nav_tmp_cut(a, b, NONE, g_strike_tick, 240);
                 return true;
@@ -4392,6 +4400,20 @@ static float route_taste(unsigned long seed, const real_point3d &p)
     return (float)(h & 0xFFFFul) / 65535.0f;
 }
 
+// Both the main search and the nearest-reachable fallback must agree on which
+// deck a bot can reach with its current movement traits.
+static bool route_can_cross(const s_nav_special *cross, const s_route_prefs *prefs)
+{
+    if (!cross || !prefs || prefs->jump_reach <= 0.0f)
+        return true;
+    float climb = cross->land.z - cross->takeoff.z;
+    if (cross->kind == _nav_special_climb || cross->kind == _nav_special_hop)
+        return climb <= prefs->jump_reach + 0.15f;
+    if (cross->kind == _nav_special_gap && climb >= -0.25f)
+        return vec_dist_2d(cross->takeoff, cross->land) <= prefs->gap_reach + 0.35f;
+    return true;
+}
+
 // The shortest way along the graph from start_node to goal_node (by distance, a climb counting a little extra,
 // raised ground counting as nearer by up to height_pref, and the way bent by `prefs`, see above): returns the first
 // waypoint to walk to, or -1 when the goal cannot be reached from here.
@@ -4531,15 +4553,8 @@ static int nav_next_step(int start_node, int goal_node, float height_pref = 0.0f
             if (g_nav.nodes[nb].kind == 5)
                 continue;
             const auto *cross = nav_special_find(cur, nb);
-            if (cross && prefs && prefs->jump_reach > 0.0f) {
-                float climb = cross->land.z - cross->takeoff.z;
-                if ((cross->kind == _nav_special_climb || cross->kind == _nav_special_hop) &&
-                    climb > prefs->jump_reach + 0.15f)
-                    continue;
-                if (cross->kind == _nav_special_gap &&
-                    vec_dist_2d(cross->takeoff, cross->land) > prefs->gap_reach + 0.35f && climb >= -0.25f)
-                    continue;
-            }
+            if (!route_can_cross(cross, prefs))
+                continue;
             float rise = g_nav.nodes[nb].pos.z - wp.pos.z;
             float leg = vec_dist(wp.pos, g_nav.nodes[nb].pos) + (rise > 0.3f ? rise * 0.8f : 0.0f);
             // Prefer a walk-in approach to a deck over scrambling up its side.
@@ -4622,7 +4637,8 @@ static bool obj_in_area(const c_area *area, const real_point3d &feet);
 // Of everywhere the map leads to from start_node, the waypoint nearest a point (a climb or a drop counting double):
 // where to go for something there is no way to along the map (on a deck the map has no way up to, behind a fence).
 // -1 when start_node leads nowhere. *gap: how far that waypoint is from the point.
-static int nav_closest_reachable(int start_node, const real_point3d &target, const c_area *area, float *gap)
+static int nav_closest_reachable(int start_node, const real_point3d &target, const c_area *area, float *gap,
+    const s_route_prefs *prefs)
 {
     *gap = 1e30f;
     if (start_node < 0 || start_node >= g_nav.count)
@@ -4650,6 +4666,9 @@ static int nav_closest_reachable(int start_node, const real_point3d &target, con
         for (int k = 0; k < wp.neighbor_count; k++) {
             int nb = wp.neighbors[k];
             if (nb >= 0 && nb < g_nav.count && !seen[nb] && g_nav.nodes[nb].kind != 5) {
+                const auto *cross = nav_special_find(cur, nb);
+                if (!route_can_cross(cross, prefs) || (cross && bot_portal_edge_cost(cur, nb, 0.0f) >= 1e6f))
+                    continue;
                 seen[nb] = 1;
                 queue[tail++] = (short)nb;
             }
@@ -11087,7 +11106,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 brain.route_state = (first >= 0) ? 1 : 3;
                 if (first < 0) {
                     float gap = 0.0f;
-                    int alt = nav_closest_reachable(my_wp, nav_target, area, &gap);
+                    int alt = nav_closest_reachable(my_wp, nav_target, area, &gap, bend ? &prefs : 0);
                     bool alt_in_area = alt >= 0 && area && obj_in_area(area, g_nav.nodes[alt].pos);
                     // Already on the last patch: close the remaining distance, even when the
                     // waypoint itself lies just outside a small volume.
@@ -11281,6 +11300,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                             atx->kind, atx->takeoff, atx->land, my_pos, false);
                     }
                     motion_tx_clear(bot_slot);
+                    brain.leap_until_tick = 0;
                 } else if (vec_dist_2d(my_pos, cp) >= reach || fabsf(cp.z - my_pos.z) >= 1.0f) {
                     break;
                 }
@@ -11318,6 +11338,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                                 crossing.to_node, crossing.kind, crossing.takeoff, crossing.land, my_pos, false);
                         }
                         motion_tx_clear(bot_slot);
+                        brain.leap_until_tick = 0;
                     }
                     if (k < brain.route_len - 1) {
                         brain.route_from_node = brain.route_nodes[k];
@@ -11456,6 +11477,13 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                     has_tx_exec = true;
                     nav_target = tx_exec.aim_target;
                     brain.leap_go = tx_exec.want_jump;
+                    if (brain.leap_go && sp->kind == _nav_special_drop) {
+                        // A safe walk-off can become lethal with a jump's extra height.
+                        float rise = tx_phys.jump_velocity * tx_phys.jump_velocity /
+                            (2.0f * clampf(tx_phys.gravity, 0.5f, 30.0f));
+                        if (my_pos.z + rise - sp->land.z > g_phys.safe_fall)
+                            brain.leap_go = false;
+                    }
                     if (sp->kind == _nav_special_drop && on_ground && to_take < 1.2f && !tx_exec.backing_up)
                         brain.leap_until_tick = now_tick + 20;
                 }
@@ -11633,7 +11661,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 static short s_rects[64];
                 int pc = 0, rc = 0;
                 float len = 0.0f;
-                const auto *avoid = brain.motion.crossing.until > now_tick ? &brain.motion.crossing : nullptr;
+                const auto *avoid = brain.motion.crossing.any(now_tick) ? &brain.motion.crossing : nullptr;
                 bool ok = surf_line(my_pos, goal, max_len, s_pts, &pc, 8, s_rects, &rc, 64, &len, avoid,
                     &brain.motion, now_tick);
                 if (!ok && goal_idx > brain.route_idx && brain.route_step_node >= 0) {
@@ -12663,7 +12691,13 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Mid-air crouch-tuck is driven by the committed crossing timer so takeoff keeps full standing run speed.
     if (brain.leap_go && !in_vehicle && on_ground && !waiting_screen && !dodging && !sidestepping && !escaping &&
         now_tick - brain.leap_tick > 16) {
-        float to_land = atan2f(brain.leap_land.y - my_pos.y, brain.leap_land.x - my_pos.x);
+        const real_point3d &jump_aim = has_tx_exec ? tx_exec.aim_target : brain.leap_land;
+        float jdx = jump_aim.x - my_pos.x, jdy = jump_aim.y - my_pos.y;
+        if (jdx * jdx + jdy * jdy < 0.04f * 0.04f) {
+            jdx = brain.leap_land.x - brain.leap_takeoff.x;
+            jdy = brain.leap_land.y - brain.leap_takeoff.y;
+        }
+        float to_land = atan2f(jdy, jdx);
         float align_tol = has_tx_exec ? tx_exec.align_tol : 0.5f;
         // Going that way is what counts, not looking that way (the eyes may be on a corner or an enemy).
         bool going_there = (fabsf(move_fwd) > 0.3f || fabsf(move_left) > 0.3f) &&
@@ -12704,7 +12738,16 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     } else if (on_ground && brain.stuck_escape_ticks <= 0) {
         motion_footing(brain.motion, my_pos);
     }
-    bool walking_route = route_active && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
+    // A run-up can fill the 26-tick walking window just as we leave the lip.
+    // Let the bounded crossing deadline handle a wedge during flight. Do not
+    // spend a pre-jump recovery window steering sideways in mid-air.
+    const auto &active_move = *motion_tx_get(bot_slot);
+    const bool crossing_flight = motion_tx_committed(bot_slot, now_tick) &&
+        active_move.kind >= _motion_tx_hop && active_move.kind <= _motion_tx_gap &&
+        (!on_ground || (active_move.jump_tick > 0 && active_move.jump_tick == now_tick));
+    if (crossing_flight)
+        brain.stuck_travel_ticks = 0;
+    bool walking_route = route_active && !crossing_flight && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
         !dodging && brain.stuck_escape_ticks <= 0 && brain.leap_kind == 0 && now_tick >= brain.leap_until_tick;
     const bool entering = intent_kind == _intent_objective && task.kind == _bot_task_stand && !task_inside;
     bool pacing = motion_loop(brain.motion.foot, now_tick, walking_route &&
@@ -12712,7 +12755,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Independent detection for repeated false success / lack of displacement during active travel,
     // without depending on the ordinary stuck gate and without penalizing intentional holds or combat.
     {
-        const bool nav_travel_expected = route_active && !holding && !waiting_screen && !sidestepping &&
+        const bool nav_travel_expected = route_active && !crossing_flight && !holding && !waiting_screen && !sidestepping &&
             !dodging && !diverting && !in_vehicle && !on_portal_ride && !riding_lift &&
             !best_enemy_unit && !retreating && brain.mode != _bot_mode_hold &&
             now_tick - brain.last_damage_tick > 20 && brain.stuck_escape_ticks <= 0 &&
@@ -12777,7 +12820,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             }
         }
     }
-    if (trying_to_travel && !dodging && !waiting_screen && !on_portal_ride)
+    if (trying_to_travel && !crossing_flight && !dodging && !waiting_screen && !on_portal_ride)
         brain.stuck_travel_ticks++;
     if (bot_tele_on() || (g_bt.active && g_bt.authority))
         travel_observe(brain, now_tick, player_absolute_index, my_pos, intent_kind, on_ground, in_vehicle);
@@ -13448,20 +13491,33 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // its take-off and going toward where it lands: the edge ahead is the way, not the end of the map. Over a
         // gap only up to a step short of the edge, or as the jump is made (no jump, and the bot stops there).
         bool trust_leap = false;
+        const bool recent_leap = (brain.leap_tick > 0 && now_tick >= brain.leap_tick && now_tick - brain.leap_tick <= 4);
         if (on_ground && brain.leap_kind >= _nav_special_hop && brain.leap_kind <= _nav_special_gap &&
             brain.route_step_node >= 0)
         {
             float to_take = vec_dist_2d(my_pos, brain.leap_takeoff);
-            float to_land = atan2f(brain.leap_land.y - my_pos.y, brain.leap_land.x - my_pos.x);
+            const real_point3d &leap_aim = (has_tx_exec && !tx_exec.backing_up) ? tx_exec.aim_target : brain.leap_land;
+            float ldx = leap_aim.x - my_pos.x, ldy = leap_aim.y - my_pos.y;
+            if (ldx * ldx + ldy * ldy < 0.04f * 0.04f) {
+                ldx = brain.leap_land.x - brain.leap_takeoff.x;
+                ldy = brain.leap_land.y - brain.leap_takeoff.y;
+            }
+            float to_land = atan2f(ldy, ldx);
             trust_leap = to_take < 1.6f && fabsf(angle_diff(going, to_land)) < 0.6f &&
-                (brain.leap_kind != _nav_special_gap || to_take > 0.3f || brain.leap_tick == now_tick);
+                (brain.leap_kind != _nav_special_gap || to_take > 0.3f || recent_leap);
         }
         if (!trust_leap && on_ground && motion_tx_committed(bot_slot, now_tick)) {
             const s_motion_tx *atx = motion_tx_get(bot_slot);
             if (atx->kind >= _motion_tx_hop && atx->kind <= _motion_tx_gap) {
-                float to_land = atan2f(atx->land.y - my_pos.y, atx->land.x - my_pos.x);
+                const real_point3d &leap_aim = (has_tx_exec && !tx_exec.backing_up) ? tx_exec.aim_target : atx->land;
+                float ldx = leap_aim.x - my_pos.x, ldy = leap_aim.y - my_pos.y;
+                if (ldx * ldx + ldy * ldy < 0.04f * 0.04f) {
+                    ldx = atx->land.x - atx->takeoff.x;
+                    ldy = atx->land.y - atx->takeoff.y;
+                }
+                float to_land = atan2f(ldy, ldx);
                 if (fabsf(angle_diff(going, to_land)) < 0.7f &&
-                    (atx->kind != _motion_tx_gap || vec_dist_2d(my_pos, atx->takeoff) > 0.3f || brain.leap_tick == now_tick))
+                    (atx->kind != _motion_tx_gap || vec_dist_2d(my_pos, atx->takeoff) > 0.3f || recent_leap))
                     trust_leap = true;
             }
         }

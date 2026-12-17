@@ -405,13 +405,9 @@ static void surf_cut_blocks_push(short owner_a, short owner_b, const real_point3
 }
 
 static float surf_portal_block_penalty(int from_r, int to_r, float mx, float my, float mz,
-    const s_bot_motion::s_delay *avoid, const s_bot_motion *motion, long now_tick)
+    const s_portal_history *avoid, const s_bot_motion *motion, long now_tick)
 {
-    float pen = 0.0f;
-    if (avoid && from_r == avoid->from && to_r == avoid->to && (now_tick <= 0 || avoid->until > now_tick)) {
-        float frac = (now_tick > 0) ? clampf((float)(avoid->until - now_tick) / 150.0f, 0.25f, 1.0f) : 1.0f;
-        pen += 4.5f * frac;
-    }
+    float pen = avoid ? avoid->cost(from_r, to_r, now_tick) : 0.0f;
     const int from_owner = g_surf.rects[from_r].owner;
     const int to_owner = g_surf.rects[to_r].owner;
     if (motion && now_tick > 0 && from_owner != to_owner) {
@@ -546,7 +542,7 @@ static inline float surf_tri2(float ax, float ay, float bx, float by, float cx, 
 // itself, and the rectangles crossed. False when either end is off the floor, or there is no way across it within the
 // search's reach no longer than `max_len`.
 static bool surf_line(const real_point3d &from, const real_point3d &goal, float max_len, real_point3d *pts, int *pt_count,
-    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len, const s_bot_motion::s_delay *avoid,
+    int max_pts, short *rects, int *rect_count, int max_rects, float *out_len, const s_portal_history *avoid,
     const s_bot_motion *motion = nullptr, long now_tick = 0)
 {
     *pt_count = 0;
