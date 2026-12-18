@@ -1024,8 +1024,21 @@ static int selected_renderer(void) {
     return RENDERER_AUTO;
 }
 
+// Whether the game can find Direct3D 12 (stock Vista, 7 and 8.1 lack it): d3d12.dll beside bin\halo3.exe, or where
+// Windows looks for it, as a data file so none of its code runs.
+static int d3d12_installed(void) {
+    static int known = -1;
+    if (known < 0) {
+        wchar_t local[PATH_CAP];
+        HMODULE dll = LoadLibraryExW(L"d3d12.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
+        known = dll != NULL || (join_path(local, PATH_CAP, g_cfg.bin_dir, L"d3d12.dll") && file_exists(local));
+        if (dll) FreeLibrary(dll);
+    }
+    return known;
+}
+
 static int dxil_pack_wanted(void) {
-    if (staging_base_only() || g_cfg.custom_shader_pack || g_cfg.custom_dxil_pack) return 0;
+    if (staging_base_only() || g_cfg.custom_shader_pack || g_cfg.custom_dxil_pack || !d3d12_installed()) return 0;
     if (!prepare_fallback && selected_renderer() != RENDERER_D3D12) return 0;
     wchar_t dxc[PATH_CAP];
     return join_path(dxc, PATH_CAP, g_cfg.bin_dir, L"dxc\\dxc.exe") && file_exists(dxc);

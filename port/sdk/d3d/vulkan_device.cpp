@@ -7015,7 +7015,8 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     // backends the first chance and never retry a device loss at runtime.
     if (!g_gpu && kind_count > 1 && desktop_window_required() &&
         gpu_renderer_requested() == k_gpu_renderer_auto &&
-        (!gpu_backend_shader_pack(k_gpu_backend_d3d12) || !gpu_backend_shader_pack(k_gpu_backend_d3d11))) {
+        ((!gpu_backend_shader_pack(k_gpu_backend_d3d12) && d3d12_runtime_installed()) ||
+         !gpu_backend_shader_pack(k_gpu_backend_d3d11))) {
         const char *request = getenv("HALO3_REQUEST_DIRECT_PACKS");
         if (request && request[0] == '1' && !request[1]) {
             log_text("No installed renderer started. Requesting Direct3D shaders from setup.\n");

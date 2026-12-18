@@ -851,6 +851,8 @@ uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_ima
                              s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
 #endif
 gpu_result d3d12_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
+/* Whether Windows has d3d12.dll (d3d12_backend.cpp; Windows only). */
+int d3d12_runtime_installed(void);
 gpu_result d3d11_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 
 #ifdef __cplusplus
