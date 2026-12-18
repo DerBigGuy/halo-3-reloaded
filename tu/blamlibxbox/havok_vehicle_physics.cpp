@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/havok_vehicle_physics.obj: from the records 0xf1308 0xf2778 0x577fe8 0x578140 0x579700 0x5798c8 0x5799c0
 // @flags /TP /O2 /Oc
 #include "physics/physics_constants_tls.h"
@@ -797,6 +800,10 @@ void havok_vehicle_physics_update(long object_index, s_havok_vehicle_physics_ins
         active_anti_gravity_points += instance->anti_gravity_points[index].strength != 0.0f;
     lost_contact |= instance->previous_grounded_friction_point_count != 0 && instance->previous_grounded_friction_point_count >= grounded_friction_points;
     lost_contact |= instance->previous_active_anti_gravity_point_count != 0 && instance->previous_active_anti_gravity_point_count >= active_anti_gravity_points;
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_DRIVE, object_index & 0xffff, grounded_friction_points, active_anti_gravity_points,
+             (lost_contact ? 1 : 0) | (disable_slip_friction ? 2 : 0));
+#endif
     if (magic_force && (!lost_contact || !disable_slip_friction))
         add_vectors3d(&force, magic_force, &force);
     if (magic_torque && (!lost_contact || !disable_slip_friction))

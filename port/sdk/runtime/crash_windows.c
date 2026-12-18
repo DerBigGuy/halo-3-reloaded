@@ -12,6 +12,7 @@
 //             reports the new value and the writer's return addresses, then the run goes on. Finds who overwrites a
 //             datum (the reports name the instruction after the write).
 #include "port_runtime.h"
+#include "diagnostics.h"
 #include "../kernel/win32_host.h"
 
 typedef long(__stdcall *port_exception_handler)(void *exception_pointers);
@@ -200,6 +201,7 @@ static void port_write_registers_and_stack(const unsigned char *context)
         port_write_hex((port_addr)(sizeof(port_addr) * (unsigned)i));
         port_write_error(": ");
         port_write_image_address(stack[i]);
+        port_diag_stack((unsigned)(stack[i] - (port_addr)port_image_base));
         found++;
     }
     port_write_error(found ? "\n" : " none\n");
@@ -267,6 +269,12 @@ static long __stdcall port_crash_handler(void *exception_pointers)
     if (code == 0xc0000005 && port_poisoned_access((const void *)info[1]))
         return -1; // EXCEPTION_CONTINUE_EXECUTION: the datum is accessible now
     port_crash_reporting = 1;
+#if defined(PORT_GAME_DIAGNOSTICS)
+    const port_addr pc = *(const port_addr *)(context + PORT_CONTEXT_RIP);
+    port_diag_fault(PD_STATE_FAULT, (unsigned)code,
+        port_in_image(pc) ? (unsigned)(pc - (port_addr)port_image_base) : 0u,
+        code == 0xc0000005 ? (unsigned)info[0] + 1u : 0u);
+#endif
     port_write_error("port: exception ");
     port_write_hex(code);
     if (code == 0xc0000005) {
@@ -287,13 +295,19 @@ static unsigned long __stdcall port_watchdog(void *parameter)
 {
     (void)parameter;
     host_Sleep(port_watchdog_seconds * 1000);
+    port_diag_fault(PD_STATE_WATCHDOG, 8, 0, 0);
     port_write_error("port: watchdog: main thread samples\n");
     for (int sample = 0; sample < 5; sample++) {
         __attribute__((aligned(16))) unsigned char context[PORT_CONTEXT_SIZE] = {0};
         *(unsigned long *)(context + PORT_CONTEXT_FLAGS_OFF) = PORT_CONTEXT_CONTROL;
         if (host_SuspendThread(port_main_thread) != ~0ul) {
-            if (host_GetThreadContext(port_main_thread, context))
+            if (host_GetThreadContext(port_main_thread, context)) {
+#if defined(PORT_GAME_DIAGNOSTICS)
+                const port_addr pc = *(const port_addr *)(context + PORT_CONTEXT_RIP);
+                if (port_in_image(pc)) port_diag_stack((unsigned)(pc - (port_addr)port_image_base));
+#endif
                 port_write_frames(context);
+            }
             host_ResumeThread(port_main_thread);
         }
         host_Sleep(200);

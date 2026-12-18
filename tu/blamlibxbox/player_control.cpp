@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/player_control.obj: from the records 0x89438 0x98900 0x98a78 0x992b8 0x11a288 0x11a2b8 0x211cf8 0x211d70 0x211e28 0x211ea8 0x214700 0x2147b0 0x215130 0x215358 0x2153b8 0x215458 0x215568 0x216068 0x2166d8 0x216868 0x216970 0x216a40 0x216b08 0x216be8 0x216c80 0x216d90 0x216e40 0x216eb0 0x216f50 0x216f68 0x216f88 0x217028 0x217040 0x217640 0x219400 0x232d10 0x707f40 0x707f50
 #include "memory/datum_index.h"
 #if !defined(_XBOX) || defined(__clang__)
@@ -1311,6 +1314,14 @@ void player_control_get_controller_input(long input_user_index, e_controller_ind
                 float pitch_delta = aim_angles.pitch * time_scale;
                 yaw_delta = PIN(yaw_delta, -3.1415927f, 3.1415927f);
                 pitch_delta = PIN(pitch_delta, -1.5707964f, 1.5707964f);
+#if !defined(_XBOX) || defined(__clang__)
+                if (port_diag_enabled()) {
+                    PD_ADD(PM_ASSIST_ADJUSTMENTS, 1);
+                    PD_EVENT(PD_ASSIST_DELTA, input_user_index, pd_scaled(aim_angles.scale, 1000),
+                             pd_scaled(yaw_delta * limit + magnetism * yaw_rate - yaw_rate, 1000000),
+                             pd_scaled(pitch_delta * limit + magnetism * pitch_rate - pitch_rate, 1000000));
+                }
+#endif
                 yaw_rate = yaw_delta * limit + magnetism * yaw_rate;
                 pitch_rate = pitch_delta * limit + magnetism * pitch_rate;
             }

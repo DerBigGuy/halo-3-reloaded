@@ -63,9 +63,13 @@ const PLAYER_TIMEOUT_MS = 60000; // the game heartbeats every 15 s
 const RELAY_REGISTRATION_MS = 20000; // the game re-registers every 5 s
 const TICKET_TTL_S = 3600;
 const MONTHLY_BYTES = +(process.env.MONTHLY_MB || 0) * 1024 * 1024;
-const BOT_DATA_MAX_BYTES = process.env.BOT_DATA_MAX_BYTES !== undefined
-    ? Math.max(4096, +process.env.BOT_DATA_MAX_BYTES)
-    : Math.max(0, +(process.env.BOT_DATA_MAX_MB || 2048)) * 1024 * 1024;
+const requestedSpoolBytes = process.env.BOT_DATA_MAX_BYTES !== undefined
+    ? +process.env.BOT_DATA_MAX_BYTES : +process.env.BOT_DATA_MAX_MB * 1024 * 1024;
+const BOT_DATA_MAX_BYTES = Number.isSafeInteger(requestedSpoolBytes) && requestedSpoolBytes > 0
+    ? Math.max(4096, requestedSpoolBytes) : 2048 * 1024 * 1024;
+// Bound the number of small summaries too, so an offline collector cannot cause an
+// unbounded directory scan on the request thread.
+const BOT_DATA_MAX_FILES = 16384;
 const BOT_TELEMETRY_MIN_INTERVAL_MS = process.env.BOT_TELEMETRY_MIN_INTERVAL_MS !== undefined
     ? Math.max(0, +process.env.BOT_TELEMETRY_MIN_INTERVAL_MS)
     : 60000;
@@ -2388,6 +2392,8 @@ const BOT_TELEMETRY_DIR = path.join(DATA_DIR, 'bot_telemetry');
 const BOT_SUMMARIES_DIR = path.join(BOT_TELEMETRY_DIR, 'summaries');
 const BOT_RECORDINGS_DIR = path.join(BOT_TELEMETRY_DIR, 'recordings');
 const botTelemetryLast = new Map(); // xuid -> timestamp ms
+const DIAGNOSTIC_DIR = path.join(BOT_TELEMETRY_DIR, 'diagnostics');
+const diagnosticLast = new Map();
 const botRecordingLast = new Map(); // xuid -> timestamp ms
 
 function botPlayerHash(xuid) {
@@ -2440,79 +2446,87 @@ function ensureBotTelemetryDirs() {
     fs.mkdirSync(BOT_RECORDINGS_DIR, { recursive: true });
 }
 
-function pruneBotDataBudget() {
-    if (BOT_DATA_MAX_BYTES <= 0)
-        return;
-    let total = 0;
-    const summaryFiles = [];
-    try {
-        for (const name of fs.readdirSync(BOT_SUMMARIES_DIR)) {
-            const p = path.join(BOT_SUMMARIES_DIR, name);
-            const st = fs.statSync(p);
-            if (st.isFile()) {
+// This is a bounded transfer spool. Only the collector may retire accepted files, after
+// verifying the archived bytes. Back pressure preserves the older, unacknowledged data.
+const BOT_PENDING_DIR = path.join(BOT_TELEMETRY_DIR, 'pending');
+const DIAGNOSTIC_PAGE = 32768, DIAGNOSTIC_HISTORY = 708 * 15;
+const DIAGNOSTIC_LIMIT = DIAGNOSTIC_PAGE + DIAGNOSTIC_HISTORY * 32;
+let spoolMeasured = 0, spoolBytes = 0, spoolFiles = 0, diagnosticPages = 0, diagnosticBytes = 0;
+function reserveTelemetry(bytes, diagnostic = false, files = 1) {
+    const now = Date.now();
+    // There is one writer. Between scans, the collector can only decrease these estimates.
+    if (!spoolMeasured || now - spoolMeasured > 60000) {
+        let total = 0, count = 0, pages = 0, diagnostics = 0;
+        for (const dir of [BOT_RECORDINGS_DIR, BOT_SUMMARIES_DIR, BOT_PENDING_DIR, DIAGNOSTIC_DIR]) {
+            if (!fs.existsSync(dir)) continue;
+            for (const name of fs.readdirSync(dir)) {
+                if (name === '.lock') continue;
+                const file = path.join(dir, name);
+                const st = fs.statSync(file, { throwIfNoEntry: false });
+                if (!st || !st.isFile()) continue;
+                // A .part file cannot have been acknowledged. Only remove our stale temporary names.
+                if (/\.[0-9a-f]{16}\.part$/.test(name) && now - st.mtimeMs > 3600000) {
+                    fs.rmSync(file, { force: true });
+                    continue;
+                }
                 total += st.size;
-                summaryFiles.push({ path: p, size: st.size, mtimeMs: st.mtimeMs });
+                ++count;
+                if (dir === DIAGNOSTIC_DIR) {
+                    ++pages;
+                    diagnostics += st.size;
+                }
             }
         }
-    } catch { /* directory may not exist yet */ }
+        spoolMeasured = now;
+        spoolBytes = total;
+        spoolFiles = count;
+        diagnosticPages = pages;
+        diagnosticBytes = diagnostics;
+        for (const map of [diagnosticLast, botTelemetryLast, botRecordingLast])
+            for (const [key, seen] of map)
+                if (now - seen > Math.max(BOT_TELEMETRY_MIN_INTERVAL_MS, 60000)) map.delete(key);
+    }
+    if (spoolBytes + bytes > BOT_DATA_MAX_BYTES || spoolFiles + files > BOT_DATA_MAX_FILES ||
+        (diagnostic && (diagnosticPages >= 1800 || diagnosticBytes + bytes > 64 * 1024 * 1024)))
+        throw new HttpError(503, 'spool_full', 'Telemetry transfer queue is full. Retry later.');
+    spoolBytes += bytes;
+    spoolFiles += files;
+    if (diagnostic) {
+        ++diagnosticPages;
+        diagnosticBytes += bytes;
+    }
+}
 
-    const recItems = [];
-    const mapCounts = new Map();
+function publishTelemetry(file, data, companion) {
+    const staged = [];
     try {
-        for (const name of fs.readdirSync(BOT_RECORDINGS_DIR)) {
-            if (!name.endsWith('.rec.gz'))
-                continue;
-            const recPath = path.join(BOT_RECORDINGS_DIR, name);
-            const metaPath = recPath.slice(0, -7) + '.meta.json';
-            let recSt;
-            try { recSt = fs.statSync(recPath); } catch { continue; }
-            let metaSize = 0, meta = null;
+        // Finish both writes before either filename becomes visible to the collector.
+        // A recording's metadata is its completion marker and must appear last.
+        const entries = [[file, data]];
+        if (companion) entries.push(companion);
+        for (const [target, payload] of entries) {
+            const tmp = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
+            const fd = fs.openSync(tmp, 'wx', 0o600);
+            staged.push({ tmp, target });
             try {
-                const mSt = fs.statSync(metaPath);
-                metaSize = mSt.size;
-                meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-            } catch { /* sidecar missing or corrupt */ }
-            const bytes = recSt.size + metaSize;
-            total += bytes;
-            const mapId = meta && Number.isInteger(meta.mapId) ? meta.mapId : -1;
-            mapCounts.set(mapId, (mapCounts.get(mapId) || 0) + 1);
-            recItems.push({
-                recPath, metaPath, bytes, mtimeMs: recSt.mtimeMs, mapId,
-                effectiveSkill: meta && meta.trueskill ? (+meta.trueskill.effectiveSkill || 0) : 0,
-                engine: meta && Number.isInteger(meta.engine) ? meta.engine : 2,
-            });
+                fs.writeFileSync(fd, payload);
+                fs.fsyncSync(fd);
+            } finally { fs.closeSync(fd); }
         }
-    } catch { /* directory may not exist yet */ }
-
-    if (total <= BOT_DATA_MAX_BYTES)
-        return;
-
-    // Priority retention: protect high-TrueSkill players, objective modes (non-Slayer), and underrepresented maps.
-    for (const item of recItems) {
-        const rareMap = (mapCounts.get(item.mapId) || 0) <= 3 ? 30 : 0;
-        const objective = item.engine !== 2 ? 40 : 0; // engine 2 == Slayer
-        item.priority = item.effectiveSkill * 4 + objective + rareMap;
-    }
-    recItems.sort((a, b) => a.priority - b.priority || a.mtimeMs - b.mtimeMs);
-
-    for (const item of recItems) {
-        if (total <= BOT_DATA_MAX_BYTES)
-            break;
-        try { fs.unlinkSync(item.recPath); } catch { /* ignore */ }
-        try { fs.unlinkSync(item.metaPath); } catch { /* ignore */ }
-        total -= item.bytes;
-        const prev = mapCounts.get(item.mapId) || 1;
-        mapCounts.set(item.mapId, Math.max(0, prev - 1));
-    }
-
-    if (total > BOT_DATA_MAX_BYTES) {
-        summaryFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
-        for (const sf of summaryFiles) {
-            if (total <= BOT_DATA_MAX_BYTES)
-                break;
-            try { fs.unlinkSync(sf.path); } catch { /* ignore */ }
-            total -= sf.size;
+        for (const { tmp, target } of staged) {
+            if (fs.existsSync(target)) throw new Error('Telemetry target already exists');
+            fs.renameSync(tmp, target);
         }
+        if (process.platform !== 'win32') {
+            const parent = fs.openSync(path.dirname(file), 'r');
+            try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+        }
+    } catch (e) {
+        spoolMeasured = 0;
+        // Only uncommitted staging files belong to this request. If publication was
+        // interrupted, the operator also archives an unpaired file after its grace period.
+        for (const { tmp } of staged) fs.rmSync(tmp, { force: true });
+        throw e;
     }
 }
 
@@ -2574,10 +2588,80 @@ function routeBotTelemetry(req, body) {
         throw new HttpError(413, 'payload_too_large', 'Telemetry summary too large.');
 
     ensureBotTelemetryDirs();
-    fs.appendFileSync(path.join(BOT_SUMMARIES_DIR, `m${mapId}_e${engine}.ndjson`), line, 'utf8');
+    reserveTelemetry(Buffer.byteLength(line));
+    // Publish one immutable summary. The collector can also rotate older append-only files.
+    fs.mkdirSync(BOT_PENDING_DIR, { recursive: true, mode: 0o700 });
+    const id = crypto.randomBytes(16).toString('hex');
+    publishTelemetry(path.join(BOT_PENDING_DIR, 'm' + mapId + '_e' + engine + '_' + id + '.ndjson'), line);
     botTelemetryLast.set(account.xuid, now);
-    pruneBotDataBudget();
     return [200, { ok: true, skillBand: stamp.skillBand }];
+}
+
+// Opt-in numeric game diagnostics. Authenticate, but do not persist the account, IP or a player hash.
+// The client retains completed reports until it receives a matching CRC after a successful write.
+function routeDiagnostics(req, payload) {
+    const account = authAccount(req);
+    const now = Date.now();
+    if (now - (diagnosticLast.get(account.xuid) || 0) < 60000)
+        throw new HttpError(429, 'rate_limited', 'Retry diagnostics later.');
+    if (req.headers['content-encoding'] !== 'gzip')
+        throw new HttpError(415, 'invalid', 'Diagnostics require gzip.');
+    let raw;
+    try {
+        raw = zlib.gunzipSync(payload, { maxOutputLength: DIAGNOSTIC_LIMIT });
+    } catch {
+        throw new HttpError(400, 'invalid', 'Invalid diagnostic compression.');
+    }
+    const word = i => raw.readUInt32LE(i * 4);
+    if (raw.length < DIAGNOSTIC_PAGE || raw.length % 32 !== 0 || word(0) !== 0x58443348 ||
+        word(1) !== 1 || word(2) !== DIAGNOSTIC_PAGE ||
+        word(3) !== 2 || ![1, 2, 3, 4, 5, 7].includes(word(4)) || ![1, 2, 3].includes(word(7)) ||
+        ![1, 2].includes(word(25)) || !(word(5) || word(6)))
+        throw new HttpError(400, 'invalid', 'Invalid diagnostic header.');
+    // 96 header and 128 metric words, 708 recent events, 128 pinned examples,
+    // 128 incident events, then occurrence counts and per-weapon shot/hit counters.
+    const types = word(84);
+    if (!types || types > 127 || !word(85) || word(85) > 96 || word(64) > word(16) ||
+        word(70) > word(16) || word(66) > 4 || word(67) > types || (word(72) & 1))
+        throw new HttpError(400, 'invalid', 'Invalid diagnostic schema.');
+    const positions = new Map(); // Only this page, at most 964 numeric entries.
+    for (let i = 0; i < 708 + 128 + 128; ++i) {
+        const k = 224 + i * 8, sequence = word(k), code = word(k + 3);
+        if (sequence && (sequence > word(16) || !code || code > types ||
+            (i < 708 ? (sequence - 1) % 708 !== i :
+                i < 836 ? code !== i - 708 : (!word(64) || sequence !== word(64) + i - 836 - 80))))
+            throw new HttpError(400, 'invalid', 'Invalid diagnostic timeline.');
+        if (!sequence) continue;
+        if (i === 916 && (word(67) !== code || word(65) !== word(k + 1)))
+            throw new HttpError(400, 'invalid', 'Inconsistent incident anchor.');
+        const previous = positions.get(sequence);
+        if (previous !== undefined && raw.compare(raw, previous, previous + 32, k * 4, k * 4 + 32) !== 0)
+            throw new HttpError(400, 'invalid', 'Inconsistent diagnostic event copies.');
+        positions.set(sequence, k * 4);
+    }
+    // Optional older events, in increasing order and outside the 708-entry main ring.
+    // The per-launch counters on a page already include them.
+    let prior = Math.max(word(70), word(16) - 708 - DIAGNOSTIC_HISTORY);
+    for (let offset = DIAGNOSTIC_PAGE; offset < raw.length; offset += 32) {
+        const seq = raw.readUInt32LE(offset), type = raw.readUInt32LE(offset + 12);
+        const pinned = positions.get(seq);
+        if (seq <= prior || seq > word(16) - 708 || !type || type > types ||
+            (pinned !== undefined && raw.compare(raw, pinned, pinned + 32, offset, offset + 32) !== 0))
+            throw new HttpError(400, 'invalid', 'Invalid diagnostic history.');
+        prior = seq;
+    }
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    const name = path.join(DIAGNOSTIC_DIR, hash + '.h3d.gz');
+    // Repack to discard gzip metadata. The trailer contains the CRC of the accepted bytes.
+    const gz = zlib.gzipSync(raw, { level: 3 });
+    fs.mkdirSync(DIAGNOSTIC_DIR, { recursive: true });
+    if (!fs.existsSync(name)) {
+        // Even if the operator is offline, stay below 64 MiB. Leave rejected reports on the client.
+        reserveTelemetry(gz.length, true);
+        publishTelemetry(name, gz);
+    }
+    diagnosticLast.set(account.xuid, now);
+    return [200, { received: gz.readUInt32LE(gz.length - 8) }];
 }
 
 function routeBotRecording(req, rawBuf) {
@@ -2586,7 +2670,7 @@ function routeBotRecording(req, rawBuf) {
     const last = botRecordingLast.get(account.xuid) || 0;
     if (BOT_TELEMETRY_MIN_INTERVAL_MS > 0 && now - last < BOT_TELEMETRY_MIN_INTERVAL_MS)
         throw new HttpError(429, 'rate_limited', 'Recording upload rate limited.');
-    if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 44)
+    if (!Buffer.isBuffer(rawBuf) || !rawBuf.length)
         throw new HttpError(400, 'invalid', 'Recording payload too small.');
     if (rawBuf.length > BOT_RECORDING_MAX_BYTES)
         throw new HttpError(413, 'payload_too_large', 'Recording exceeds 1.5 MB limit.');
@@ -2613,6 +2697,21 @@ function routeBotRecording(req, rawBuf) {
     const headerSize = raw.readUInt16LE(6);
     if (version !== 1 || headerSize < 44 || headerSize > raw.length)
         throw new HttpError(400, 'invalid', 'Unsupported BREC version or header.');
+    // Only the chunk ordinal and payload length vary within a BREC v1 recording.
+    // Verify the chain before reserving space or acknowledging the upload.
+    let chunks = 0;
+    for (let offset = 0; offset < raw.length; ++chunks) {
+        if (chunks >= 64 || raw.length - offset < headerSize ||
+            raw.readUInt16LE(offset + 24) !== chunks ||
+            raw.compare(raw, 0, 24, offset, offset + 24) ||
+            raw.compare(raw, 26, 32, offset + 26, offset + 32) ||
+            raw.compare(raw, 36, 44, offset + 36, offset + 44))
+            throw new HttpError(400, 'invalid', 'Inconsistent recording chunks.');
+        const bytes = raw.readUInt32LE(offset + 32);
+        if (!bytes || bytes > raw.length - offset - headerSize)
+            throw new HttpError(400, 'invalid', 'Incomplete recording chunk.');
+        offset += headerSize + bytes;
+    }
     const mapId = raw.readInt32LE(8);
     const layoutHash = raw.readUInt32LE(12);
     const engine = raw.readInt32LE(16);
@@ -2642,13 +2741,16 @@ function routeBotRecording(req, rawBuf) {
         durationSec,
         compressedBytes: gzBuf.length,
         uncompressedBytes: raw.length,
+        chunks,
+        uncompressedSha256: crypto.createHash('sha256').update(raw).digest('hex'),
     };
 
     ensureBotTelemetryDirs();
-    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.rec.gz'), gzBuf);
-    fs.writeFileSync(path.join(BOT_RECORDINGS_DIR, tag + '.meta.json'), JSON.stringify(meta), 'utf8');
+    const metadata = JSON.stringify(meta);
+    reserveTelemetry(gzBuf.length + Buffer.byteLength(metadata), false, 2);
+    publishTelemetry(path.join(BOT_RECORDINGS_DIR, tag + '.rec.gz'), gzBuf,
+        [path.join(BOT_RECORDINGS_DIR, tag + '.meta.json'), metadata]);
     botRecordingLast.set(account.xuid, now);
-    pruneBotDataBudget();
     return [200, { ok: true, bytes: gzBuf.length, skillBand: stamp.skillBand }];
 }
 
@@ -3209,7 +3311,8 @@ const apiHandler = (req, res) => {
         }
     }
     const isBotRecording = req.method === 'POST' && path0 === '/xlive/v1/bots/recordings';
-    const maxBytes = isBotRecording ? BOT_RECORDING_MAX_BYTES : req.managerAction === 'motd' ? 88 * 1024 :
+    const isDiagnostics = req.method === 'POST' && path0 === '/xlive/v1/diagnostics';
+    const maxBytes = isDiagnostics ? 416 * 1024 : isBotRecording ? BOT_RECORDING_MAX_BYTES : req.managerAction === 'motd' ? 88 * 1024 :
         req.managerAction ? 4096 : 65536;
     const chunks = [];
     let size = 0;
@@ -3218,7 +3321,7 @@ const apiHandler = (req, res) => {
         size += c.length;
         if (size > maxBytes) {
             tooLarge = true;
-            if ((!isBotRecording && !req.managerAction) || size > maxBytes * 2)
+            if ((!isBotRecording && !isDiagnostics && !req.managerAction) || size > maxBytes * 2)
                 req.destroy();
         } else if (!tooLarge) {
             chunks.push(c);
@@ -3236,7 +3339,9 @@ const apiHandler = (req, res) => {
             }
             if (tooLarge)
                 throw new HttpError(413, 'payload_too_large', 'Request body exceeds limit.');
-            if (isBotRecording)
+            if (isDiagnostics)
+                [status, body] = routeDiagnostics(req, Buffer.concat(chunks));
+            else if (isBotRecording)
                 [status, body] = routeBotRecording(req, Buffer.concat(chunks));
             else
                 [status, body] = await handleApi(req, res, Buffer.concat(chunks).toString('utf8'));

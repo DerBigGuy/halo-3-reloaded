@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/simulation_game_weapons.obj: from the records 0x435e00 0x437a60 0x437a70 0x437ac8 0x437ad8 0x437ae8 0x437af8 0x437b08 0x437b18 0x437b20 0x437b30 0x437b40 0x437b50 0x437b60 0x437b70 0x437b80 0x437b90 0x437b98 0x437ba8 0x437c40 0x437cb8 0x437eb8 0x437f08 0x437fa8 0x4381b0 0x438220 0x438278 0x4382f0 0x438360 0x438508 0x4386a0 0x438738 0x438740 0x4387e0 0x438840 0x438a80 0x438da8 0x438e60 0x439388 0x4393e8 0x439430 0x439490 0x4397a0 0x439800 0x4398c8 0x4399b0 0x439a10 0x439a78 0x439b58 0x439bb8 0x439c30 0x439d38 0x43a0b0 0x43a0b8 0x43a118 0x43a168 0x43a1d8 0x43a428 0x43a480 0x43a4f8 0x43a748 0x5bec98 0x709f88 0x70c880
 // @flags /TP /O2 /Oc
 #include "simulation/game_interface/simulation_game_weapons.h"
@@ -1491,6 +1494,9 @@ bool c_simulation_weapon_fire_event_definition::apply_game_event(
                     else
                         fired = true;
 #if !defined(_XBOX) || defined(__clang__)
+                    if (!fired) PD_ADD(PM_QUEUE_REJECTIONS, 1);
+                    PD_EVENT(PD_REPLICATION, fired, weapon_fire_data->generated_from_host_live_fire,
+                             predicted_fire_count, weapon_fire_data->projectile_count);
                     if (evidence_player != -1 && tls_game_globals()->options.game_mode == 2 &&
                         hit_evidence::port_hit_player(evidence_player))
                     {

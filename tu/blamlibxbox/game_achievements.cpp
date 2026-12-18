@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/game_achievements.obj: from the records 0x2a6618 0x2a6760
 // @flags /TP /O2 /Oc
 #include "memory/tls_globals.h"
@@ -50,6 +53,9 @@ void game_grant_achievement_to_local_player(e_controller_index controller_index,
                 if (player_index >= 0 && player_index < 16 && game_conditions_allow_achievement(player_index, achievement))
                     allowed = true;
             }
+#if !defined(_XBOX) || defined(__clang__)
+            PD_EVENT(PD_PROGRESS, 2, achievement, allowed, force);
+#endif
             if (allowed)
                 gamer_grant_achievement(controller_index, achievement);
         }

@@ -1,4 +1,5 @@
 // One bounded optional BREC chunk per recording. No allocation or I/O while firing.
+#include "../../../include/main/port_diagnostics.h"
 static_assert(BOT_REC_FLUSH_BYTES + 112 * 1024 <= BOT_REC_BUFFER, "evidence chunk must fit");
 static struct {
     unsigned char data[BOT_REC_FLUSH_BYTES];
@@ -46,6 +47,7 @@ extern "C" void __cdecl port_hit_write(const header *h, const void *payload)
     if (h->event >= 11) {
         if (e.timeline_used + h->size > sizeof(e.timeline)) {
             ++e.counts.dropped;
+            PD_ADD(PM_RECORD_DROPS, 1);
             return;
         }
         unsigned char *dst = e.timeline + e.timeline_used;
@@ -59,10 +61,11 @@ extern "C" void __cdecl port_hit_write(const header *h, const void *payload)
     if (h->event == 5 && port_hit_active(h->projectile)) e.tracked[i] = false;
     if (e.used + h->size + sizeof(header) + sizeof(totals) > sizeof(e.data)) {
         ++e.counts.dropped;
+        PD_ADD(PM_RECORD_DROPS, 1);
         return;
     }
     if (h->event == 2 && h->projectile != -1) {
-        if (e.tracked[i]) ++e.counts.dropped;
+        if (e.tracked[i]) { ++e.counts.dropped; PD_ADD(PM_RECORD_DROPS, 1); }
         e.tracked[i] = true;
         e.shot[i] = h->shot;
         e.projectiles[i] = h->projectile;

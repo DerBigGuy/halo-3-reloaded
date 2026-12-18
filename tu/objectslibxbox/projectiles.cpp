@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // objectslibxbox/projectiles.obj: from the records 0xc09b8 0xc0aa8 0xc0b78 0xf35b8 0xf3c60 0xf3f40 0xfbb18 0xfcd70 0x1b6f48 0x33e888 0x33ec10 0x33ed38 0x33f130 0x3400d8 0x340400 0x340750 0x340ab8 0x340b20 0x340df0 0x340e38 0x342588 0x342640 0x342748 0x3427a8 0x3429e8 0x342d80 0x342ea0 0x3430b0 0x3432e0 0x343c08 0x343e00 0x344048 0x344320 0x344408 0x344468 0x344510 0x344840 0x344910 0x344ea0 0x345060 0x35a378 0x7092c0
 // @flags /TP /O2
 #include "physics/physics_constants_tls.h"
@@ -1790,6 +1793,12 @@ extern "C" unsigned char projectile_test_collision(long object_index, const real
         }
     }
 #if !defined(_XBOX) || defined(__clang__)
+    if (port_diag_enabled()) {
+        PD_ADD(PM_PROJECTILE_STEPS, 1);
+        if (result) PD_ADD(PM_PROJECTILE_CONTACTS, 1);
+        PD_EVENT(PD_PROJECTILE, definition->reporting_type, result ? (int)collision->type : 0,
+                 (shot_flags.object_flags & hit_registration::continuing_round) != 0, projectile->shot_id);
+    }
     const bool trace_step = hit_registration::tracing(definition->reporting_type) && game_globals->options.game_mode == 2;
     if (trace_step || evidence_step)
     {

@@ -7,6 +7,7 @@
 #include "gamepad_sdl_linux.h"
 #endif
 #include "port_config.h"
+#include "diagnostics.h"
 #include "port_runtime.h"
 
 #include <stdlib.h>
@@ -31,6 +32,7 @@ void PORT_MS_ABI port_write_error(const char *text)
 // Every way out of the process but a return from main: no controller is left vibrating.
 void PORT_MS_ABI port_exit(int code)
 {
+    port_diag_finish(code, 0);
     port_input_hardware_shutdown();
     _exit(code);
 }
@@ -47,16 +49,19 @@ __attribute__((constructor(101))) static void port_early_initialize(void)
     port_install_crash_handler();
     port_protect_poisoned_data();
     port_config_init();
+    port_diag_boot();
 }
 
 int __wrap_main(int argc, char **argv, char **envp)
 {
     (void)argc; (void)argv; (void)envp;
+    PD_EVENT(PD_MAIN, 0, 0, 0, 0);
     port_write_error("port: entering main()\n");
 #ifdef HALO3_SDL3_GAMEPAD
     port_sdl_gamepads_init();
 #endif
     const int code = __real_main();
+    port_diag_finish(code, 1);
     port_exit_flush();
 #ifdef HALO3_SDL3_GAMEPAD
     port_sdl_gamepads_quit();

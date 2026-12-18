@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/replication_entity_manager_view.obj: from the records 0x41a690 0x41a780 0x41a808 0x41a858 0x41aab8 0x41abe0 0x41ad88 0x41aeb0 0x41b030 0x41b070 0x41b1d8 0x41b448 0x41b5f8 0x41b6e8 0x41b9c0 0x41bac8
 // @flags /TP /O2 /Oc
 #include "networking/network_time_access.h"
@@ -344,6 +347,14 @@ void c_replication_entity_manager_view::record_entity_update(long entity_index, 
         fatal_error = true;
     }
     entries[absolute_index].update_mask &= ~update_mask;
+#if !defined(_XBOX) || defined(__clang__)
+    if (port_diag_enabled()) {
+        const unsigned prior = entries[absolute_index].last_update_time;
+        const unsigned interval = prior ? (unsigned)network_time_get() - prior : 0;
+        if (prior && interval < 0x80000000u) PD_MAX(PM_REPLICATION_MAX_MS, interval);
+        PD_EVENT(PD_ENTITY, absolute_index, update_mask, prior ? (int)interval : -1, fatal_error);
+    }
+#endif
     entries[absolute_index].last_update_time = network_time_get();
     if (entries[absolute_index].state == _replication_entity_view_state_replicated && entries[absolute_index].update_mask == 0) {
         --statistics.updates_pending;

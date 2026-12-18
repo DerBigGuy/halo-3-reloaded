@@ -25,6 +25,7 @@ struct runtime { int elapsed_ms, frames, worst_ms, over50, over100, over250, pol
 struct decision { short slot, mode, task, weight, target, goal, from, step, index, length, skill, riding;
     float destination[3], velocity[3]; };
 struct incident { int slot, code, a, b; };
+struct recording_key { unsigned int lo, hi; };
 struct totals { unsigned int written, dropped; };
 #pragma pack(pop)
 static_assert(sizeof(header) == 16 && sizeof(float) == 4, "hit evidence wire ABI");

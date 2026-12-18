@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // objectslibxbox/biped_ground_motor_program.obj: from the records 0xe63c0 0x382128 0x382198 0x382248 0x382348 0x382378 0x3823a0 0x382420 0x382530 0x382578 0x3825a0 0x3826f8 0x382850 0x382968 0x382a00 0x382aa0 0x382ae8 0x382c20 0x382d38 0x382e48 0x382f48 0x382fb0 0x383248 0x383b50 0x383eb8 0x384050 0x3842b8 0x384620 0x3846f8 0x384780 0x384920 0x384e48 0x385110 0x385230 0x385420 0x385508 0x385610
 // @flags /TP /O2 /Oc
 #include "game/game_time_types.h"
@@ -95,6 +98,10 @@ struct biped_bunker_program_state { c_motor_program_state motor; unsigned char f
 e_motor_result biped_ground_land_submit(long object_index, const c_motor_request *motor_request)
 {
     biped_start_landing(object_index, motor_request->m_land.scale);
+#if !defined(_XBOX) || defined(__clang__)
+    PD_ADD(PM_LANDINGS, 1);
+    PD_EVENT(PD_MOVEMENT, 2, object_index & 0xffff, motor_request->action, 0);
+#endif
     return _motor_result_pending;
 }
 static __forceinline char *biped_ground_object_get(int index)
@@ -162,6 +169,11 @@ e_motor_result biped_ground_jump_submit(long object_index, const c_motor_request
             result = _motor_result_success;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_ADD(PM_JUMP_REQUESTS, 1);
+    if (result == _motor_result_success) PD_ADD(PM_JUMPS, 1);
+    PD_EVENT(PD_MOVEMENT, 1, object_index & 0xffff, result, motor_request->m_jump.takeoff);
+#endif
     return result;
 }
 

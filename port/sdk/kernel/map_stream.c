@@ -1,6 +1,7 @@
 // Native PC map and sound reads. All game pointers stay on the consumer
 // side. The OS only sees a private block and an independent file reference.
 #include "map_stream.h"
+#include "../runtime/diagnostics.h"
 #include "map_swap.h"
 #include "xapi_io.h"
 #include "../runtime/port_runtime.h"
@@ -16,7 +17,7 @@ typedef struct {
     void *arena, *marker;
     unsigned char *destination;
     unsigned long long offset;
-    unsigned slot, logical, length, delivered, started;
+    unsigned slot, logical, length, delivered, started, enqueued;
     int cancelled;
 } stream_request;
 
@@ -103,6 +104,7 @@ static unsigned enqueue(void *arena, unsigned slot, void *file, unsigned long lo
             *free_slot = (stream_request){ .block = block, .arena = arena, .slot = slot, .offset = offset,
                 .logical = logical, .length = length, .destination = destination, .marker = marker };
             error = start(free_slot);
+            free_slot->enqueued = free_slot->started;
             if (error) {
                 port_stream_host_close(block);
                 *free_slot = (stream_request){0};
@@ -131,6 +133,8 @@ static void retire(stream_request *r, int still_running)
 // Write after releasing the stream lock. No file names or player paths are needed.
 static void report_read(unsigned error, unsigned bytes, unsigned logical)
 {
+    if (error != stream_cancelled && (error || bytes < logical)) PD_ADD(PM_STREAM_FAILURES, 1);
+    PD_EVENT(PD_STREAM, error, bytes, logical, error == stream_timeout);
     if (error == stream_timeout)
         port_write_error("port: native map read timed out. Check the game drive or try disabling Native Streaming.\n");
     else if (error == PORT_ERROR_HANDLE_EOF || (!error && bytes < logical))
@@ -161,6 +165,12 @@ static int advance(stream_request *r, unsigned *error, unsigned *bytes)
                 if (!*error) return 0;
             }
         }
+    }
+    if (port_diag_enabled()) {
+        unsigned elapsed = (unsigned)GetTickCount() - r->enqueued;
+        PD_ADD(PM_STREAM_READS, 1);
+        PD_MAX(PM_STREAM_MAX_MS, elapsed);
+        PD_EVENT(PD_LOAD, elapsed, r->delivered, r->length, *error);
     }
     *bytes = r->delivered;
     if (!*error && r->length == PORT_MAP_SWAP_HEADER_SIZE)

@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/simulation_world.obj: from the records 0x97580 0x97990 0x980e8 0x98160 0xa24c8 0xa25c0 0xa46c0 0xa6a28 0x3b53b8 0x3b5468 0x3bc948 0x3bcc90 0x3bcde8 0x3bcf48 0x3bd028 0x3bd140 0x3bd1f8 0x3bd2c8 0x3bd380 0x3bd538 0x3bd5a0 0x3bd618 0x3bd7a8 0x3bd860 0x3bd908 0x3bda30 0x3bdb40 0x3bdc90 0x3bdf98 0x3be090 0x3be188 0x3be590 0x3be658 0x3be7a0 0x3be920 0x3bed30 0x3bee08 0x3beeb0 0x3bef68 0x3bf000 0x3bf0a0 0x3bf128 0x3bf1c8 0x3bf2d0 0x3bf3d8 0x3bf4a8 0x3bf538 0x3bf610 0x3bf710 0x3bf8f8 0x3bfa48 0x3bfb50 0x3bfbb0 0x3bfd00 0x3bfd70 0x3bfde0 0x3bfe40 0x3bff68 0x3c0018 0x3d6800
 #include "simulation/simulation_watcher_types.h"
 #include "math/real_math_constants.h"
@@ -323,6 +326,10 @@ struct s_owner;
 extern "C" void simulation_world_set_out_of_sync(c_simulation_world *world, bool determinism_failure)
 {
     if (!world->m_out_of_sync) {
+#if !defined(_XBOX) || defined(__clang__)
+        PD_ADD(PM_CHECKSUM_ERRORS, 1);
+        PD_EVENT(PD_CHECKSUM, world->next_update_number, determinism_failure, world->m_world_type, 2);
+#endif
 #if !defined(_XBOX) || defined(__clang__)
         const game_globals_storage *game = tls_game_globals();
         if (game && game->options.game_mode == 1 &&

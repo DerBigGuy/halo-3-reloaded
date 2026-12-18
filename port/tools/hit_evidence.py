@@ -16,6 +16,7 @@ SCHEMA = {
          "position_updates warps peers ping_ms jitter_ms loss_permille saturated backoff throttles audio_underruns"),
     12: ("decision", "12h6f", "slot mode task weight target goal from step index length skill riding destination velocity"),
     13: ("incident", "4i", "slot code a b"),
+    19: ("recording_key", "2I", "lo hi"),
     1: ("fire", "9if", "weapon owner user slot barrel kind create forced predicted error"),
     2: ("launch", "9i15f", "weapon owner user slot kind zoom current_motion skip_cone assist "
         "origin aim ray velocity cone distribution scale"),
@@ -49,6 +50,10 @@ def decode(data):
         previous, match = h[7], h[3:7]
         pos, at = at + h[2], end
         if pos == end or data[pos] != 6:
+            continue
+        if end-pos >= HEADER.size and data[pos+3] == 14:
+            from bot_reconstruction import parse_graph
+            parse_graph(memoryview(data)[pos:end])
             continue
         while pos < end:
             if end - pos < HEADER.size:
@@ -111,6 +116,8 @@ def report(data, details=False):
         key = identity(shot)
         if key not in credits or launched[key] != 1 or result == "incomplete":
             checks["unresolved"] += 1
+        elif credits[key]["flags"] & 128:
+            checks["observation ended in flight"] += 1
         elif credits[key]["flags"] & 1:
             checks["credited with vitality decrease" if result == "damage observed"
                    else "credited without observed decrease"] += 1
@@ -128,6 +135,11 @@ def report(data, details=False):
                    credited_hits=sum(r["event"] == "resolution" and bool(r["flags"] & 1) for r in events),
                    rejected_queues=sum(r["event"] == "queue" and not r["accepted"] for r in events),
                    recovered_candidates=sum(r["event"] == "candidate" and r["recovered"] == 1 for r in events))
+    keys = [r for r in events if r["event"] == "recording_key"]
+    if len(keys) > 1:
+        raise ValueError("duplicate recording key")
+    if keys:
+        summary["recording_key"] = f'{keys[0]["hi"]:08x}{keys[0]["lo"]:08x}'
     windows = [r for r in events if r["event"] == "runtime"]
     if windows:
         summary["runtime"] = {

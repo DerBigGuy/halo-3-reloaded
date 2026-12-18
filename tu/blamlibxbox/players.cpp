@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/players.obj: from the records 0x8b370 0x8b418 0x98870 0x993f0 0xa06a0 0xa06d0 0xa0738 0xa08c0 0xa0a58 0xa1970 0xa33d8 0xa3830 0xa70c0 0xa7970 0xa79f8 0xa8208 0xa82b8 0xa8458 0xa86b0 0xd5478 0xd5bc8 0xf68c0 0xfc278 0x111498 0x117850 0x117ff8 0x131c80 0x1d7568 0x1d7578 0x1d7628 0x1d7670 0x1d7760 0x1d77c8 0x1d7868 0x1d7ae0 0x1d7c38 0x1d7cc0 0x1d7fd8 0x1d8130 0x1d8198 0x1d82b8 0x1d87d8 0x1d8af0 0x1d8bc0 0x1d8e38 0x1d91d0 0x1d9370 0x1d9478 0x1d9960 0x1d9aa0 0x1d9b70 0x1d9bd8 0x1d9c98 0x1d9df8 0x1d9ec8 0x1da0b8 0x1da3e0 0x1da4a0 0x1da9a0 0x1dab48 0x1dabd0 0x1dad90 0x1dae10 0x1db0e0 0x1dc288 0x1dc410 0x1dc448 0x1dc610 0x1dc728 0x1dc878 0x1dcd40 0x1dd280 0x1dd388 0x1dd460 0x1dd5e0 0x1dd7d8 0x1dd8d8 0x1dd9d0 0x1ddbd8 0x1ddd78 0x1dddf8 0x1de068 0x1de180 0x1de270 0x1de3a0 0x1de918 0x1dead0 0x1debe8 0x1dee60 0x1def00 0x1df078 0x1df158 0x1df410 0x1df5d8 0x1df760 0x1df898 0x1dfaf0 0x1e0460 0x1e0650 0x1e0738 0x1e0818 0x1e08b8 0x1e0958 0x1e0978 0x1e0a18 0x1e0a30 0x1f71c8 0x1f71d8 0x1f7290 0x1f7370 0x1f7410 0x1f7478 0x1f74f0 0x1f7568 0x1f7648 0x1f7700 0x1f7750 0x1f7890 0x1f7930 0x1f7948 0x201440 0x282418 0x2824a0 0x2e11e0 0x380c30 0x380da8 0x3811e8 0x381688 0x381788 0x491908 0x50ab20
 // @flags /TP /O2 /Oc
 #if !defined(_XBOX) || defined(__clang__)
@@ -1450,6 +1453,10 @@ void player_prepare_action(long player_index, struct player_action * action)
     unsigned short original_triggers = action->action_flags;
     action->flags &= ~(player->suppressed_buttons & 0x78400074);
     action->action_flags &= ~(player->previous_triggers & 0x1000);
+#if !defined(_XBOX) || defined(__clang__)
+    if (original_buttons != action->flags || original_triggers != action->action_flags)
+        PD_EVENT(PD_REJECT, 2, player_index & 15, original_buttons ^ action->flags, original_triggers ^ action->action_flags);
+#endif
     player->suppressed_buttons = (player->suppressed_buttons & ~0x78400074u) | (original_buttons & 0x78400074);
     player->previous_triggers = (player->previous_triggers & ~0x1000) | (original_triggers & 0x1000);
     bool primary = TEST_BIT(action->action_flags,0);
@@ -2794,6 +2801,9 @@ static __forceinline float players_normalize_facing(real_vector3d *vector, const
 // @address 0x1ea7f8 player_update_unit_after_teleport
 extern "C" void player_update_unit_after_teleport(long player_index, long source_index, bool teleported)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_TELEPORT, player_index & 15, teleported, source_index == -1 ? -1 : source_index & 0xffff, 0);
+#endif
     player_datum *player = player_get(player_index);
     long root_index = NONE;
     long object_index = player->unit_index;
@@ -3055,6 +3065,10 @@ extern "C" void player_handle_death(long player_index)
     long offset = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) * 0x370;
     player_datum *player = (player_datum *)(player_data->data + offset);
     long unit_index = player->unit_index;
+#if !defined(_XBOX) || defined(__clang__)
+    PD_ADD(PM_DEATHS, 1);
+    PD_EVENT(PD_DEATH, player_index & 0xffff, unit_index != -1, player->respawn_timer, 0);
+#endif
     player->ticks_without_unit = zero;
     player->dead_unit_index = unit_index;
     game_engine_spawn_influencer_record_player_death(player_index);
@@ -4531,6 +4545,27 @@ void player_submit_actions(long player_index, long unit_index, player_action *ac
 {
     player_datum *player = player_get(player_index);
     unit_datum *unit = ((unit_datum *)object_get(unit_index));
+#if !defined(_XBOX) || defined(__clang__)
+    const bool motion_sample = port_diag_enabled() && game_time_get() % 6 == 0;
+    const bool motion_local = motion_sample && player_get_first_output_user(player_index) != NONE;
+    if (motion_sample && (motion_local ? port_diag_group(0, 175) :
+            (game_time_get() % 96 == (player_index & 15) * 6 && port_diag_group(1, 175)))) {
+        const real_point3d &p = unit->object.position;
+        const real_vector3d &v = unit->object.translational_velocity;
+        const long slot = player_index & 15;
+        PD_EVENT(PD_LOCAL_MOTION, slot, pd_scaled(p.x, 100), pd_scaled(p.y, 100), pd_scaled(p.z, 100));
+        PD_EVENT(PD_SPEED, slot, pd_scaled(v.i, 100), pd_scaled(v.j, 100), pd_scaled(v.k, 100));
+        PD_EVENT(PD_CONTROL, slot, pd_scaled(action->move.x, 1000), pd_scaled(action->move.y, 1000),
+                 (unit_index & 0xffff) | (motion_local ? 0x10000 : 0x20000));
+        PD_EVENT(PD_TRAIT, slot, pd_scaled(player->traits.m_movement_traits.get_speed(), 1000),
+                 pd_scaled(player->traits.m_movement_traits.get_gravity(), 1000), unit->unit.parent_seat_index);
+    }
+#endif
+#if !defined(_XBOX) || defined(__clang__)
+    if (TEST_BIT(action->action_flags, 2))
+        PD_EVENT(PD_INTERACTION, player_index & 15, action->action_context.interaction.type,
+                 action->action_context.interaction.seat_index, unit->unit.parent_seat_index);
+#endif
 
     if (TEST_BIT(action->action_flags, 2) && player_handle_flip_interaction(player_index, &action->action_context.interaction)) {
         player_suppress_action(player_index, 0);
@@ -4591,6 +4626,11 @@ void player_submit_actions(long player_index, long unit_index, player_action *ac
     }
 
     if (unit->object.parent_object_index != NONE && unit->unit.parent_seat_index != NONE) {
+#if !defined(_XBOX) || defined(__clang__)
+        PD_ADD(PM_VEHICLE_TICKS, 1);
+        if (port_diag_enabled() && game_time_get() % 30 == (player_index & 15))
+            PD_EVENT(PD_VEHICLE, 3, unit_index & 0xffff, unit->unit.parent_seat_index, player_index & 15);
+#endif
         if (players_submit_seat_flag(unit->object.parent_object_index, unit->unit.parent_seat_index, 11) && !mover_is_in_entering_state(unit_index)) {
             bool exited = false;
             bool predicted = false;
@@ -6697,6 +6737,11 @@ void player_approve_pickup_weapon(long player_index, long weapon_index, unit_wea
             }
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_EQUIPMENT, player_index & 15, weapon_index & 0xffff,
+             pickup_result->primary[0] | (pickup_result->primary[1] << 1),
+             pickup_result->backpack[0] | (pickup_result->backpack[1] << 1));
+#endif
 }
 
 // @address 0xb0838 ?player_find_action_context@@YAXJPAUs_player_action_context@@@Z
@@ -7258,6 +7303,10 @@ bool player_spawn(long player_index, const real_point3d *position, const float *
             player->flags &= ~8;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (result) PD_ADD(PM_SPAWNS, 1);
+    PD_EVENT(PD_SPAWN, player_index & 0xffff, result, position != 0, rotation != 0);
+#endif
     return result;
 }
 

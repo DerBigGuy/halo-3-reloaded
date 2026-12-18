@@ -27,6 +27,7 @@
 //        grenades, equipment use, reloads, weapon swaps, weapon pickups, teammate support, and full objective play
 //        (CTF, Oddball, KOTH, Territories, Assault, Infection, VIP, Juggernaut, Slayer).
 #include "mp_bots.h"
+#include "../../../include/main/port_diagnostics.h"
 #include "networking/logic/port_matchmaking_search.h"
 #include "networking/logic/logic_matchmaking_composition_types.h"
 #include "networking/logic/logic_matchmaking_composition_data_types.h"
@@ -165,6 +166,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 extern "C" {
 int port_config_bot_backfill(void);
 int port_config_custom_bots(void);
+PORT_MS_ABI unsigned port_config_bot_telemetry_epoch(void);
 PORT_MS_ABI int port_config_bot_telemetry(void);
 PORT_MS_ABI int port_config_bot_voice(void);
 PORT_MS_ABI int port_config_bot_voice_feedback(void);
@@ -1866,6 +1868,7 @@ static int g_record_epoch;
 static void journey_reset_match();
 #include "mp_bots_reliability.inl"
 
+static void diag_graph_update(int node, int dest, int added);
 static void nav_add_edge(int a, int b)
 {
     if (a == b || a < 0 || b < 0 || a >= g_nav.count || b >= g_nav.count)
@@ -1878,6 +1881,7 @@ static void nav_add_edge(int a, int b)
     g_train_use_valid = false;
     if (na.neighbor_count < BOT_MAX_NEIGHBORS) {
         na.neighbors[na.neighbor_count++] = (short)b;
+        diag_graph_update(a, b, 1);
         return;
     }
     // Full: the new link takes the place of the longest one if it is shorter (the far end of a long link can
@@ -1891,8 +1895,10 @@ static void nav_add_edge(int a, int b)
             longest = i;
         }
     }
-    if (longest >= 0)
+    if (longest >= 0) {
         na.neighbors[longest] = (short)b;
+        diag_graph_update(a, b, 2);
+    }
 }
 
 // The highest step a player gets up with a jump, crouching in the air to clear the edge (as the bots do: see
@@ -2134,6 +2140,7 @@ static void nav_remove_edge(int a, int b)
             g_train_use_valid = false;
             na.neighbors[i] = na.neighbors[na.neighbor_count - 1];
             na.neighbor_count--;
+            diag_graph_update(a, b, 0);
             return;
         }
     }
@@ -6921,6 +6928,16 @@ static void tele_event(long tick, long player_abs, const char *what, long a, lon
 {
     extern void rec_incident(long, long, const char *, long, long);
     rec_incident(tick, player_abs, what, a, b);
+    if (port_diag_enabled() && what[0] == 'c') {
+        const int outcome = !strcmp(what, "crossstart") ? 1 : !strcmp(what, "crossland") ? 2 :
+                            !strcmp(what, "crossfail") ? 3 : 0;
+        if (outcome) {
+            if (outcome == 1) PD_ADD(PM_CROSSINGS, 1);
+            if (outcome == 2) PD_ADD(PM_CROSS_LANDED, 1);
+            if (outcome == 3) PD_ADD(PM_CROSS_FAILED, 1);
+            PD_EVENT(PD_TRAVERSAL, outcome, player_abs, a, b);
+        }
+    }
     bot_research_event(what, a, b);
     if (!bot_tele_on())
         return;
@@ -8144,8 +8161,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
 // Everything the watched player does in a multiplayer match, and what was around them while they did it: their
 // input every tick (where they look, move, fire, jump, crouch, melee, throw, reload, zoom, swap), their state (place,
 // speed, shields, weapon, ammunition, grenades, vehicle), and ten times a second every other player (place, facing,
-// shields, weapon, firing, in sight or not). Only on the trainer's machine (bot_trainer_enabled), whether it hosts
-// the match or not. Written to bot_training/ in the data folder, a file a minute; read by
+// shields, weapon, firing, in sight or not). Enabled by local training or Full recording permission.
+// Written to bot_training/ in the data folder, at least one chunk a minute, read by
 // port/tools/botsim/playrec.py. Nothing here changes how a bot plays: it is the material the bots' fighting is
 // measured against and set from.
 
@@ -8237,6 +8254,10 @@ static const unsigned short k_rec_version = 1;
 
 struct s_bot_recorder {
     bool active;                  // a match is being recorded
+    bool can_share;               // Full permission held continuously since recording began
+    unsigned consent_epoch;
+    unsigned record_key[2];
+    long next_marker_tick;
     long last_tick;
     long chunk_tick;              // when this chunk began
     s_rec_header header;
@@ -8254,9 +8275,15 @@ static unsigned char g_rec_buffer[sizeof(s_rec_header) + BOT_REC_BUFFER];
 
 static void rec_put(const void *record, unsigned int size)
 {
-    if (g_rec.used + size <= BOT_REC_BUFFER) {
+    if (g_rec.failed) return;
+    if (size <= BOT_REC_BUFFER - g_rec.used) {
         memcpy(g_rec_buffer + sizeof(s_rec_header) + g_rec.used, record, size);
         g_rec.used += size;
+    } else {
+        // Some records have a variable tail. Losing even one write can make the rest ambiguous.
+        g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 9, g_rec.used, size, BOT_REC_BUFFER);
     }
 }
 
@@ -8264,6 +8291,17 @@ static void rec_flush(void)
 {
     if (!g_rec.active || g_rec.used == 0)
         return;
+    // A broken base chain can never be uploaded. Keep the explicit trainer's local
+    // recording limit independent of the maximum accepted by the Live worker.
+    if (!g_rec.failed && g_rec.files >= 64 && !bot_trainer_enabled()) {
+        g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 10, g_rec.files, g_rec.used, 64);
+    }
+    if (g_rec.failed) {
+        g_rec.used = 0;
+        return;
+    }
     g_rec.header.bytes = g_rec.used;
     memcpy(g_rec_buffer, &g_rec.header, sizeof(g_rec.header));
     char name[96];
@@ -8273,27 +8311,37 @@ static void rec_flush(void)
     if (status == 0) {
         g_rec.files++;
         g_rec.bytes_written += (long)g_rec.used;
-    } else if (!g_rec.failed) {
+        ++g_rec.header.chunk;
+    } else {
         g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 11, g_rec.header.chunk, status, g_rec.used);
         char line[160];
         csnzprintf(line, sizeof(line), "mp-bots: play recorder: could not write %s (error %u)\n", name, status);
         port_write_error(line);
     }
-    g_rec.header.chunk++;
     g_rec.used = 0;
     g_rec.weapon_count = 0;
 }
 
 #include "mp_bots_evidence.inl"
+#include "mp_bots_diagnostic.inl"
 
 void rec_incident(long tick, long slot, const char *event, long a, long b)
 {
-    if (!g_rec.active || !g_rec.header.authority || slot < 0 || slot >= 16 ||
-        tick < g_evidence.incident_tick[slot]) return;
+    const bool capture = slot >= 0 && slot < 16 && g_rec.active && g_rec.header.authority &&
+                         tick >= g_evidence.incident_tick[slot];
+    if (!capture && !port_diag_enabled()) return;
     static const char *const labels[] = {"crossfail", "navstall", "crossfalse", "stuck", "intdrop",
         "planend", "legavoid", "coachpass", "pursuit", "press", "crossblock", "noroute"};
     for (int i = 0; i < (int)(sizeof(labels) / sizeof(labels[0])); ++i) {
         if (strcmp(event, labels[i]) != 0) continue;
+        if (i <= 3 || i == 11) {
+            PD_ADD(PM_BOT_FAILURES, 1);
+            if (capture) diag_graph_snapshot(tick, slot, i);
+            PD_EVENT(PD_FAILURE, 2 + i, slot, a, b);
+        }
+        if (!capture) return;
         g_evidence.incident_tick[slot] = tick + 30;
         hit_evidence::record(13, tick, -1, -1, hit_evidence::incident{(int)slot, i, (int)a, (int)b});
         break;
@@ -8306,20 +8354,34 @@ static void rec_end(void)
         return;
     bot_shots_close_all(); // shots still out when the round ended go in its last file
     rec_flush();
+    // Snapshot before optional tails. A failed tail leaves an intact baseline.
+    const bool complete = g_rec.files > 0 && !g_rec.failed;
     const bool evidence = rec_evidence_flush();
+    const bool graph = diag_graph_flush();
+    if (graph) PD_EVENT(PD_CAPTURE, 6, g_bot_diag.meta.nodes, g_bot_diag.meta.choices, g_bot_diag.meta.discarded);
+    if (complete) PD_ADD(PM_RECORD_COMPLETE, 1);
+    if (g_rec.failed && complete) PD_EVENT(PD_CAPTURE, 12, g_rec.files, evidence, graph);
+    PD_EVENT(PD_CAPTURE, 2, g_rec.failed, g_rec.files, evidence);
+    PD_EVENT(PD_QUALITY, g_evidence.counts.written, g_evidence.counts.dropped,
+             g_evidence.used, g_evidence.timeline_used);
+    if (!evidence && (g_evidence.used || g_evidence.timeline_used)) PD_ADD(PM_RECORD_OMISSIONS, 1);
     if (bot_log_enabled()) {
         char line[160];
-        csnzprintf(line, sizeof(line), "mp-bots: play recorder: match on map %ld kept, %ld files, %ld KB\n",
-            g_rec.header.map_id, g_rec.files, g_rec.bytes_written / 1024);
+        csnzprintf(line, sizeof(line), "mp-bots: play recorder: map %ld baseline %s, %ld files, %ld KB\n",
+            g_rec.header.map_id, complete ? "complete" : "incomplete", g_rec.files, g_rec.bytes_written / 1024);
         bot_log(line);
     }
     if (g_rec.files > 0) {
         bool is_trainer = bot_trainer_enabled();
         int duration_sec = (int)((g_rec.last_tick - g_rec.header.first_tick) / 30);
-        if (port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
+        PD_EVENT(PD_CAPTURE, 3, port_config_bot_telemetry(), duration_sec, bot_telemetry_min_seconds());
+        if (complete && g_rec.files <= 64 && g_rec.can_share &&
+            g_rec.consent_epoch == port_config_bot_telemetry_epoch() &&
+            port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
             port_live_bot_recording_upload(g_rec.header.map_id, g_rec.header.layout, g_rec.header.engine,
-                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1, evidence);
+                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1, (evidence ? 1 : 0) | (graph ? 2 : 0));
         } else if (!is_trainer) {
+            if (g_rec.can_share) PD_ADD(PM_RECORD_OMISSIONS, 1);
             for (long i = 0; i < g_rec.files && i < 64; i++) {
                 char name[96];
                 csnzprintf(name, sizeof(name), "bot_training/m%ld_%08lx_%03d.rec", g_rec.header.map_id,
@@ -8398,7 +8460,9 @@ static void rec_shot_write(const s_rec_shot &rec)
 static void rec_tick(const player_action *actions, unsigned long valid_mask, bool authority)
 {
     // (Not a saved film being watched: that is not the player playing.)
-    bool want_rec = bot_trainer_enabled() || port_config_bot_telemetry() >= 2;
+    const bool sharing = port_config_bot_telemetry() >= 2;
+    if (g_rec.active && (!sharing || g_rec.consent_epoch != port_config_bot_telemetry_epoch())) g_rec.can_share = false;
+    bool want_rec = bot_trainer_enabled() || sharing;
     bool playing = want_rec && !game_is_ui_shell() && tls_game_globals()->options.game_playback == 0 &&
         game_engine_running() && game_engine_in_round() &&
         game_engine_globals && player_mapping_globals;
@@ -8429,6 +8493,9 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
         ++g_diagnostic_epoch;
         memset(&g_evidence, 0, sizeof(g_evidence));
         g_rec.active = true;
+        g_rec.can_share = sharing;
+        g_rec.consent_epoch = port_config_bot_telemetry_epoch();
+        diag_graph_begin(authority);
         g_rec.header.magic = k_rec_magic;
         g_rec.header.version = k_rec_version;
         g_rec.header.header_size = (unsigned short)sizeof(s_rec_header);
@@ -8447,10 +8514,23 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
         g_rec.header.sizes[4] = (unsigned char)sizeof(s_rec_weapon);
         g_rec.header.shot_size = (unsigned char)sizeof(s_rec_shot);
         g_rec.header.evidence_version = 1;
+        if (port_diag_recording(g_rec.record_key, sharing, bot_trainer_enabled()))
+            hit_evidence::record(19, now_tick, -1, -1, hit_evidence::recording_key{g_rec.record_key[0], g_rec.record_key[1]});
+        g_rec.next_marker_tick = now_tick + 120;
+        PD_ADD(PM_RECORD_ATTEMPTS, 1);
+        PD_EVENT(PD_CAPTURE, 1, g_rec.header.map_id, g_rec.header.engine, authority);
         g_rec.chunk_tick = now_tick;
         g_rec.self_unit = NONE;
         if (bot_log_enabled())
             bot_log("mp-bots: play recorder: recording this match\n");
+    }
+    // A subsequent page must be able to prove which recording its rows belong to
+    // even after the original start marker has rolled out of the bounded history.
+    if (now_tick >= g_rec.next_marker_tick && !g_rec.failed &&
+        (g_rec.record_key[0] || g_rec.record_key[1]) && port_diag_enabled() &&
+        g_rec.consent_epoch == port_config_bot_telemetry_epoch()) {
+        PD_EVENT(PD_CAPTURE, 8, g_rec.record_key[0], g_rec.record_key[1], 1);
+        g_rec.next_marker_tick = now_tick + 120;
     }
     g_rec.last_tick = now_tick;
 
@@ -15054,6 +15134,20 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     action->facing.pitch = brain.pitch;
     action->move.x = clampf(move_fwd, -1.0f, 1.0f);
     action->move.y = clampf(move_left, -1.0f, 1.0f);
+    if (port_diag_enabled()) {
+        PD_ADD(PM_BOT_ACTIONS, 1);
+        // Rotate the sampled slot and keep related decisions on the very same tick.
+        if (now_tick % 150 == bot_slot * 9) {
+            PD_EVENT(PD_BOT, bot_slot, brain.skill_tier, brain.mode, intent_kind);
+            PD_EVENT(PD_ROUTE, bot_slot, brain.route_from_node, brain.route_step_node, brain.route_goal_node);
+            if (brain.route_idx >= 0 && brain.route_idx < brain.route_len)
+                PD_EVENT(PD_PATH, bot_slot, brain.route_idx, brain.route_len, brain.route_nodes[brain.route_idx]);
+            PD_EVENT(PD_TEAM, bot_slot, job.role, advice.shared, can_coach);
+            PD_EVENT(PD_TEMPER, bot_slot, temper.bold * 100, temper.flank * 100, temper.team * 100);
+            PD_EVENT(PD_COMBAT, bot_slot, brain.focus_why, best_enemy_unit != 0, primary_trigger > 0.0f);
+            PD_EVENT(PD_OBJECTIVE, 3, bot_slot, task.kind, task.weight);
+        }
+    }
     if (bot_tele_on()) {
         auto &trace = brain.travel_trace;
         int layers = (g_surf.ready ? 1 : 0) | (places_ready() ? 2 : 0);

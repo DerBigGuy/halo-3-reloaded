@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/replication_control_view.obj: from the records 0x41bc70 0x41bc98 0x41be00 0x41bf88 0x41c158
 // @compiler xdk6130
 #include "cseries/crt_xdk.h"
@@ -75,6 +78,16 @@ void c_replication_control_view::write_terminator_to_packet(long packet_index, c
 }
 
 // @address 0x432a90 ?read_from_packet@c_replication_control_view@@UAA?AW4e_network_read_result@@JPAVc_bitstream@@JPAUs_replication_incoming_request@@PAJ@Z
+#if !defined(_XBOX) || defined(__clang__)
+// Local receive-to-consume time only. Keep timestamps outside the replicated structures.
+// A second request in the same window must match the same decoded block, never another peer.
+struct s_diag_arrival { const void *key; unsigned arrived; };
+static s_diag_arrival g_diag_inputs[64];
+static unsigned diag_input_slot(const void *key)
+{
+    return (unsigned)(((__UINTPTR_TYPE__)key >> 4) & 63);
+}
+#endif
 e_network_read_result c_replication_control_view::read_from_packet(
     long packet_index, c_bitstream *packet, long maximum_requests, s_replication_incoming_request *requests, long *request_count)
 {
@@ -125,6 +138,13 @@ e_network_read_result c_replication_control_view::read_from_packet(
                 current_request->blocks[1].block_data = prediction;
                 current_request->blocks[0].block_size = motion ? sizeof(s_player_motion) : 0;
                 current_request->blocks[1].block_size = prediction ? sizeof(s_player_prediction) : 0;
+#if !defined(_XBOX) || defined(__clang__)
+                if (port_diag_enabled() && motion) {
+                    auto &d = g_diag_inputs[diag_input_slot(motion)];
+                    d.arrived = port_diag_timer();
+                    d.key = motion;
+                }
+#endif
                 continue;
             }
             result = _network_read_result_error;
@@ -143,6 +163,18 @@ e_network_read_result c_replication_control_view::read_from_packet(
 void c_replication_control_view::process_incoming_request(s_replication_incoming_request *request) {
     long entity_index = request->entity_index;
     if (request->blocks[0].block_data != 0) {
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_diag_enabled()) {
+            auto &d = g_diag_inputs[diag_input_slot(request->blocks[0].block_data)];
+            int us = -1;
+            if (d.key == request->blocks[0].block_data) {
+                us = (int)(port_diag_timer() - d.arrived);
+                if (us >= 0) PD_MAX(PM_INPUT_ARRIVAL_MAX_MS, (unsigned)us / 1000);
+                d.key = 0;
+            }
+            PD_EVENT(PD_ARRIVAL, entity_index, us, request->blocks[1].block_data != 0, 0);
+        }
+#endif
         memcpy(&m_motions[entity_index], request->blocks[0].block_data, sizeof(s_player_motion));
         m_pending_motion_mask |= (1 << entity_index);
     }

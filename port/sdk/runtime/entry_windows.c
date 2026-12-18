@@ -3,6 +3,7 @@
 // game's static constructors) in section order, then the game's main(). lld-link merges .CRT$X?A..Z by suffix.
 #include "../input/port_input.h"
 #include "port_config.h"
+#include "diagnostics.h"
 #include "port_runtime.h"
 
 typedef int(__cdecl *port_c_init)(void);
@@ -43,6 +44,7 @@ void port_write_error(const char *text)
 // Every way out of the process but a return from main: no controller is left vibrating.
 void port_exit(int code)
 {
+    port_diag_finish(code, 0);
     port_input_hardware_shutdown();
     _exit(code);
 }
@@ -64,6 +66,7 @@ void __cdecl port_entry(void)
     port_install_crash_handler();
     port_protect_poisoned_data();
     port_config_init();
+    port_diag_boot();
     int trace = getenv("PORT_TRACE_INIT") != 0;
     for (port_c_init *init = &port_xi_a + 1; init < &port_xi_z; init++) {
         if (*init != 0 && (*init)() != 0)
@@ -81,8 +84,10 @@ void __cdecl port_entry(void)
         if (*init != 0)
             (*init)();
     }
+    PD_EVENT(PD_MAIN, 0, 0, 0, 0);
     port_write_error("port: entering main()\n");
     int code = main();
+    port_diag_finish(code, 1);
     port_exit_flush();
     port_input_hardware_shutdown();
     port_run_atexit();

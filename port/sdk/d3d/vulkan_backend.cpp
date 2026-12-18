@@ -1,6 +1,10 @@
 // port/sdk/d3d: the Vulkan 1.3 backend (see vulkan_backend.h). Host C++: no exceptions, RTTI or dynamic
 // initializers; the C library through gpu_crt.h; Vulkan through vulkan_mini.h and the loader opened at run time.
 #include "vulkan_internal.h"
+#include "../runtime/diagnostics.h"
+
+// The opt-in recorder samples sparse GPU spans without enabling verbose developer pass logs.
+static bool g_diag_only_passes;
 #include "vulkan_host.h"
 #include "../runtime/port_runtime.h"
 
@@ -197,6 +201,8 @@ static void note_memory_failure(s_vulkan_backend *backend, VkResult result)
         result != VK_ERROR_FRAGMENTATION && result != VK_ERROR_FRAGMENTED_POOL &&
         result != VK_ERROR_OUT_OF_POOL_MEMORY)
         return;
+    PD_ADD(PM_MEMORY_FAILURES, 1);
+    PD_EVENT(PD_ALLOCATION, 2, 0, result, 0);
     if (__atomic_fetch_add(&backend->memory_failures, 1u, __ATOMIC_RELAXED) != 0)
         return;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
@@ -213,6 +219,9 @@ static void note_memory_failure(s_vulkan_backend *backend, VkResult result)
         for (uint32_t t = 0; t < memory.memoryTypeCount; t++)
             if (memory.memoryTypes[t].heapIndex == i)
                 flags |= memory.memoryTypes[t].propertyFlags;
+        if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            PD_EVENT(PD_DEVICE_MEMORY, i, memory.memoryHeaps[i].size >> 20,
+                     budget.heapUsage[i] >> 20, budget.heapBudget[i] >> 20);
         vulkan_log(backend, "vulkan: first driver memory failure (%s): heap %u (%s%s) %u MiB, used %u of %u MiB budget",
                    vulkan_result_string(result), i,
                    (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "VRAM" : "system",
@@ -2025,8 +2034,12 @@ static VkResult create_command_objects(s_vulkan_backend *backend)
     // (or 256 timestamps when HALO3_GPU_PASS_TRACE is set for per-pass GPU timing).
     backend->gpu_frame_ms = -1.0f;
     int32_t pass_trace_setting = 0;
-    if (environment_integer("HALO3_GPU_PASS_TRACE", &pass_trace_setting) && pass_trace_setting > 0)
+    const bool explicit_pass_trace = environment_integer("HALO3_GPU_PASS_TRACE", &pass_trace_setting);
+    g_diag_only_passes = !explicit_pass_trace && port_diag_enabled();
+    if (explicit_pass_trace && pass_trace_setting > 0)
         backend->pass_trace_period = pass_trace_setting == 1 ? 120u : (uint32_t)pass_trace_setting;
+    else if (g_diag_only_passes)
+        backend->pass_trace_period = 300u;
     if (result == VK_SUCCESS && vk.vkCreateQueryPool != 0 && vk.vkCmdWriteTimestamp != 0 &&
         backend->properties.limits.timestampPeriod > 0.0f) {
         uint32_t family_count = 0;
@@ -2169,6 +2182,8 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
             query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
             query.pNext = &budget;
             backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+            PD_EVENT(PD_DEVICE_MEMORY, bar_heap_index, bar_budget >> 20, budget.heapUsage[bar_heap_index] >> 20,
+                     budget.heapBudget[bar_heap_index] >> 20);
             if (budget.heapBudget[bar_heap_index] != 0 && budget.heapBudget[bar_heap_index] < bar_budget)
                 bar_budget = budget.heapBudget[bar_heap_index];
         }
@@ -2178,6 +2193,8 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
             if ((backend->memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
                 backend->memory_properties.memoryHeaps[i].size > vram)
                 vram = backend->memory_properties.memoryHeaps[i].size;
+        if (!backend->memory_budget || bar_heap_index >= VK_MAX_MEMORY_HEAPS)
+            PD_EVENT(PD_DEVICE_MEMORY, -1, vram >> 20, -1, -1);
         backend->buffer_pool_limit = vram > (2048ull << 20) ? VULKAN_BUFFER_POOL_BYTES : VULKAN_BUFFER_POOL_BYTES / 4u;
         // Without ReBAR the CPU-visible window of VRAM is small (256 MiB) and the driver needs it for its own objects:
         // shader code, descriptor pools, command chunks. Filled by the game, those fail (pipelines with
@@ -2230,6 +2247,7 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
             memset(ring.buffer->mapped, 0, VULKAN_STAGING_RING_BYTES);
     }
     const VkPhysicalDeviceProperties &properties = backend->properties;
+    PD_EVENT(PD_GPU, properties.vendorID, properties.deviceID, properties.driverVersion, properties.apiVersion);
     vulkan_log(backend, "vulkan: using %s (%s, Vulkan %u.%u.%u)%s%s", properties.deviceName,
                device_type_name(properties.deviceType), VK_API_VERSION_MAJOR(properties.apiVersion),
                VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion),
@@ -5602,12 +5620,14 @@ extern "C" VkResult vulkan_frame_begin(s_vulkan_backend *backend)
                         order[i] = i;
                         sum_us += us;
                     }
-                    vulkan_log(backend, "gpass: frame %u total=%u.%03ums sum_spans=%u.%03ums spans=%u",
-                               frame.serial, total_us / 1000u, total_us % 1000u, sum_us / 1000u, sum_us % 1000u, n);
-                    for (uint32_t i = 0; i < n; i++) {
-                        const s_vulkan_gpu_pass_span &sp = frame.pass_trace_spans[i];
-                        vulkan_log(backend, "gpass:   #%02u %22s %4ux%4u fmt=%3u draws=%4u %6u us",
-                                   i, sp.kind ? sp.kind : "?", sp.w, sp.h, sp.fmt, sp.draws, span_us[i]);
+                    if (!g_diag_only_passes) {
+                        vulkan_log(backend, "gpass: frame %u total=%u.%03ums sum_spans=%u.%03ums spans=%u",
+                                   frame.serial, total_us / 1000u, total_us % 1000u, sum_us / 1000u, sum_us % 1000u, n);
+                        for (uint32_t i = 0; i < n; i++) {
+                            const s_vulkan_gpu_pass_span &sp = frame.pass_trace_spans[i];
+                            vulkan_log(backend, "gpass:   #%02u %22s %4ux%4u fmt=%3u draws=%4u %6u us",
+                                       i, sp.kind ? sp.kind : "?", sp.w, sp.h, sp.fmt, sp.draws, span_us[i]);
+                        }
                     }
                     // Top 10 heaviest spans (insertion sort on indices)
                     for (uint32_t i = 1; i < n; i++) {
@@ -5620,16 +5640,25 @@ extern "C" VkResult vulkan_frame_begin(s_vulkan_backend *backend)
                         order[j] = key;
                     }
                     const uint32_t top = n < 10u ? n : 10u;
-                    vulkan_log(backend, "gpass: top %u:", top);
+                    if (!g_diag_only_passes) vulkan_log(backend, "gpass: top %u:", top);
                     for (uint32_t k = 0; k < top; k++) {
                         const uint32_t idx = order[k];
                         const s_vulkan_gpu_pass_span &sp = frame.pass_trace_spans[idx];
-                        vulkan_log(backend, "gpass:   top%u #%02u %22s %4ux%4u fmt=%3u draws=%4u %6u us",
+                        if (k < 4 && port_diag_enabled()) {
+                            // Only a fixed engine pass label, never a shader or asset name, determines this ID.
+                            unsigned id = 2166136261u;
+                            for (const char *s = sp.kind; s && *s; ++s) id = (id ^ (unsigned char)*s) * 16777619u;
+                            PD_MAX(PM_GPU_PASS_WORST_US, span_us[idx]);
+                            PD_EVENT(PD_GPU_PASS, frame.serial, id, sp.draws, span_us[idx]);
+                        }
+                        if (!g_diag_only_passes) vulkan_log(backend, "gpass:   top%u #%02u %22s %4ux%4u fmt=%3u draws=%4u %6u us",
                                    k + 1u, idx, sp.kind ? sp.kind : "?", sp.w, sp.h, sp.fmt, sp.draws, span_us[idx]);
                     }
                 }
             }
         }
+        if (port_diag_enabled() && backend->gpu_frame_ms >= 0 && backend->gpu_frame_ms < 1000000.0f)
+            PD_MAX(PM_GPU_WORST_US, (unsigned)(backend->gpu_frame_ms * 1000.0f));
         frame.timestamps_written = 0;
     }
     result = vk.vkResetCommandPool(backend->device, frame.command_pool, 0);
@@ -6048,7 +6077,7 @@ extern "C" void vulkan_cmd_set_scissor(s_vulkan_backend *backend, int32_t x, int
 static uint32_t pass_trace_begin(s_vulkan_backend *backend, VkCommandBuffer command_buffer, const char *kind,
                                  uint32_t w, uint32_t h, uint32_t fmt)
 {
-    if (__builtin_expect(backend->pass_trace_period == 0, 1))
+    if (__builtin_expect(backend->pass_trace_period == 0, 1) || (g_diag_only_passes && !port_diag_enabled()))
         return 0;
     s_vulkan_frame &frame = backend->frames[backend->frame_index];
     if ((frame.serial % backend->pass_trace_period) != 0)

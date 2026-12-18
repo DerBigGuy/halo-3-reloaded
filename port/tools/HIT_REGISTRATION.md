@@ -6,7 +6,16 @@ The distributed host also charges firing error once for a locally queued BR or c
 
 ## Community recordings
 
-Full Recording adds an optional final BREC chunk for human BR, carbine, sniper and beam rifle fire.
+Full Recording adds an optional BREC chunk for human BR, carbine, sniper and beam rifle fire.
+A separate bot navigation and decision chunk may follow. Shot state bit 128 means observation closed
+before the outcome window elapsed. Keep those shots separate from misses. See [Telemetry](TELEMETRY.md)
+for the event limits, recording link and recovery rules.
+
+In Game Diagnostics, `near_aim_without_credit` requires an identifiable human shot, a linked outcome
+with no player damage credit, a visible target and less than one degree of measured error to the
+target's chest. The stored value is truncated to tenths, so only 0 through 9 qualify. Missing firing
+samples and incomplete observations cannot qualify. Use this screen to select incidents. It does
+not establish a hitbox intersection, an unobstructed projectile or a registration fault.
 Local trainer recordings can also include it. The summary setting sends no projectile trace. Hosts observe
 human shooters and clients observe their own local slot. The setting on the recording machine controls upload.
 The existing match metadata identifies the build. No extra identity fields or network messages are required.
@@ -54,4 +63,4 @@ python -B port/tools/hitreg.py match.log --user 0 --details
 - The reader groups results per launched projectile. A penetrating round can touch several objects. Inspect the individual damage lines for each target. A missing damage event, target removal, unchanged raw vitality or an incomplete recording each needs separate review. Prediction alone cannot confirm host damage.
 - Compare a suspicious case against the host log and the firing frame. An aim sample from a later tick can have a different direction. A centre-screen reticle cannot establish the final projectile ray.
 
-The offline checks in `port/tools/tests/hit_registration.cpp` use translated test shapes. The trace reader and display setting have independent fixtures. The Windows commands are in `.github/workflows/beta-regression.yml`.
+The offline checks in `port/tools/tests/hit_registration.cpp` use translated test shapes. The shot observer fixture feeds the production firing, early damage, delayed damage and closure routines with controlled player and visibility inputs. The trace reader and display setting have independent fixtures. The Windows commands are in `.github/workflows/beta-regression.yml`.

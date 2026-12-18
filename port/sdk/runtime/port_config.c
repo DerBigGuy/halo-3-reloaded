@@ -10,6 +10,7 @@
 // section it lacks at the end of the file), and a new file has every setting under a comment saying what it does.
 #include "port_config.h"
 #include "config_host.h"
+#include "diagnostics.h"
 #include "port_runtime.h"
 #include "../kernel/storage.h"
 #include "../kernel/storage_host.h"
@@ -73,6 +74,7 @@ static const char *const k_antialiasings[] = { "off", "fxaa", "smaa", 0 };
 static const char *const k_aspect_ratios[] = { "auto", "16:9", "16:10", "21:9", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
 static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
+static const char *const k_diagnostic_modes[] = { "off", "local", "share", 0 };
 static const char *const k_bot_telemetry_modes[] = { "off", "summary", "full", 0 };
 static const char *const k_kbm_presets[] = { "modern", "classic", 0 }; // port_kbm_preset's order
 static const char *const k_controller_aimings[] = { "original", "modern", 0 };
@@ -172,8 +174,10 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
     { k_section_network, "custom_bots", "HALO3_CUSTOM_BOTS", k_kind_number, 1, 0, 15, 0, "0",
       "number of built-in bots to add to your Custom Games lobby when hosting (0 to 15)" },
+    { k_section_network, "diagnostics", "HALO3_DIAGNOSTICS", k_kind_choice, 1, 0, 0, k_diagnostic_modes, "off",
+      "diagnostics: off (default), local, or share numeric stability, performance and gameplay data (restart to enable)" },
     { k_section_network, "bot_telemetry", "HALO3_BOT_TELEMETRY", k_kind_choice, 1, 0, 0, k_bot_telemetry_modes, "summary",
-      "bot research: summary (default, match stats linked by player hash), off, or full (playback, bot decisions, shot, input, timing, audio underrun and connection diagnostics)" },
+      "bot research: summary (default, match stats linked by player hash), off, or full (playback, route graphs, bot decisions, shot, input, timing, audio underrun and connection diagnostics)" },
     { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_network, "lobby_friends", "HALO3_LOBBY_FRIENDS", k_kind_flag, 1, 0, 0, 0, "0",
@@ -258,6 +262,7 @@ static int exported(int setting)
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
+           setting != PORT_SETTING_DIAGNOSTICS &&
            setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS &&
            setting != PORT_SETTING_CAMPAIGN_PREDICTED &&
 #if defined(_WIN32)
@@ -290,6 +295,7 @@ static struct {
     int portable;
     int crlf;               // write line ends as CRLF (a new file on Windows, or a file that has them)
     unsigned long revision; // port_config_revision
+    unsigned telemetry_epoch; // invalidate delayed uploads across any permission change
     char path[PORT_STORAGE_PATH];      // halo3.ini, "" when none is in use
     char directory[PORT_STORAGE_PATH]; // its folder: where a relative path starts
     char root[PORT_STORAGE_PATH];      // the portable game folder, "" when not portable
@@ -1431,11 +1437,15 @@ int port_config_set(int setting, const char *value)
     int changed = 0;
     if (!g_config.locked[setting] && !same(g_config.value[setting], normal)) {
         copy_string(g_config.value[setting], PORT_CONFIG_VALUE, normal);
+        if (setting == PORT_SETTING_BOT_TELEMETRY)
+            __atomic_fetch_add(&g_config.telemetry_epoch, 1u, __ATOMIC_RELEASE);
         changed = 1;
         if (k_settings[setting].live)
             __atomic_store_n(&g_config.revision, g_config.revision + 1, __ATOMIC_RELEASE);
     }
     config_unlock();
+    if (changed && setting == PORT_SETTING_DIAGNOSTICS) port_diag_revoke();
+    if (changed && setting < PORT_SETTING_BINDING_FIRST) PD_EVENT(PD_SETTINGS, setting, 0, 0, 0);
     return changed;
 }
 
@@ -1776,6 +1786,20 @@ PORT_MS_ABI void port_config_set_custom_bots(int count)
     number_text((unsigned long)count, value);
     if (port_config_set(PORT_SETTING_CUSTOM_BOTS, value) > 0)
         port_config_save();
+}
+
+PORT_MS_ABI int port_config_diagnostics(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_DIAGNOSTICS, value);
+    config_unlock();
+    return same(value, "share") ? 2 : same(value, "local") ? 1 : 0;
+}
+
+PORT_MS_ABI unsigned port_config_bot_telemetry_epoch(void)
+{
+    return __atomic_load_n(&g_config.telemetry_epoch, __ATOMIC_ACQUIRE);
 }
 
 PORT_MS_ABI int port_config_bot_telemetry(void)

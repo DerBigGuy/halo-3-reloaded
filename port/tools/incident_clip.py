@@ -19,6 +19,13 @@ def clip(raw, tick, radius=150):
         start = at + h[2]
         header = bytearray(raw[at:start])
         at = end
+        if end - start >= HEADER.size and raw[start] == 6 and raw[start+3] == 14:
+            # Graph, node revisions and ranked decisions form one independently validated unit.
+            struct.pack_into("<H", header, 24, count)
+            chunks.extend(header)
+            chunks.extend(raw[start:end])
+            count += 1
+            continue
         payload = bytearray()
         written = 0
         while start < end:
@@ -42,10 +49,10 @@ def clip(raw, tick, radius=150):
                 t = tick if kind == 4 else struct.unpack_from("<i", raw, start+4)[0]
             if not size or start+size > end:
                 raise ValueError("invalid record length")
-            if abs(t-tick) <= radius:
+            if (kind == 6 and event == 19) or abs(t-tick) <= radius:
                 payload.extend(raw[start:start+size])
                 written += kind == 6
-                kept += kind != 4
+                kept += kind != 4 and (kind != 6 or event != 19)
             start += size
         if payload:
             struct.pack_into("<H", header, 24, count)

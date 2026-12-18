@@ -5,6 +5,7 @@
 // and other XShow* calls show its pages. Controllers are the window's keyboard and mouse and the host's gamepads
 // (port/sdk/input/port_input.h).
 #include "../input/port_input.h"
+#include "../runtime/diagnostics.h"
 #include "../online/live.h"
 #include "../runtime/port_config.h"
 #include "../runtime/port_window.h"
@@ -667,6 +668,15 @@ int port_xam_controller_connected(unsigned long user)
     return user < PORT_INPUT_USER_COUNT ? controller_connected((port_dword)user) : 0;
 }
 
+// Record only attachment, focus and guide interception changes, never key or button contents.
+static void diag_input_state(unsigned user, unsigned state)
+{
+    static unsigned last[PORT_INPUT_USER_COUNT];
+    if (!port_diag_enabled() || __atomic_exchange_n(&last[user], state, __ATOMIC_RELAXED) == state) return;
+    PD_ADD(PM_DEVICE_CHANGES, 1);
+    PD_EVENT(PD_DEVICE, user, state != 1, (state & 4) != 0, (state & 8) != 0);
+}
+
 port_dword XamInputGetState(port_dword user_index, port_dword flags, void *state)
 {
     (void)flags;
@@ -674,6 +684,7 @@ port_dword XamInputGetState(port_dword user_index, port_dword flags, void *state
         return PORT_ERROR_BAD_ARGUMENTS;
     port_input_gamepad gamepad;
     if (!controller_attached(user_index, controller_state(user_index, &gamepad))) {
+        diag_input_state(user_index, 1);
         g_controllers[user_index].guide_down = 0;
         __atomic_store_n(&g_held[user_index], 0, __ATOMIC_RELEASE);
         guide_controller_lost(user_index);
@@ -696,6 +707,8 @@ port_dword XamInputGetState(port_dword user_index, port_dword flags, void *state
         guide_button(user_index);
     gamepad.buttons &= (unsigned short)~PORT_XINPUT_GUIDE;
     const int dialog = __atomic_load_n(&g_ui, __ATOMIC_ACQUIRE) != k_ui_none;
+    diag_input_state(user_index, 2u | (focused ? 4u : 0u) | (dialog ? 8u : 0u));
+    if (dialog || !focused) PD_ADD(PM_INPUT_BLOCKED, 1);
     if (user_index == 0 && (dialog || !focused))
         port_input_keyboard_suppress(); // the keyboard's game actions too (port_input.h)
     if (dialog) {

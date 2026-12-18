@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // objectslibxbox/vehicles.obj: from the records 0xa1ad0 0xa9548 0xd2188 0xd80b8 0xdb830 0xdb930 0xdc2a8 0xed628 0xedce8 0xee8c8 0x353b30 0x353c28 0x353db8 0x353e50 0x354260 0x3542a0 0x354338 0x354410 0x354668 0x354898 0x3548e8 0x3671a0
 // @flags /TP /O2 /Oc
 #include "models/model_damage_info.h"
@@ -728,6 +731,9 @@ static __forceinline void vehicles_process_suspension_channels(c_animation_manag
             if ((unsigned long)iterator.suspension_index <= 31)
             {
                 unsigned char weight = vehicle->vehicle.suspension_weights[iterator.suspension_index];
+#if !defined(_XBOX) || defined(__clang__)
+                PD_EVENT(PD_WHEEL, object_index & 0xffff, iterator.suspension_index, weight, 0);
+#endif
                 float ratio = weight == 255 ? 1.0f : (float)(long)weight * 0.003921569f;
                 vehicle_impulse_channel_node_preprocess_callback(
                     object_index, render_model, &suspension, ratio, 0.0f, 1.0f, data);

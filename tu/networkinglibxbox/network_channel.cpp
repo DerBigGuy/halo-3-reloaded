@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/network_channel.obj: from the records 0x417e48 0x417fc0 0x418148 0x418210 0x418588 0x418658 0x4186d8 0x4189c8 0x418e00 0x418e60 0x419068 0x419160 0x4191c8 0x419330 0x419360
 // @flags /TP /O2 /Oc
 // @address 0x42ec50 ?establish@c_network_channel@@QAAXK@Z
@@ -155,6 +158,8 @@ void c_network_channel::close(e_network_channel_closure_reason closure_reason)
     if (simulation_attached() && !closed())
     {
         unsigned long now = network_channel_time_get();
+        PD_ADD(PM_DISCONNECTS, 1);
+        PD_EVENT(PD_DISCONNECT, closure_reason, now - last_activity_time(_network_channel_activity_receive_packet), 0, 0);
         char text[192];
         csnzprintf(text, sizeof(text),
             "port: simulation channel: close reason=%d id=%lu peer_id=%lu last_receive_ms=%lu network_ms=%lu\n",
@@ -220,6 +225,11 @@ void c_network_channel::update_packet_delivery()
             if (channel->m_state == _network_channel_state_established)
                 channel->establish_connection();
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (packet_event == _network_packet_event_delivered_late) PD_ADD(PM_PACKET_LATE, 1);
+        if (packet_event == _network_packet_event_lost) PD_ADD(PM_PACKET_LOSS, 1);
+        PD_EVENT(PD_CHANNEL, packet_event, size_on_wire, round_trip_msec, simulation_attached());
+#endif
         m_observer->handle_packet_event(this, packet_event, sequence_number, size_on_wire, round_trip_msec);
         if (packet_event == _network_packet_event_acknowledged)
         {

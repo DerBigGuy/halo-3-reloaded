@@ -51,6 +51,11 @@ jobs:
           python -B port/tools/tests/hit_evidence.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B port/tools/tests/telemetry_collect.py
+      - name: Check diagnostic capture, replay, authenticated uploads and archive receipts
+        run: |
+          python -B port/tools/tests/bot_reconstruction.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/game_diagnostics.py --server
       - name: Verify telemetry defaults and saved opt-outs
         run: |
           clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe

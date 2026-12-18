@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/scenario_trigger_volumes.obj: from the records 0xac230 0xac2e8 0xe0e18 0x19a0e0 0x1c17d0 0x1c18a0
 // @flags /TP /O2 /Oc
 #include "memory/data_types.h"
@@ -106,6 +109,10 @@ bool scenario_trigger_volume_test_object(long trigger_volume_index, long object_
         if (scenario_trigger_volume_test_point(trigger_volume_index, position))
             result = true;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (result) PD_ADD(PM_TRIGGER_VOLUMES, 1);
+    PD_EVENT(PD_VOLUME, trigger_volume_index, result, object_index & 0xffff, 0);
+#endif
     return result;
 }
 
@@ -128,6 +135,10 @@ bool scenario_trigger_volume_test_players_all(long trigger_volume_index)
             }
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (result && found_player) PD_ADD(PM_TRIGGER_VOLUMES, 1);
+    PD_EVENT(PD_VOLUME, trigger_volume_index, result && found_player, found_player, 1);
+#endif
     return result && found_player;
 }
 

@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/game_engine.obj: from the records 0x80000 0xa7888 0xc4020 0xf5268 0xf6048 0x112380 0x117508 0x12c708 0x12cc30 0x12cd58 0x12f628 0x1ceb10 0x1ced38 0x1d2e28 0x200d68 0x2025e8 0x205e80 0x205e90 0x205fc8 0x2063d8 0x2064e0 0x206560 0x206868 0x2068d8 0x206c00 0x206ce0 0x206d98 0x206e50 0x206f00 0x206f90 0x207080 0x207148 0x2071f0 0x207248 0x2072b0 0x207368 0x2074a8 0x2075a8 0x207780 0x2077f0 0x207890 0x2078f8 0x207960 0x207a78 0x207b38 0x207bf0 0x208008 0x208080 0x2084a0 0x208550 0x2085c8 0x208668 0x2086c8 0x208758 0x208bb0 0x208c38 0x208d20 0x208da0 0x208e80 0x208f08 0x209018 0x209148 0x2094c8 0x209710 0x209a00 0x209dc8 0x209ef0 0x209f60 0x20a158 0x20a238 0x20a290 0x20a3e8 0x20a480 0x20a4b8 0x20a500 0x20a588 0x20a6c0 0x20aa68 0x20ac98 0x20af70 0x20b4b8 0x20bbf8 0x20bd50 0x20bd88 0x20bf98 0x20c140 0x20c1a8 0x20c330 0x20c4a0 0x20c538 0x20c620 0x20c6a8 0x20c798 0x20c8a8 0x20cb18 0x20cc50 0x20cd78 0x20cdf8 0x20ce68 0x20cf08 0x20cf40 0x20cfe0 0x20cff8 0x20d018 0x29acb8 0x350f90 0x46f498 0x479060 0x491c10
 // @flags /TP /O2
 #include "units/unit_seat_flags.h"
@@ -1013,6 +1016,9 @@ bool game_engine_adjust_player_score(long player_index, long adjustment)
     bool result = false;
     if (game_engine_in_round() && player_index != -1) {
         long absolute_index = player_index & 0xffff;
+#if !defined(_XBOX) || defined(__clang__)
+        PD_EVENT(PD_OBJECTIVE, 1, absolute_index, adjustment, 0);
+#endif
         player_datum *player = player_get(player_index);
         game_engine_get_statborg()->adjust_player_stat(absolute_index, _statborg_entry_score, (short)adjustment, 6, false);
         result = true;
@@ -1037,6 +1043,9 @@ void game_engine_adjust_team_score_for_composition(e_game_team team)
 /* natural 0x208da0 */
 void game_engine_end_round_internal(bool skip_event)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_OBJECTIVE, 2, -1, skip_event, 0);
+#endif
     game_globals_storage *globals = game_globals;
     if (!thread_state_test())
         game_engine_globals->desired_game_engine_state = 2;
@@ -1141,6 +1150,11 @@ void game_engine_end_round_with_winner(long winner, bool end_game, e_game_engine
         end_condition = game_engine_end_condition_game_end_rounds_exceeded;
         end_game = true;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_ADD(PM_ROUND_ENDS, 1);
+    PD_EVENT(PD_MATCH, game_engine_get_type(), winner, end_game, end_condition);
+    PD_EVENT(PD_SCORE, game_engine_globals->round_index, winner, winner_score, game_engine_has_teams());
+#endif
     if (end_game) {
         game_engine_end_round_internal(true);
         game_engine_end_game(end_condition);
@@ -3963,6 +3977,10 @@ extern "C" void game_engine_spawn_variant_objects(void *map_variant_data)
 // @address 0x216cb0 ?game_engine_initialize_for_new_round@@YAXXZ
 void game_engine_initialize_for_new_round(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (game_engine_globals) PD_EVENT(PD_MODE, game_engine_get_type(), game_engine_globals->round_index,
+                                      game_engine_globals->game_engine_index, game_engine_has_teams());
+#endif
     unsigned long lock = _internal_halt_render_thread_and_lock_resources("..\\game\\game_engine.cpp", 620);
     s_game_engine_globals *globals = game_engine_globals;
     if (current_game_engine_entry() != 0)

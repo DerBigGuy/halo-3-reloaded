@@ -13,6 +13,7 @@
 // 100 ms), frames that arrive after their turn are dropped, and a buffer that holds more than it needs (its low point
 // over a second above 40 ms, or 240 ms at any time) is decoded ahead without playing to bring the delay back.
 #include "xhv_voice.h"
+#include "../runtime/diagnostics.h"
 #include "xhv_host.h"
 #include "xhv_codec.h"
 #include "bot_voice.h"
@@ -728,6 +729,9 @@ unsigned PORT_MS_ABI xhv_voice_remote_submit(unsigned slot, const unsigned char 
         accepted++;
     }
     atomic_store(&t->write, write);
+    PD_ADD(PM_VOICE_PACKETS, accepted);
+    PD_ADD(PM_VOICE_DROPS, packets - accepted);
+    PD_EVENT(PD_VOICE, 0, packets, accepted, 0);
     if (accepted != 0)
         atomic_store(&t->packets_received, t->packets_received + accepted);
     atomic_store(&t->last_arrival, xhv_host_time_ms() | 1u); // never 0, which means "never"

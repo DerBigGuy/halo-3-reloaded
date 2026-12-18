@@ -252,6 +252,12 @@ static bool bot_intent_allow_cover_repick(int abs_idx, long unit_index, long now
 
 // Unified scored intent arbiter: chooses one winning intent from `cands[0..count-1]` using utility scoring,
 // commitment hysteresis, anti-reversal damping, and immediate emergency interrupts.
+// Centi-utility values preserve the individual score adjustments without storing the bot's name.
+struct s_diag_option { unsigned char kind, flags; short base, leaning, score; };
+static bool diag_want_intent();
+static void diag_intent(int slot, int tick, const real_point3d &pos, const real_vector3d &v,
+    const s_diag_option *options, int n, int selected, int best, int reason, const s_bot_intent_cand &winner);
+
 static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const real_point3d &my_pos,
     const real_vector3d &my_vel, bool carried, int task_kind, bool just_stuck, bool emergency_interrupt,
     const s_bot_intent_cand *cands, int count, s_bot_intent_cand *out_win)
@@ -348,6 +354,8 @@ static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const
     float vdx = (vspd > 0.65f) ? (my_vel.i / vspd) : 0.0f;
     float vdy = (vspd > 0.65f) ? (my_vel.j / vspd) : 0.0f;
 
+    s_diag_option diag[13];
+    const bool diagnosing = diag_want_intent() && count <= 13;
     int best_idx = -1;
     float best_eval = -1e9f;
     for (int i = 0; i < count; i++) {
@@ -392,6 +400,11 @@ static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const
             }
         }
 
+        if (diagnosing) {
+            diag[i] = {(unsigned char)c.kind, (unsigned char)((c.emergency ? 1 : 0) | (i == resume ? 2 : 0)),
+                (short)clampf(c.score * 100, -32767, 32767), (short)clampf(leaning * 100, -32767, 32767),
+                (short)clampf(eval * 100, -32767, 32767)};
+        }
         if (bot_play_log_on() && abs_idx>=0 && abs_idx<16) {
             auto &f=g_record_current[abs_idx];
             if (f.tick==now_tick && f.unit==unit_index && f.candidate_count<13)
@@ -416,18 +429,21 @@ static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const
     {
         // Only preempt mid-stride if the new candidate is genuinely much better (+1.1 utility).
         bool found_cur = false;
+        int retained = -1;
         float cur_score = -1e9f;
         for (int i = 0; i < count; i++) {
             if (cands[i].kind == s.cur_kind &&
                 (cands[i].sub_id == s.cur_sub_id || vec_dist_2d(cands[i].target, s.cur_pos) < 4.5f))
             {
                 found_cur = true;
+                retained = i;
                 cur_score = cands[i].score;
                 *out_win = cands[i];
                 break;
             }
         }
         if (found_cur && win.score < cur_score + 1.10f) {
+            if (diagnosing) diag_intent(abs_idx, now_tick, my_pos, my_vel, diag, count, retained, best_idx, 2, *out_win);
             s.cur_pos = out_win->target;
             s.cur_mode = out_win->mode;
             s.cur_holding = out_win->holding;
@@ -454,6 +470,9 @@ static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const
     *out_win = win;
     bool same_as_cur = (win.kind == s.cur_kind &&
         (win.sub_id == s.cur_sub_id || vec_dist_2d(win.target, s.cur_pos) < 4.5f));
+    if (diagnosing)
+        diag_intent(abs_idx, now_tick, my_pos, my_vel, diag, count, best_idx, best_idx,
+                    best_idx == resume ? 3 : !same_as_cur ? 1 : cur_stalled ? 4 : 0, win);
     if (!same_as_cur || cur_arrived || !cur_valid) {
         s.cur_kind = win.kind;
         s.cur_sub_id = win.sub_id;

@@ -17,7 +17,7 @@ struct s_rec_shot {               // type 5: a shot from a player's weapon, writ
     unsigned char type;
     unsigned char abs;            // who fired
     unsigned char state;          // 1 landed on a player, 2 that player was an enemy, 4 the firer is a bot,
-                                  // 8 zoomed, 16 in a vehicle, 32 the enemy aimed at was in sight, 64 crouched
+                                  // 8 zoomed, 16 in a vehicle, 32 enemy in sight, 64 crouched, 128 incomplete
     signed char victim;           // who it landed on (-1: nobody)
     long tick;                    // when it was fired
     unsigned short weapon_def;    // what the firer held (0xFFFF none)
@@ -69,16 +69,32 @@ static s_bot_shots g_shots;
 static void rec_shot_weapon(long weapon_index);
 static void rec_shot_write(const s_rec_shot &rec);
 
+// Low four bits are the match slot. Retain the game's 16-bit shot identifier even
+// when the projectile and the damage credit arrive on different updates.
+static inline int bot_shot_diag_id(const s_bot_shot &shot)
+{
+    // Visibility alone can describe an enemy up to 25 degrees away. The error
+    // byte is rounded down, so 10 includes observations outside one degree.
+    const bool near_aim = shot.rec.target >= 0 && (shot.rec.state & 32) && shot.rec.err < 10;
+    return (1 << 24) | ((int)shot.id << 8) | (near_aim ? 32 : 0) |
+           ((shot.rec.state & 4) ? 16 : 0) | (shot.rec.abs & 15);
+}
+
 static void bot_shot_close(s_bot_shot &shot)
 {
     if (!shot.open)
         return;
     shot.open = false;
-    const auto &r = shot.rec;
+    auto r = shot.rec;
+    // A round can end (or the bounded open list can wrap) while a projectile is
+    // still in flight. Preserve this as an incomplete observation, never a miss.
+    if (!(r.state & 1) && g_shots.last_tick - r.tick < BOT_SHOT_OPEN_TICKS)
+        r.state |= 128;
+    PD_EVENT(PD_RESOLUTION, bot_shot_diag_id(shot), r.kind, r.state, r.victim);
     if (!(r.state & 4) && (r.kind == 11 || r.kind == 12 || r.kind == 14 || r.kind == 15))
         hit_evidence::record(10, r.tick, (short)shot.id, -1, hit_evidence::resolution{
             r.abs, r.kind, r.victim, r.state, r.landed_after});
-    rec_shot_write(shot.rec);
+    rec_shot_write(r);
 }
 
 static void bot_shots_close_all(void)
@@ -119,6 +135,8 @@ static void bot_shot_mark_landed(s_bot_shot &shot, long victim_abs, bool enemy, 
     shot.rec.state |= (unsigned char)(1 | (enemy ? 2 : 0));
     shot.rec.victim = (signed char)victim_abs;
     shot.rec.landed_after = (unsigned char)clampf((float)(landed_tick - shot.rec.tick), 0.0f, 255.0f);
+    PD_ADD(PM_HITS, 1);
+    PD_EVENT(PD_DAMAGE, bot_shot_diag_id(shot), victim_abs, shot.rec.kind, shot.rec.landed_after);
     if (enemy) {
         g_shots.landed[shot.rec.abs & 15][shot.rec.kind & (BOT_SHOT_KINDS - 1)]++;
         g_shots.landed_all[shot.rec.abs & 15]++;
@@ -140,7 +158,7 @@ static void bot_shot_fired(s_data_array *players, player_datum *pl, long abs, co
 
     s_bot_shot &shot = g_shots.open[abs][g_shots.next[abs]];
     g_shots.next[abs] = (g_shots.next[abs] + 1) % BOT_SHOT_OPEN;
-    bot_shot_close(shot); // pushed out by a newer one before its time was up: it has missed
+    bot_shot_close(shot); // The older observation may still be in flight.
     memset(&shot, 0, sizeof(shot));
     shot.open = true;
     shot.id = info.identifier;
@@ -156,6 +174,8 @@ static void bot_shot_fired(s_data_array *players, player_datum *pl, long abs, co
     rec.dist = 0xFFFF;
     rec.err = 255;
     bot_shot_context(shot, players, pl, team_game);
+    PD_ADD(PM_SHOTS, 1);
+    PD_EVENT(PD_WEAPON, bot_shot_diag_id(shot), kind, rec.target, rec.err);
     for (int i = 0; i < BOT_SHOT_EARLY; i++) {
         s_bot_shot_early &early = g_shots.early[abs][i];
         if (early.waiting && early.id == shot.id && info.time - early.tick <= 2 && early.tick - info.time <= 2) {
@@ -309,6 +329,8 @@ static void bot_shots_tick(bool authority)
     s_data_array *players = playing ? tls_player_data() : 0;
     if (!players || !players->data) {
         if (g_shots.active) {
+            // Shared diagnostics can run without Full Recording, which otherwise closes these.
+            if (port_diag_enabled()) bot_shots_close_all();
             g_shots.active = false;
             if (bot_tele_on())
                 bot_shots_log(g_shots.last_tick);

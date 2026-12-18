@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // objectslibxbox/weapons.obj: from the records 0x98b50 0x99200 0x9a030 0x9a130 0x9a228 0xa05d8 0xc0500 0xc0898 0xc88e0 0xd8248 0xdf848 0xefcb8 0xfe428 0x100748 0x100858 0x1009f0 0x101498 0x110800 0x12bb80 0x12fd70 0x1301a8 0x1302f0 0x130378 0x3497f8 0x349888 0x349958 0x349a08 0x349bd8 0x349e00 0x34a1d8 0x34a308 0x34a6d8 0x34a880 0x34a978 0x34a9d8 0x34aa38 0x34ac10 0x34acb0 0x34ad70 0x34adc8 0x34ae28 0x34ae98 0x34b050 0x34b158 0x34b1b8 0x34b318 0x34b418 0x34b4c8 0x34b628 0x34b6b0 0x34b7d8 0x34b8c0 0x34b940 0x34ba40 0x34bac8 0x34bb00 0x34bc18 0x34bcf0 0x34bf00 0x34c250 0x34c410 0x34c730 0x34c9f8 0x34cbd0 0x34cd38 0x34cdf0 0x34cf10 0x34cfa8 0x34d090 0x34d358 0x34d3b8 0x34d410 0x34e188 0x34e2f8 0x34e3d8 0x34e498 0x34e510 0x34e608 0x34e700 0x34e840 0x34e8b8 0x34e9d8 0x34ea98 0x34eba0 0x350250 0x350348 0x3503e8 0x350678 0x3508a0 0x350958 0x350b88 0x350e30 0x351028 0x351120 0x3511e8 0x351268 0x3512d0 0x3513e8 0x351508 0x351588 0x3516c0 0x43a638
 // @flags /TP /O2 /Oc
 #include "math/matrix_math_types.h"
@@ -4986,6 +4989,10 @@ void weapon_barrel_create_projectiles(
     }
 #if !defined(_XBOX) || defined(__clang__)
     const unsigned char trace_report = barrel_definition->damage_reporting_type;
+    PD_ADD(PM_TRIGGER_EVENTS, 1);
+    PD_EVENT(PD_TRIGGER, trace_report, barrel_index, create_projectiles, force);
+    PD_EVENT(PD_BURST, trace_report, shot_id, pd_scaled(barrel->firing_error_fraction, 10000),
+             pd_scaled(barrel_definition->spread_angle, 1000000));
     const bool trace_round = hit_registration::tracing(trace_report) && game_globals->options.game_mode == 2;
     long trace_user = NONE;
     int evidence_slot = -1;
@@ -5323,6 +5330,8 @@ void weapon_barrel_create_projectiles(
                     {
                         projectile_index = object_new(&placement);
 #if !defined(_XBOX) || defined(__clang__)
+                        PD_EVENT(PD_AIM, trace_report, trace_zoom, targeting.object_index != NONE,
+                                 pd_scaled(error, 1000000));
                         if (evidence_slot >= 0)
                             hit_evidence::record(2, game_time_globals->time, shot_id, projectile_index, hit_evidence::launch{
                                 (int)weapon_index, (int)owner_unit_index, (int)trace_user, evidence_slot, trace_report, trace_zoom,

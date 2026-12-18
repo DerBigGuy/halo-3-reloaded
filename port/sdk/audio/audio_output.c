@@ -8,6 +8,7 @@
 // submix (waves_bypass.c), already holds each channel at -1 dBFS; this one only catches what the fold-down adds.
 // NaNs and infinities never reach the device (they become silence).
 #include "port_audio.h"
+#include "../runtime/diagnostics.h"
 #include "audio_host.h"
 #include "../xhv/xhv_voice.h"
 #include "../runtime/port_config.h"
@@ -103,6 +104,9 @@ static int finite(float x) { return x == x && x <= 3.0e38f && x >= -3.0e38f; }
 
 // Up to `count` ring frames converted for the sink into `out` (sink channels, interleaved). With `pad`, missing
 // frames fade smoothly to silence (and are counted as an underrun) so a device waiting for data gets `count` frames.
+static int null_write(const float *frames, unsigned count);
+static int wav_write(const float *frames, unsigned count);
+
 static unsigned ring_read(float *out, unsigned count, int pad)
 {
     unsigned available = ring_available();
@@ -177,8 +181,14 @@ static unsigned ring_read(float *out, unsigned count, int pad)
     __atomic_store_n(&g_ring_tail, tail + take, __ATOMIC_RELEASE);
     if (take > 0)
         port_audio_host_wake_signal();
-    if (pad && take < count)
+    if (pad && take < count) {
         __atomic_add_fetch(&g_underruns, 1u, __ATOMIC_RELAXED);
+        // A silent clock and a WAV file have no audio device to underrun.
+        if (g_sink.write != null_write && g_sink.write != wav_write) {
+            PD_ADD(PM_AUDIO_UNDERRUNS, 1);
+            PD_EVENT(PD_AUDIO, 1, count - take, count, channels);
+        }
+    }
     return produced;
 }
 
@@ -336,6 +346,7 @@ static void drain_main(void)
                 break;
             g_sink.close();
             open_null(&g_sink, g_sink.channels);
+            PD_EVENT(PD_AUDIO, 2, g_allow_reopen, 0, g_sink.channels);
             __atomic_store_n(&g_sink_name, g_sink.name, __ATOMIC_RELEASE);
             if (g_allow_reopen) {
                 port_audio_log("port: audio: the device stopped taking audio; attempting recovery\n");
@@ -350,6 +361,7 @@ static void drain_main(void)
             if (port_audio_host_open(g_forced_backend[0] ? g_forced_backend : 0, g_requested_channels, &recovered)) {
                 g_sink.close();
                 g_sink = recovered;
+                PD_EVENT(PD_AUDIO, 3, reopen_attempts, 0, g_sink.channels);
                 __atomic_store_n(&g_sink_name, g_sink.name, __ATOMIC_RELEASE);
                 recovering = 0;
                 reopen_attempts = 0;
@@ -361,6 +373,7 @@ static void drain_main(void)
                 reopen_attempts++;
                 if (reopen_attempts >= REOPEN_MAX_ATTEMPTS) {
                     recovering = 0;
+                    PD_EVENT(PD_AUDIO, 4, reopen_attempts, 0, g_sink.channels);
                     port_audio_log("port: audio: recovery timed out; continuing without sound\n");
                 } else {
                     unsigned long long backoff_us = reopen_attempts < 8u ? 150000ull : 250000ull;
@@ -427,6 +440,7 @@ unsigned PORT_MS_ABI port_audio_open(void)
     if (!opened)
         open_null(&g_sink, channels);
     __atomic_store_n(&g_sink_name, g_sink.name, __ATOMIC_RELEASE);
+    PD_EVENT(PD_AUDIO, 0, opened ? (g_sink.write == wav_write ? 2 : 1) : 0, channels, g_sink.channels);
     g_ring_head = g_ring_tail = 0;
     __atomic_store_n(&g_underruns, 0u, __ATOMIC_RELAXED);
     g_limiter_envelope = 0.0f;

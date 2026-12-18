@@ -21,6 +21,7 @@
 #ifdef _WIN32
 
 #include "gpu_backend.h"
+#include "../runtime/diagnostics.h"
 #include "gpu_crt.h"
 #include "d3d11_mini.h"
 #include "../../shaders/shader_pack.h"
@@ -1982,6 +1983,8 @@ gpu_result frame_begin(s_d3d11 *d)
             d->context->lpVtbl->GetData(d->context, frame.timestamp_end, &end, sizeof(end), 0) == S_OK &&
             !disjoint.Disjoint && disjoint.Frequency != 0 && end >= begin)
             d->stats.gpu_frame_ms = (float)((double)(end - begin) * 1000.0 / (double)disjoint.Frequency);
+        if (port_diag_enabled() && d->stats.gpu_frame_ms >= 0 && d->stats.gpu_frame_ms < 1000000.0f)
+            PD_MAX(PM_GPU_WORST_US, (unsigned)(d->stats.gpu_frame_ms * 1000.0f));
         frame.timestamps_written = 0;
     }
     destroy_retired(d, frame);
@@ -5045,6 +5048,8 @@ gpu_result create_device(s_d3d11 *d, const s_gpu_backend_create_info *info)
         DXGI_ADAPTER_DESC1 desc = {};
         adapter->lpVtbl->GetDesc1(adapter, &desc);
         adapter_name(desc, d->base.caps.device_name, sizeof(d->base.caps.device_name));
+        PD_EVENT(PD_GPU, desc.VendorId, desc.DeviceId, 0, 11);
+        PD_EVENT(PD_DEVICE_MEMORY, -1, desc.DedicatedVideoMemory >> 20, -1, -1);
         release(adapter);
     }
     if (d->device == 0 || d->context == 0) {

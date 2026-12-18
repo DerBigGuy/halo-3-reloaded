@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/havok_collision_damage.obj: from the records 0x108628 0x260bc8 0x260e70 0x260f70 0x2618f0 0x261998 0x261d50 0x261e38 0x261fa0 0x262000 0x262298
 // @flags /TP /O2 /Oc
 #include "physics/havok_collision_damage_queries.h"
@@ -752,6 +755,14 @@ extern "C" void havok_collision_damage_apply_impact_to_hierarchy(const s_collisi
   {
     bool from_collision = havok_collision_damage_apply_impact_damage(collision_damage, other_collision_damage, position, indices[i + 1],
         speed, i == 0 ? normal : NULL, velocity, other_object_index, material_type, relative_impulse);
+#if !defined(_XBOX) || defined(__clang__)
+    if (i == 0) PD_ADD(PM_COLLISIONS, 1);
+    if (i == 0) PD_EVENT(PD_IMPULSE, object_index & 0xffff, pd_scaled(relative_impulse, 100),
+                          maximum_impulse_valid, maximum_impulse_valid ? pd_scaled(maximum_impulse, 100) : 0);
+    if (i == 0)
+      PD_EVENT(PD_COLLISION, object_index & 0xffff, other_object_index == -1 ? -1 : other_object_index & 0xffff,
+               speed > -10000 && speed < 10000 ? (int)(speed * 100) : -1, from_collision);
+#endif
     if (maximum_impulse_valid)
       havok_collision_damage_apply_absolute_damage(collision_damage, position, indices[i + 1], speed, material_type, maximum_impulse,
           relative_impulse, from_collision, other_object_index);
