@@ -268,7 +268,7 @@ PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int l
 // Tier 2: concatenates recorded BREC chunk files bot_training/m<map>_<started>_NNN.rec, gzip-compresses on the worker
 // thread, and sends -> POST /xlive/v1/bots/recordings. When delete_after != 0, removes the local chunk files afterward.
 PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
-    int chunk_count, int duration_sec, int delete_after);
+    int chunk_count, int duration_sec, int delete_after, int evidence);
 
 // ---- friends & game invites (invite.h's Live channel; the routes are listed in live.c) ----
 //

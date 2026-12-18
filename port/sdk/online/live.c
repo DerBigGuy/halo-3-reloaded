@@ -3168,6 +3168,7 @@ typedef struct {
     long engine;
     long started;
     int chunk_count;
+    int evidence;
     int duration_sec;
     int delete_after;
 } live_bot_recording_job;
@@ -3191,6 +3192,16 @@ static void format_rec_chunk_name(char *out, unsigned int cap, long map_id, long
     sb_str(&s, ".rec");
 }
 
+// The last diagnostics chunk is optional. Never sacrifice the baseline recording for it.
+static int live_pack_recording(const u8 *raw, u32 total, u32 base, u8 *gz, u32 cap, u32 *length)
+{
+    if (total < 44u)
+        return 0;
+    if (live_gzip_compress(raw, total, gz, cap, length))
+        return 1;
+    return base >= 44u && base < total && live_gzip_compress(raw, base, gz, cap, length);
+}
+
 static PORT_MS_ABI void bot_recording_upload_job(const void *data)
 {
     const live_bot_recording_job *job = (const live_bot_recording_job *)data;
@@ -3208,20 +3219,23 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
         if (raw != 0 && gz != 0) {
             u32 total = 0;
             int read_ok = 1;
+            u32 base_bytes = 0;
             for (int i = 0; i < job->chunk_count; i++) {
+                if (job->evidence && i == job->chunk_count - 1)
+                    base_bytes = total;
                 char name[96];
                 format_rec_chunk_name(name, sizeof(name), job->map_id, job->started, i);
                 unsigned int got = 0;
                 if (total >= LIVE_BOT_REC_MAX_RAW ||
                     port_storage_data_read(name, raw + total, LIVE_BOT_REC_MAX_RAW - total, &got) != 0)
                 {
-                    read_ok = 0;
+                    read_ok = base_bytes != 0;
                     break;
                 }
                 total += got;
             }
             u32 gz_len = 0;
-            if (read_ok && total >= 44u && live_gzip_compress(raw, total, gz, LIVE_BOT_REC_MAX_GZ, &gz_len) &&
+            if (read_ok && live_pack_recording(raw, total, base_bytes, gz, LIVE_BOT_REC_MAX_GZ, &gz_len) &&
                 port_config_bot_telemetry() == 2) {
                 char extra[64];
                 sbuf eh;
@@ -3255,7 +3269,7 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
 }
 
 PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
-    int chunk_count, int duration_sec, int delete_after)
+    int chunk_count, int duration_sec, int delete_after, int evidence)
 {
     if (chunk_count <= 0 || chunk_count > 64)
         return;
@@ -3289,6 +3303,7 @@ PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layou
     job.engine = engine;
     job.started = started;
     job.chunk_count = chunk_count;
+    job.evidence = evidence;
     job.duration_sec = duration_sec;
     job.delete_after = delete_after;
     port_live_post(bot_recording_upload_job, &job, sizeof(job));

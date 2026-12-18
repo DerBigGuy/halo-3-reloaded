@@ -163,7 +163,7 @@ static const port_setting_descriptor k_kbm_rows[] = {
 };
 static const port_setting_descriptor k_privacy_rows[] = {
     { PORT_SETTING_BOT_TELEMETRY, "Bot Training Telemetry",
-      "Match Summary (default) shares gameplay and bot stats linked by player hash for bot research. Off sends nothing. Full Recording adds match playback.",
+      "Match Summary (default) shares gameplay and bot stats linked by player hash for bot research. Off sends nothing. Full Recording adds match playback and shot diagnostics for hit registration.",
       { "off", "summary", "full" }, { "Off", "Match Summary", "Full Recording" } },
 };
 

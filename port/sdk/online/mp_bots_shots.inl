@@ -74,6 +74,10 @@ static void bot_shot_close(s_bot_shot &shot)
     if (!shot.open)
         return;
     shot.open = false;
+    const auto &r = shot.rec;
+    if (!(r.state & 4) && (r.kind == 11 || r.kind == 12 || r.kind == 14 || r.kind == 15))
+        hit_evidence::record(10, r.tick, (short)shot.id, -1, hit_evidence::resolution{
+            r.abs, r.kind, r.victim, r.state, r.landed_after});
     rec_shot_write(shot.rec);
 }
 
@@ -246,6 +250,12 @@ static void bot_shot_context(s_bot_shot &shot, s_data_array *players, player_dat
     if (bot_has_los(eye, best_chest, pl->unit_index, best_unit)) {
         rec.state |= 32;
         g_shots.fired_aimed[rec.abs & 15]++;
+    }
+    if (!(rec.state & 4) && (rec.kind == 11 || rec.kind == 12 || rec.kind == 14 || rec.kind == 15)) {
+        hit_evidence::record(6, rec.tick, (short)shot.id, -1, hit_evidence::context{
+            (int)rec.abs, rec.kind, (int)best_abs, (int)best_unit, rec.state, {eye.x, eye.y, eye.z}, {aim.i, aim.j, aim.k},
+            {my_vel.i, my_vel.j, my_vel.k}, {best_chest.x, best_chest.y, best_chest.z},
+            {best_vel.i, best_vel.j, best_vel.k}});
     }
 }
 

@@ -128,6 +128,8 @@ def load(folder):
                 r = WEAPON.unpack_from(data, at)
                 at += WEAPON.size
                 m.weapons[r[4]] = (r[1], r[2]) + r[5:15]
+            elif kind == 6 and at + 2 <= end and 16 <= data[at + 1] <= end - at:
+                at += data[at + 1]  # optional hit diagnostics, decoded in hit_evidence.py
             elif kind == 5 and shot_size:
                 if shot_size == SHOT.size:
                     m.shots.append(shot_of(SHOT.unpack_from(data, at)))

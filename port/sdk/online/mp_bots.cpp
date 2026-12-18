@@ -125,6 +125,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 }
 #include "ai/weapon_datum_types.h"
 #include "items/weapons.h"
+#include "items/hit_evidence.h"
 #include "physics/collision_test_vector.h"
 #include "physics/collision_sphere_queries.h"
 #include "physics/collision_types.h"
@@ -175,7 +176,7 @@ PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, un
 PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count);
 PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len);
 PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
-    int chunk_count, int duration_sec, int delete_after);
+    int chunk_count, int duration_sec, int delete_after, int evidence);
 }
 
 char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
@@ -8163,7 +8164,7 @@ struct s_rec_header {
     unsigned char self_abs;
     unsigned char sizes[5];       // bytes of a self, world, other, event and weapon record
     unsigned char shot_size;      // bytes of a shot record (type 5, mp_bots_shots.inl); 0 in files from before it
-    unsigned char pad;
+    unsigned char evidence_version; // writer capability, even when the tail is absent
 };
 struct s_rec_self {               // type 1: every tick the player is alive
     unsigned char type;
@@ -8281,12 +8282,15 @@ static void rec_flush(void)
     g_rec.weapon_count = 0;
 }
 
+#include "mp_bots_evidence.inl"
+
 static void rec_end(void)
 {
     if (!g_rec.active)
         return;
     bot_shots_close_all(); // shots still out when the round ended go in its last file
     rec_flush();
+    const bool evidence = rec_evidence_flush();
     if (bot_log_enabled()) {
         char line[160];
         csnzprintf(line, sizeof(line), "mp-bots: play recorder: match on map %ld kept, %ld files, %ld KB\n",
@@ -8298,7 +8302,7 @@ static void rec_end(void)
         int duration_sec = (int)((g_rec.last_tick - g_rec.header.first_tick) / 30);
         if (port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
             port_live_bot_recording_upload(g_rec.header.map_id, g_rec.header.layout, g_rec.header.engine,
-                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1);
+                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1, evidence);
         } else if (!is_trainer) {
             for (long i = 0; i < g_rec.files && i < 64; i++) {
                 char name[96];
@@ -8406,6 +8410,7 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
     if (!g_rec.active) {
         memset(&g_rec, 0, sizeof(g_rec));
         const c_map_variant *variant = &game_engine_globals->map_info;
+        memset(&g_evidence, 0, sizeof(g_evidence));
         g_rec.active = true;
         g_rec.header.magic = k_rec_magic;
         g_rec.header.version = k_rec_version;
@@ -8424,6 +8429,7 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
         g_rec.header.sizes[3] = (unsigned char)sizeof(s_rec_event);
         g_rec.header.sizes[4] = (unsigned char)sizeof(s_rec_weapon);
         g_rec.header.shot_size = (unsigned char)sizeof(s_rec_shot);
+        g_rec.header.evidence_version = 1;
         g_rec.chunk_tick = now_tick;
         g_rec.self_unit = NONE;
         if (bot_log_enabled())

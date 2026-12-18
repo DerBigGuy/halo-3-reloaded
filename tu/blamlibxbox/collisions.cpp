@@ -76,6 +76,7 @@
 #include "physics/collision_bsp.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "physics/projectile_contact.h"
+#include "items/hit_evidence.h"
 #include "game/player_data.h"
 #include "game/player_types.h"
 #include "memory/data.h"
@@ -2147,6 +2148,31 @@ static bool projectile_player_contact(const s_collision_test_flags &flags, const
         player->ticks_with_unit, player->flags) &&
         hit_registration::embedded_contact(instance, model_flags, point, vector, hit);
 }
+
+// Preserve the exact short circuit and nearest-hit comparison. Record even a model miss
+// or a contact that loses to nearer cover, before the final sweep result replaces it.
+static bool projectile_model_query(const s_collision_test_flags &flags, const s_object_header *header,
+    const object_datum *object, collision_model_instance *instance, unsigned long model_flags,
+    const real_point3d *point, const real_vector3d *vector, collision_model_test_vector_result *hit,
+    long ignore_index, float limit)
+{
+    const bool recovered = projectile_player_contact(flags, header, object, instance, model_flags, point, vector, hit);
+    const bool contact = recovered || collision_model_test_vector(instance, model_flags, point, vector, hit);
+    if (header->object_type == 0 && ignore_index != -1 && hit_evidence::port_hit_active(ignore_index))
+    {
+        const unit_datum *unit = (const unit_datum *)object;
+        const auto &p = object->position;
+        const auto &v = object->translational_velocity;
+        const hit_evidence::candidate test = {
+            (int)instance->object_index, unit->unit.player_index == NONE ? -1 : (int)(unit->unit.player_index & 65535),
+            contact, recovered, contact ? (int)hit->node_index : -1, contact ? (int)hit->region_index : -1,
+            (int)object->parent_object_index, limit, contact ? hit->bsp_result.fraction : -1.0f,
+            {point->x, point->y, point->z}, {vector->i, vector->j, vector->k}, {p.x, p.y, p.z}, {v.i, v.j, v.k},
+            object->bounding_sphere_radius, unit->unit.crouch_amount, object->shield_vitality, object->body_vitality};
+        hit_evidence::port_hit_candidate(ignore_index, &test);
+    }
+    return contact;
+}
 #endif
 
 // @address 0xaef50 ?object_test_vector_internal@@YA_NJ_NUs_collision_test_flags@@KPBTreal_point3d@@PBTreal_vector3d@@JJJPAUcollision_result@@@Z
@@ -2166,8 +2192,8 @@ bool object_test_vector_internal(long object_index, bool test_children, s_collis
             && fast_vector_intersects_sphere(point, vector, &object->bounding_sphere_center, object->bounding_sphere_radius)
             && collision_model_instance_new(&instance, object_index)
 #if !defined(_XBOX) || defined(__clang__)
-            && (projectile_player_contact(flags, header, object, &instance, collision_model_flags, point, vector, &model_result)
-                || collision_model_test_vector(&instance, collision_model_flags, point, vector, &model_result))
+            && projectile_model_query(flags, header, object, &instance, collision_model_flags, point, vector,
+                &model_result, ignore_index, collision->fraction)
 #else
             && collision_model_test_vector(&instance, collision_model_flags, point, vector, &model_result)
 #endif

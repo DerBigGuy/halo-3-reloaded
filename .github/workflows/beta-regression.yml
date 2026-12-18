@@ -47,6 +47,8 @@ jobs:
           .\hit_registration.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B port/tools/tests/hit_registration_trace.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/hit_evidence.py
       - name: Verify telemetry defaults and saved opt-outs
         run: |
           clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe

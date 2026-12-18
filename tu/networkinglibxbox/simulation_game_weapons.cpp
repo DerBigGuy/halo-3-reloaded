@@ -22,6 +22,7 @@
 #include "items/weapons.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "items/hit_registration.h"
+#include "items/hit_evidence.h"
 #endif
 #include "motor/motor_system.h"
 #include "networking/replication/replication_encoding.h"
@@ -1392,12 +1393,18 @@ bool c_simulation_weapon_fire_event_definition::apply_game_event(
                 if (barrel_index >= 0 && barrel_index < definition->barrel_count)
                 {
                     bool fired = false;
+#if !defined(_XBOX) || defined(__clang__)
+                    int evidence_player = -1;
+#endif
                     long predicted_fire_count = 0;
                     c_static_array<s_predicted_weapon_fire_data, 4> predicted_fire_data;
                     memset(&predicted_fire_data, 0, sizeof(predicted_fire_data));
                     if (gunner_unit_index != -1)
                     {
                         unit_datum *gunner_unit = (unit_datum *)headers[datum_index_to_absolute_index(gunner_unit_index)].datum;
+#if !defined(_XBOX) || defined(__clang__)
+                        evidence_player = gunner_unit->unit.player_index;
+#endif
                         if (weapon_fire_data->aim_assist.target_object_index != -1)
                             memcpy(&gunner_unit->unit.targeting, &weapon_fire_data->aim_assist, sizeof(gunner_unit->unit.targeting));
                         const s_weapon_barrel_definition *barrel_definition =
@@ -1483,6 +1490,24 @@ bool c_simulation_weapon_fire_event_definition::apply_game_event(
                     }
                     else
                         fired = true;
+#if !defined(_XBOX) || defined(__clang__)
+                    if (evidence_player != -1 && tls_game_globals()->options.game_mode == 2 &&
+                        hit_evidence::port_hit_player(evidence_player))
+                    {
+                        const auto &opts = tls_game_globals()->options;
+                        const auto *def = simulation_game_weapons_fire_barrel_definition_get(definition, barrel_index);
+                        const auto &ev = *weapon_fire_data;
+                        if (hit_registration::precision_round(def->damage_reporting_type))
+                            hit_evidence::record(8, tls_game_time_globals()->time, -1, -1, hit_evidence::queue{
+                                (int)weapon_index, evidence_player & 65535, def->damage_reporting_type, (int)barrel_index,
+                                ev.generated_from_host_live_fire, (int)opts.game_simulation, fired, (int)predicted_fire_count,
+                                (int)ev.projectile_count, (int)ev.impact_target_count, (int)ev.aim_assist.target_object_index,
+                                ev.primary_trigger, (int)def->prediction_type,
+                                fired && hit_registration::barrel_already_updated(opts.game_mode, opts.game_simulation,
+                                    ev.generated_from_host_live_fire, def->prediction_type, def->damage_reporting_type),
+                                {ev.aiming_vector.i, ev.aiming_vector.j, ev.aiming_vector.k}});
+                    }
+#endif
                     if (fired)
                     {
 #if !defined(_XBOX) || defined(__clang__)
