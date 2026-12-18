@@ -4,9 +4,27 @@
 #ifndef PORT_TOOLS_XENOS_SPIRV_SPIRV_H
 #define PORT_TOOLS_XENOS_SPIRV_SPIRV_H
 
-#include <initializer_list>
-
 #include "xenos.h"
+
+// std::initializer_list is the compiler's (braced lists build one), but its header comes with the C++ library, which a
+// target without one (a bare Windows sysroot) lacks: declare it there, laid out as libc++ and libstdc++ do.
+#if __has_include(<initializer_list>)
+#include <initializer_list>
+#else
+namespace std {
+template <class E> class initializer_list {
+    const E *b;
+    size_t n;
+    constexpr initializer_list(const E *b_, size_t n_) : b(b_), n(n_) {}
+
+public:
+    constexpr initializer_list() : b(nullptr), n(0) {}
+    constexpr size_t size() const { return n; }
+    constexpr const E *begin() const { return b; }
+    constexpr const E *end() const { return b + n; }
+};
+} // namespace std
+#endif
 
 namespace xenos {
 
@@ -72,8 +90,7 @@ struct Const_Key {
 };
 
 // A list of ids / literals: a braced list or a slice. The elements of a braced list are evaluated in order (and
-// live until the end of the full expression). <initializer_list> is a freestanding language-support header: nothing
-// of the C++ standard library is linked.
+// live until the end of the full expression). Nothing of the C++ standard library is linked.
 struct Ids {
     const u32 *p;
     isize n;
