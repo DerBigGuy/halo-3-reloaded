@@ -42,8 +42,8 @@ error alone does not establish a cipher mismatch. Both providers use the Windows
 ## Rebuild on a separate build host
 
 Use a clean Linux checkout of the release tag and Python 3.9+, Git, Docker or Podman. The desktop release target requires no retail files. Keep media, extracted reference files and build outputs outside source control.
-The [Containerfile](Containerfile) pins base images by digest, LLVM/LLD, MinGW, CMake, Ninja,
-Odin and static dependencies. Compare the generated build inventories to identify differences in
+The [Containerfile](Containerfile) pins base images by digest, LLVM/LLD, MinGW, CMake, Ninja
+and static dependencies. Compare the generated build inventories to identify differences in
 system packages. Use the same default compiler options and commit timestamp.
 On each host, with the exact tag checked out, run the following from the repository root.
 

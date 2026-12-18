@@ -14,9 +14,9 @@ Linux and Windows drivers tolerate. Untested: gamepad rumble, voice chat, the on
 1. A **case-sensitive** volume for the repo (the SDK include forwarders collide otherwise):
    `hdiutil create -size 60g -type SPARSEBUNDLE -fs "Case-sensitive APFS" -volname halo3-src halo3-src.sparsebundle`
    then attach it and clone there.
-2. Use Apple Clang 21 or later and install Odin for the asset tools (`brew install odin`).
+2. Use Apple Clang 21 or later; it also builds the asset tools (port/tools, C++).
    To extract a retail ISO from the repo root, run
-   `odin build port/tools/xiso -out:/tmp/halo3-xiso -o:speed` and
+   `port/tools/build-tool.sh xiso /tmp/halo3-xiso` and
    `/tmp/halo3-xiso extract --progress /path/to/Halo3.iso /path/to/halo3-disc`. Then run
    `port/build/macos/setup.sh /path/to/halo3-disc` (default.pe + the ABI 6 shader pack).
 3. `port/build/macos/build.sh` -> `build-pc/macos/halo3`. Incremental builds track compiler dependencies and the
@@ -43,7 +43,7 @@ port/build/macos/package.sh --arm64 "$HOME/Applications/Halo 3 ARM64.app"
 ```
 
 Set `TOOLS_DIR` to use existing tools for the requested architecture or universal tools.
-The packager builds missing or incompatible asset tools with Odin for macOS 14.4.
+The packager builds missing or incompatible asset tools with clang for macOS 14.4.
 
 Use a `.dmg` destination with `package.sh` to make a disk image for installation. Open the image and drag Halo 3
 to Applications. If you have selected a profile in Halo Reloaded, opening Halo 3 in Finder uses it, even

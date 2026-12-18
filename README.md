@@ -199,7 +199,7 @@ It began as a fork of [summers-aaron/halo-3](https://github.com/summers-aaron/ha
 
 You need an extracted retail Halo 3 disc (`default.xex`, `maps/`, `bink/`). No copyrighted assets, maps, shaders or binaries are stored in this repository.
 
-Build inside the pinned container image (Debian 11 + LLVM 22 + MinGW-w64 + Odin) using `podman` or `docker`:
+Build inside the pinned container image (Debian 11 + LLVM 22 + MinGW-w64) using `podman` or `docker`:
 
 ```bash
 HALO3_DISC=/path/to/halo3-disc ./port/build/container/build.sh linux
