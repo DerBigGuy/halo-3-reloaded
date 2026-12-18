@@ -1,7 +1,11 @@
 // One bounded optional BREC chunk per recording. No allocation or I/O while firing.
+static_assert(BOT_REC_FLUSH_BYTES + 112 * 1024 <= BOT_REC_BUFFER, "evidence chunk must fit");
 static struct {
     unsigned char data[BOT_REC_FLUSH_BYTES];
     unsigned int used;
+    unsigned char timeline[112 * 1024];
+    unsigned int timeline_used;
+    int incident_tick[16];
     hit_evidence::totals counts;
     int projectiles[256]; // salted handle + separate occupancy
     bool tracked[256];
@@ -9,7 +13,12 @@ static struct {
 } g_evidence;
 } // namespace
 
+static unsigned int g_diagnostic_epoch;
 namespace hit_evidence {
+extern "C" int __cdecl port_diagnostic_epoch()
+{
+    return g_rec.active ? (int)g_diagnostic_epoch : 0;
+}
 extern "C" bool __cdecl port_hit_player(int player)
 {
     if (!g_rec.active || player == -1 || (!g_rec.header.authority && (player & 65535) != g_rec.header.self_abs))
@@ -34,6 +43,18 @@ extern "C" void __cdecl port_hit_write(const header *h, const void *payload)
 {
     if (!g_rec.active) return;
     auto &e = g_evidence;
+    if (h->event >= 11) {
+        if (e.timeline_used + h->size > sizeof(e.timeline)) {
+            ++e.counts.dropped;
+            return;
+        }
+        unsigned char *dst = e.timeline + e.timeline_used;
+        memcpy(dst, h, sizeof(*h));
+        memcpy(dst + sizeof(*h), payload, h->size - sizeof(*h));
+        e.timeline_used += h->size;
+        ++e.counts.written;
+        return;
+    }
     const unsigned i = h->projectile & 255;
     if (h->event == 5 && port_hit_active(h->projectile)) e.tracked[i] = false;
     if (e.used + h->size + sizeof(header) + sizeof(totals) > sizeof(e.data)) {
@@ -56,9 +77,10 @@ extern "C" void __cdecl port_hit_write(const header *h, const void *payload)
 namespace {
 static bool rec_evidence_flush()
 {
-    if (!g_evidence.used || !g_rec.files || g_rec.failed || g_rec.files >= 64) return false;
+    if ((!g_evidence.used && !g_evidence.timeline_used) || !g_rec.files || g_rec.failed || g_rec.files >= 64) return false;
     const hit_evidence::header footer = {6, 24, 1, 7, (int)g_rec.last_tick, -1, -1};
     rec_put(g_evidence.data, g_evidence.used);
+    rec_put(g_evidence.timeline, g_evidence.timeline_used);
     rec_put(&footer, sizeof(footer));
     rec_put(&g_evidence.counts, sizeof(g_evidence.counts));
     const long files = g_rec.files;

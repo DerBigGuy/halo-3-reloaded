@@ -8,6 +8,8 @@ import tempfile
 tools = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(tools))
 from hit_evidence import BREC, report
+from incident_clip import clip
+from diagnostic_review import review
 
 
 def chunk(index, payload, host=1):
@@ -72,8 +74,19 @@ int main(int argc, char **argv) {
     assert result["launches"] == {"11 damage observed": 1}
     assert result["records"][2]["ray"] == [0, 0, .125]
     assert result["rejected_queues"] == result["recovered_candidates"] == 1
+    assert result["records"][-2]["reason"] == "navstall"
+    assert result["records"][-3]["step"] == 31
+    assert result["records"][-4]["ping_ms"] == 45
     assert result["credited_hits"] == 1
     assert result["credit_checks"] == {"credited with vitality decrease": 1}
     assert result["model_tests"] == {"contact": 1}
     assert result["coverage"] == "no reported drops"
+    incident = report(clip(complete, 150, 5))
+    assert incident["runtime"]["totals"]["warps"] == 2
+    assert incident["incidents"] == {"navstall": 1} and not incident["launches"]
+    assert report(clip(complete, 10, 1))["credited_hits"] == 1
+    diagnostics = review(["frame stats: frames 1..90: 12.0 ms/frame (83 FPS), median 12, p99 22.1, worst 24.0 ms",
+                          "port: exception 0xc0000005 reading 0x8"])
+    assert diagnostics["maxima"]["frame_p99_ms"] == 22.1
+    assert diagnostics["review_flags"]["crash"] == 1
 print("Hit evidence checks passed")

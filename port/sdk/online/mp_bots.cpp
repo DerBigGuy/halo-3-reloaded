@@ -6919,6 +6919,8 @@ static bool bot_ab_off(long player_abs, int feature)
 static void bot_research_event(const char *what, long a, long b);
 static void tele_event(long tick, long player_abs, const char *what, long a, long b)
 {
+    extern void rec_incident(long, long, const char *, long, long);
+    rec_incident(tick, player_abs, what, a, b);
     bot_research_event(what, a, b);
     if (!bot_tele_on())
         return;
@@ -8284,6 +8286,20 @@ static void rec_flush(void)
 
 #include "mp_bots_evidence.inl"
 
+void rec_incident(long tick, long slot, const char *event, long a, long b)
+{
+    if (!g_rec.active || !g_rec.header.authority || slot < 0 || slot >= 16 ||
+        tick < g_evidence.incident_tick[slot]) return;
+    static const char *const labels[] = {"crossfail", "navstall", "crossfalse", "stuck", "intdrop",
+        "planend", "legavoid", "coachpass", "pursuit", "press", "crossblock", "noroute"};
+    for (int i = 0; i < (int)(sizeof(labels) / sizeof(labels[0])); ++i) {
+        if (strcmp(event, labels[i]) != 0) continue;
+        g_evidence.incident_tick[slot] = tick + 30;
+        hit_evidence::record(13, tick, -1, -1, hit_evidence::incident{(int)slot, i, (int)a, (int)b});
+        break;
+    }
+}
+
 static void rec_end(void)
 {
     if (!g_rec.active)
@@ -8410,6 +8426,7 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
     if (!g_rec.active) {
         memset(&g_rec, 0, sizeof(g_rec));
         const c_map_variant *variant = &game_engine_globals->map_info;
+        ++g_diagnostic_epoch;
         memset(&g_evidence, 0, sizeof(g_evidence));
         g_rec.active = true;
         g_rec.header.magic = k_rec_magic;
@@ -8575,6 +8592,16 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
                     (bot_has_los(my_eye, eye, me->unit_index, pl->unit_index) ? 2 : 0) | (riding ? 4 : 0) |
                     (unit->unit.crouch_amount > 0.5f && !riding ? 8 : 0) | (unit->unit.primary_trigger > 0.1f ? 16 : 0) |
                     (unit->unit.zoom_level >= 0 ? 32 : 0) | (port_is_virtual_bot_player_id(&pl->player_identifier) ? 64 : 0));
+                if (authority && (o.state & 64) && now_tick % 150 == (abs_index % 16) * 3) {
+                    const auto &brain = g_brains[abs_index];
+                    const auto &task = brain.task;
+                    const auto &v = unit->object.translational_velocity;
+                    hit_evidence::record(12, now_tick, -1, -1, hit_evidence::decision{
+                        (short)abs_index, (short)brain.mode, (short)task.kind, (short)task.weight,
+                        (short)brain.target_player_index, (short)brain.route_goal_node, (short)brain.route_from_node,
+                        (short)brain.route_step_node, (short)brain.route_idx, (short)brain.route_len,
+                        (short)brain.skill_tier, (short)riding, {task.pos.x, task.pos.y, task.pos.z}, {v.i, v.j, v.k}});
+                }
                 o.pos[0] = (short)clampf(pos.x * 50.0f, -32767.0f, 32767.0f);
                 o.pos[1] = (short)clampf(pos.y * 50.0f, -32767.0f, 32767.0f);
                 o.pos[2] = (short)clampf(pos.z * 50.0f, -32767.0f, 32767.0f);

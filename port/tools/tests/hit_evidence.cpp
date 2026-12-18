@@ -6,6 +6,7 @@
 
 namespace {
 constexpr unsigned BOT_REC_FLUSH_BYTES = 384 * 1024;
+constexpr unsigned BOT_REC_BUFFER = 512 * 1024;
 struct player_datum { bool player_identifier; };
 struct s_data_array { player_datum players[2]; };
 s_data_array players = {{{false}, {true}}};
@@ -62,11 +63,24 @@ int main(int argc, char **argv)
     assert(!port_hit_active(-258));
     record(6, 10, 5, -1, context{});
     record(10, 10, 5, -1, resolution{0, 11, 2, 3, 0});
+    hit_evidence::runtime window = {};
+    window.frames = 300;
+    window.warps = 2;
+    window.ping_ms = 45;
+    record(11, 150, -1, -1, window);
+    decision bot = {};
+    bot.goal = 709;
+    bot.step = 31;
+    record(12, 150, -1, -1, bot);
+    record(13, 150, -1, -1, incident{2, 1, 709, 31});
     sink = fopen(argv[1], "wb");
     assert(sink && rec_evidence_flush());
     fclose(sink);
     for (int i = 0; i < 5000; ++i) record(6, i, i, -1, context{});
     assert(g_evidence.counts.dropped > 0 && g_evidence.used + 24 <= sizeof(g_evidence.data));
+    unsigned prior = g_evidence.timeline_used;
+    record(13, 160, -1, -1, incident{2, 1, 709, 31});
+    assert(g_evidence.timeline_used > prior);
     g_rec.files = 64;
     assert(!rec_evidence_flush());
 }

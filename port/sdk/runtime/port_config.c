@@ -173,7 +173,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_network, "custom_bots", "HALO3_CUSTOM_BOTS", k_kind_number, 1, 0, 15, 0, "0",
       "number of built-in bots to add to your Custom Games lobby when hosting (0 to 15)" },
     { k_section_network, "bot_telemetry", "HALO3_BOT_TELEMETRY", k_kind_choice, 1, 0, 0, k_bot_telemetry_modes, "summary",
-      "bot research: summary (default, match stats linked by player hash), off, or full (includes playback and hit registration diagnostics)" },
+      "bot research: summary (default, match stats linked by player hash), off, or full (playback, bot decisions, shot, input, timing, audio underrun and connection diagnostics)" },
     { k_section_network, "upnp", "HALO3_UPNP", k_kind_flag, 1, 0, 0, 0, "1",
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_network, "lobby_friends", "HALO3_LOBBY_FRIENDS", k_kind_flag, 1, 0, 0, 0, "0",

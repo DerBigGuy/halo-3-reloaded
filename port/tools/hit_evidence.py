@@ -12,6 +12,10 @@ from hitreg import outcome, rounds
 BREC = struct.Struct("<4sHHiIiiHBBiIB5BBx")
 HEADER = struct.Struct("<BBBBiii")
 SCHEMA = {
+    11: ("runtime", "18i", "elapsed_ms frames worst_ms over50 over100 over250 poll_count poll_max_ms "
+         "position_updates warps peers ping_ms jitter_ms loss_permille saturated backoff throttles audio_underruns"),
+    12: ("decision", "12h6f", "slot mode task weight target goal from step index length skill riding destination velocity"),
+    13: ("incident", "4i", "slot code a b"),
     1: ("fire", "9if", "weapon owner user slot barrel kind create forced predicted error"),
     2: ("launch", "9i15f", "weapon owner user slot kind zoom current_motion skip_cone assist "
         "origin aim ray velocity cone distribution scale"),
@@ -26,7 +30,7 @@ SCHEMA = {
     8: ("queue", "14i3f", "weapon slot kind barrel host_live simulation accepted predicted_count "
         "projectile_count impact_count assist_target primary prediction_type skip_error aim"),
 }
-VECTORS = set("origin aim ray velocity start end delta position eye chest target_velocity".split())
+VECTORS = set("origin aim ray velocity start end delta position destination eye chest target_velocity".split())
 
 
 def decode(data):
@@ -66,6 +70,9 @@ def decode(data):
                 row[key] = vals if n > 1 else vals[0]
             if row["event"] == "coverage" and (pos + size != end or row["written"] != len(events)):
                 raise ValueError("coverage mismatch")
+            if event == 13:
+                names = ("crossfail navstall crossfalse stuck intdrop planend legavoid coachpass pursuit press crossblock noroute").split()
+                row["reason"] = names[row["code"]] if 0 <= row["code"] < len(names) else "unknown"
             events.append(row)
             pos += size
     if events and events[-1]["event"] != "coverage":
@@ -75,7 +82,7 @@ def decode(data):
 
 def trace(events):
     for row in events:
-        if row["event"] in ("context", "coverage", "queue", "candidate", "resolution"):
+        if row["event"] not in ("fire", "launch", "step", "damage", "end"):
             continue
         def field(v):
             return ",".join(map(str, v)) if isinstance(v, list) else str(v)
@@ -121,6 +128,17 @@ def report(data, details=False):
                    credited_hits=sum(r["event"] == "resolution" and bool(r["flags"] & 1) for r in events),
                    rejected_queues=sum(r["event"] == "queue" and not r["accepted"] for r in events),
                    recovered_candidates=sum(r["event"] == "candidate" and r["recovered"] == 1 for r in events))
+    windows = [r for r in events if r["event"] == "runtime"]
+    if windows:
+        summary["runtime"] = {
+            "samples": len(windows),
+            "totals": {k: sum(r[k] for r in windows if r[k] >= 0) for k in (
+                "elapsed_ms", "frames", "over50", "over100", "over250", "poll_count", "position_updates",
+                "warps", "audio_underruns")},
+            "peaks": {k: max((r[k] for r in windows if r[k] >= 0), default=None) for k in (
+                "worst_ms", "poll_max_ms", "ping_ms", "jitter_ms", "loss_permille", "saturated", "backoff")},
+        }
+    summary["incidents"] = Counter(r["reason"] for r in events if r["event"] == "incident")
     if details:
         summary["records"] = events
     return summary

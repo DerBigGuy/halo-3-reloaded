@@ -19,9 +19,16 @@ struct queue { int weapon, slot, kind, barrel, host_live, simulation, accepted, 
 struct candidate { int target, slot, contact, recovered, node, region, parent;
     float limit, fraction, start[3], delta[3], position[3], velocity[3], radius, crouch, shield, body; };
 struct resolution { int slot, kind, victim, flags, delay; };
+// Independent bounded match diagnostics, events 11 and above.
+struct runtime { int elapsed_ms, frames, worst_ms, over50, over100, over250, poll_count, poll_max_ms,
+    corrections, warps, peers, ping_ms, jitter_ms, loss_permille, saturated, backoff, throttles, audio_underruns; };
+struct decision { short slot, mode, task, weight, target, goal, from, step, index, length, skill, riding;
+    float destination[3], velocity[3]; };
+struct incident { int slot, code, a, b; };
 struct totals { unsigned int written, dropped; };
 #pragma pack(pop)
 static_assert(sizeof(header) == 16 && sizeof(float) == 4, "hit evidence wire ABI");
+extern "C" int __cdecl port_diagnostic_epoch();
 extern "C" bool __cdecl port_hit_player(int player);
 extern "C" bool __cdecl port_hit_active(int projectile);
 extern "C" void __cdecl port_hit_write(const header *, const void *);
