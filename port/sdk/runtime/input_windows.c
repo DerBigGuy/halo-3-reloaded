@@ -20,7 +20,6 @@ PORT_HOST_IMPORT(unsigned long long, GetTickCount64, 0, (void));
 PORT_HOST_IMPORT(int, InitOnceExecuteOnce, 16, (void **once, int (__stdcall *callback)(void **, void *, void **),
     void *parameter, void **context));
 PORT_HOST_IMPORT(void, AcquireSRWLockExclusive, 4, (void **lock));
-PORT_HOST_IMPORT(unsigned char, TryAcquireSRWLockExclusive, 4, (void **lock));
 PORT_HOST_IMPORT(void, ReleaseSRWLockExclusive, 4, (void **lock));
 PORT_HOST_IMPORT(void *, CreateThread, 24,
     (void *security, __SIZE_TYPE__ stack, unsigned long(__stdcall *start)(void *), void *parameter, unsigned long flags,
@@ -331,7 +330,7 @@ void port_input_hardware_shutdown(void)
     for (unsigned long user = 0; user < PORT_INPUT_USER_COUNT; user++) {
         x_slot *slot = &g_slots[user];
         // The crash and watchdog exit paths also run this while another call may hold the slot.
-        if (!host_TryAcquireSRWLockExclusive(&slot->rumble_lock))
+        if (!port_try_acquire_srw_exclusive(&slot->rumble_lock))
             continue;
         const int was_vibrating = slot->rumble.sent_valid
             && (slot->rumble.sent_left != 0 || slot->rumble.sent_right != 0);
