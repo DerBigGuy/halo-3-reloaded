@@ -94,7 +94,13 @@ tu/objectslibxbox/weapons.cpp""".split()
     data = "\n".join((ROOT / source).read_text(encoding="utf-8", errors="replace") for source in sources)
     first_args = re.findall(r"\b(?:PD_EVENT|port_diag_event)\(([^,\n;]*)", data)
     assert set(events) == set(re.findall(r"PD_(\w+)", " ".join(first_args)))
-    assert not [m for m in metrics if "PM_" + m not in data]
+    # Check a producer operation, rather than counting a mention or a read. The six
+    # indirect frame counters are also exercised at every boundary by the clock test.
+    written = {m for line in data.splitlines()
+               if re.search(r"\b(PD_ADD|PD_MAX|PD_INC|set_max|port_diag_add|port_diag_max|PD_STORE)\(", line)
+               for m in re.findall(r"\bPM_([A-Z_0-9]+)", line)}
+    frame_bins = {"FRAME_16", "FRAME_33", "FRAME_50", "FRAME_100", "FRAME_250", "FRAME_OVER250"}
+    assert not set(metrics) - written - frame_bins
     bounds = data.split("edges[PD_BUCKETS - 1] = {")[1].split("};")[0]
     assert tuple(map(int, re.findall(r"\d+", bounds))) == HISTOGRAM_US
 
@@ -142,8 +148,31 @@ static int live_http_request_raw(const char *method, const char *path, const u8 
         + live[live.index("static int json_read_uint"):live.index("// ---- global Live state")]
         + live[live.index("#define LIVE_GZIP_BLOCK"):live.index("typedef struct {", live.index("static int live_gzip_compress"))]
         + live[live.index("static int diagnostics_queued;"):live.index("static void diagnostic_poll(u64 now)\n{")]
+        + live[live.index("static int live_pack_recording"):live.index("static PORT_MS_ABI void bot_recording_upload_job")]
         + r"""
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        static u8 raw[1024*1024], gz[1500000];
+        FILE *src = fopen(argv[1], "rb");
+        assert(src);
+        u32 bytes = (u32)fread(raw, 1, sizeof(raw), src);
+        assert(bytes < sizeof(raw) && !ferror(src));
+        fclose(src);
+        u32 offset = 0, start[3], size = 0;
+        for (u32 i = 0; i < 3; ++i) {
+            u32 payload;
+            assert(bytes - offset >= 44);
+            memcpy(&payload, raw + offset + 32, 4);
+            assert(payload <= bytes - offset - 44);
+            start[i] = offset;
+            assert(live_brec_chunk(raw, raw + offset, payload + 44, i));
+            offset += 44 + payload;
+        }
+        assert(offset == bytes);
+        assert(live_pack_with_graph(raw, bytes, start[1], start[2], gz, sizeof(gz), &size));
+        assert(!port_storage_data_write("match.rec.gz", gz, size));
+        return 0;
+    }
     consent = 2;
     port_diag_boot();
     u32 generation = 9;
@@ -204,6 +233,34 @@ def check_matrix(data, mode):
     return report
 
 
+def recording_wire(root):
+    # Native precision writer and graph writer, then the production client packer.
+    from hit_evidence import BREC
+    from recording_trace import SELF, WORLD, OTHER, SHOT
+    outputs = []
+    for name in ("hit_evidence", "bot_reconstruction"):
+        target, out = root/(name + ".exe"), root/(name + ".bin")
+        subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
+                        TOOLS/"tests"/(name + ".cpp"), "-o", target], check=True)
+        subprocess.run([target, out] + (["linked"] if name == "hit_evidence" else []), check=True)
+        outputs.append(out.read_bytes())
+
+    def chunk(index, payload):
+        header = bytearray(BREC.pack(b"BREC", 1, 44, 380, 123456, 1, 1700000000, index, 1, 1, 1, len(payload),
+                                    1, SELF.size, WORLD.size, OTHER.size, 20, 40, SHOT.size))
+        header[43] = 1
+        return bytes(header) + payload
+
+    baseline = SHOT.pack(5, 0, 35, 2, 10, 1, 11, 2, 42, 3, 10, 0, 0)
+    raw = chunk(0, baseline) + chunk(1, outputs[0]) + chunk(2, outputs[1])
+    src = root / "match.raw"
+    src.write_bytes(raw)
+    subprocess.run([root/"upload.exe", src], cwd=root, check=True)
+    packed = root / "match.rec.gz"
+    assert gzip.decompress(packed.read_bytes()) == raw
+    return packed
+
+
 def archive_round_trip(root, wire):
     inbox = root / "server"
     out = root / "archive"
@@ -214,13 +271,21 @@ def archive_round_trip(root, wire):
     data = gzip.decompress(wire.read_bytes())
     check_matrix(data, "share")
     name = hashlib.sha256(data).hexdigest() + ".h3d.gz"
-    if "--server" in sys.argv:
-        env = {**os.environ, "HALO3_TEST_DIAG_FIXTURE": str(wire), "HALO3_TEST_DIAG_ACCEPTED": str(spool)}
+    real_server = "--server" in sys.argv
+    if real_server:
+        recordings = inbox/"recordings"
+        recordings.mkdir()
+        packed = recording_wire(root)
+        env = {**os.environ, "HALO3_TEST_DIAG_FIXTURE": str(wire), "HALO3_TEST_DIAG_ACCEPTED": str(spool),
+               "HALO3_TEST_BREC_FIXTURE": str(packed), "HALO3_TEST_BREC_ACCEPTED": str(recordings)}
         result = subprocess.run(["node", "server/test/smoke.js"], cwd=ROOT, env=env,
                                 capture_output=True, text=True, errors="replace")
         if result.returncode:
             print(result.stdout[-600:], result.stderr[-1200:])
             result.check_returncode()
+        assert len(list(recordings.iterdir())) == 2
+        for item in recordings.iterdir():
+            os.utime(item, (100, 100))  # completed recording beyond the collector's grace interval
         print("Local authenticated server and capacity checks passed")
     else:
         (spool / name).write_bytes(gzip.compress(data))
@@ -230,7 +295,7 @@ def archive_round_trip(root, wire):
     assert (spool / name).exists()
     header, body = payload.getvalue().split(b"\n", 1)
     reply = io.BytesIO()
-    assert collect(out, io.BytesIO(header+b"\n"+body+b"[]\n"), reply) == (1, len(body))
+    assert collect(out, io.BytesIO(header+b"\n"+body+b"[]\n"), reply) == (3 if real_server else 1, len(body))
     assert (spool / name).exists()
     send(inbox, io.BytesIO(reply.getvalue()), io.BytesIO())
     assert not (spool / name).exists()
@@ -239,6 +304,24 @@ def archive_round_trip(root, wire):
     check_matrix(gd.read_raw(stored), "share")
     inventory = audit(out)
     assert inventory["total"]["diagnostics"] == 1 and not inventory["total"]["missing_files"]
+    if real_server:
+        import telemetry_review as tr
+        assert not list(recordings.iterdir()) and inventory["total"]["recordings"] == 1
+        rec, = (out/"recordings").glob("*.rec.gz")
+        assert rec.read_bytes() == packed.read_bytes()
+        joined = gd.join_recording(gd.decode(data), rec)
+        assert joined["launches"] == {"11 damage observed": 1} and joined["credited_hits"] == 1
+        assert joined["decision_coverage"]["recorded_choices"] == 1280
+        assert joined["first_bot_incident"]["shortest_by_edges"] == [1, 3]
+        result = tr.run(out)
+        assert not result["invalid"]
+        group, = result["builds"].values()
+        assert group["matched_recordings"] == group["graph_recordings"] == 1
+        case = root/"linked-server-case"
+        extracted = tr.extract(out, hashlib.sha256(rec.read_bytes()).hexdigest()[:20], case, tick=101)
+        assert extracted["verified"] and extracted["context_verified"]
+        assert tr.check_case(case, details=True)["analysis"]["events"]["ROUTE"] == 1
+        print("Native BREC plus diagnostic link, server, archive and offline replay passed")
     stored.write_bytes(stored.read_bytes()[:-1])
     reject(lambda: gd.read_raw(stored))
     assert audit(out)["total"]["bad_digest"] == 1
@@ -430,6 +513,11 @@ def run(root):
     subprocess.run([root/"upload.exe"], cwd=origin.parents[1], check=True)
     archive_round_trip(root, origin.parents[1]/"wire.gz")
 
+    timers = gd.decode(launch("timers", 1, "timers").read_bytes())
+    assert sum(timers["frame_histogram"]) == 7 and timers["frame_us"]["p99_upper_us"] == 0x7fffffff
+    assert not timers["warnings"]
+    after_race = gd.decode(launch("publication", 2, "publication").read_bytes())
+    assert not after_race["missing_sequences"] and after_race["ack_sequence"] > 1500
     history = launch("history", 2, "history")
     windows = gd.decode(gd.read_raw(history))
     assert windows["history_events"] == gd.HISTORY and windows["missing_sequences"] > 0

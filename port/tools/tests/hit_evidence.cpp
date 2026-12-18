@@ -29,7 +29,7 @@ void rec_flush() { ++g_rec.files; }
 int main(int argc, char **argv)
 {
     using namespace hit_evidence;
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     assert(!port_hit_player(0));
     g_rec.active = true;
     g_rec.header.self_abs = 1;
@@ -39,6 +39,10 @@ int main(int argc, char **argv)
     g_rec.files = 1;
     g_rec.last_tick = 11;
     assert(!rec_evidence_flush());
+    if (argc == 3) {
+        // The native diagnostics fixture fills its random key with 0x0b.
+        record(19, 9, -1, -1, recording_key{0x0b0b0b0b, 0x0b0b0b0b});
+    }
     record(8, 10, -1, -1, queue{});
     record(1, 10, 5, -1, fire{8, 9, 0, 0, 0, 11, 1, 0, 0, .02f});
     launch l = {};

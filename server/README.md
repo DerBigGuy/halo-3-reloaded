@@ -14,6 +14,12 @@ One file (`server.js`), no dependencies beyond Node.js 18+.
 The game uses the relay only when the server URL is `https://`, so the API must be behind HTTPS on the same IPv4
 address as the relay.
 
+## Telemetry transfer
+
+Deploy the server with authenticated `POST /xlive/v1/diagnostics` support before releasing a client that shares numeric game diagnostics. Check that the collector can drain `DATA_DIR/bot_telemetry`, including `diagnostics`, `summaries` and `recordings`. The [operator guide](../port/tools/TELEMETRY.md) covers consent, receipts, recovery and offline verification.
+
+The transfer queue defaults to 2 GiB and 16,384 files. Set `BOT_DATA_MAX_MB` to change the byte limit. `BOT_DATA_MAX_BYTES` takes precedence. The diagnostics portion has an additional limit of 64 MiB and 1,800 files. When a limit is reached the service returns HTTP 503 with `spool_full`. Restore collection and check the backlog and available disk space. Only the sender removes transferred reports, after verifying the archive acknowledgement against the source.
+
 ## Running it
 
 ```sh

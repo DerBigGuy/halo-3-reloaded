@@ -84,15 +84,19 @@ static unsigned memory_mb(unsigned *total)
 static pd_page *g_page;
 static unsigned g_enabled;
 static unsigned long long g_start;
-static unsigned g_last_ms[PD_COUNT], g_group_ms[3], g_input_delay;
+static unsigned g_last_ms[PD_COUNT], g_group_ms[3];
 static unsigned g_latched[PD_COUNT];
 // Track frequent yes/no queries by volume and object. A hash collision causes an extra
 // observation, never a false state change. Successful checks still count in the metrics.
 static unsigned long long g_volume_state[512];
 static unsigned g_volume_epoch;
-static unsigned g_last_present, g_memory_ms, g_diag_game_type;
+static unsigned g_memory_ms, g_diag_game_type;
+// Keep the full monotonic time between callbacks. The low word alone repeats after
+// about 72 minutes and can turn a suspended process into a plausible latency sample.
+static unsigned long long g_last_present, g_last_poll, g_submitted;
+static unsigned g_input_busy, g_input_delay;
 static unsigned g_busy[PD_CAPACITY], g_latest_busy[PD_TYPES], g_clip_busy;
-static unsigned g_last_input[2], g_last_poll, g_sample_count, g_last_activity, g_blocked_since;
+static unsigned g_sample_count, g_last_activity, g_blocked_since;
 static unsigned g_snapshot_ack, g_snapshot_clip, g_inflight_end, g_inflight_clip, g_next_snapshot;
 static unsigned g_pending_next, g_pending_last, g_pending_blocked;
 static pd_store g_recovered; // reused only by the serial Live worker after launch
@@ -152,16 +156,22 @@ unsigned PORT_MS_ABI port_diag_timer(void)
 void PORT_MS_ABI port_diag_input(int stage)
 {
     if (!port_diag_enabled() || (unsigned)stage > 1) return;
-    unsigned now = (unsigned)lan_host_microseconds();
-    if (stage == 1) {
-        const unsigned poll = PD_LOAD(g_last_input[0]);
-        PD_STORE(g_input_delay, poll && (int)(now - poll) >= 0 ? now - poll : ~0u);
-    }
-    __atomic_store_n(&g_last_input[stage], now, __ATOMIC_RELEASE);
+    const unsigned long long now = lan_host_microseconds();
     if (stage == 0) {
-        const unsigned prev = __atomic_exchange_n(&g_last_poll, now, __ATOMIC_RELAXED);
-        if (prev) port_diag_event(PD_PACING, (int)(now - prev), 0, 0, 0);
+        const unsigned long long prev = __atomic_exchange_n(&g_last_poll, now, __ATOMIC_RELAXED);
+        if (prev) port_diag_event(PD_PACING, now - prev <= 0x7fffffffu ? (int)(now - prev) : -1, 0, 0, 0);
+        return;
     }
+    // A render callback may consume the previous sample on another thread. Transfer
+    // the poll delay and submission timestamp together, without ever waiting.
+    if (__atomic_exchange_n(&g_input_busy, 1u, __ATOMIC_ACQUIRE)) {
+        PD_INC(g_page->header[DH_BUSY], 1);
+        return;
+    }
+    const unsigned long long poll = PD_LOAD(g_last_poll);
+    g_input_delay = poll && now - poll <= 0x7fffffffu ? (unsigned)(now - poll) : ~0u;
+    g_submitted = now;
+    __atomic_store_n(&g_input_busy, 0u, __ATOMIC_RELEASE);
 }
 
 void PORT_MS_ABI port_diag_game(unsigned long long game, int map, int engine)
@@ -254,6 +264,9 @@ static void preserve_incident(pd_page *p, unsigned seq, unsigned ms, unsigned co
                     copy_event(dst, &p->events[(prior - 1) % PD_CAPACITY], prior);
                 } else PD_STORE(dst->sequence, 0);
             }
+            // Publish the triggering row inside the replacement epoch. A snapshot
+            // may otherwise acknowledge the clip between its header and its centre.
+            copy_event(&p->incident[PD_PRE], &p->events[(seq - 1) % PD_CAPACITY], seq);
             PD_STORE(p->header[DH_CLIP_LEVEL], level);
             PD_STORE(p->header[DH_CLIP_CODE], code);
             PD_STORE(p->header[DH_CLIP_MS], ms);
@@ -263,7 +276,7 @@ static void preserve_incident(pd_page *p, unsigned seq, unsigned ms, unsigned co
             base = seq;
         } else PD_INC(p->metric[PM_INCIDENTS_SUPPRESSED], 1);
     }
-    if (base && seq >= base && seq - base < PD_CLIP - PD_PRE)
+    if (base && seq > base && seq - base < PD_CLIP - PD_PRE)
         copy_event(&p->incident[PD_PRE + seq - base], &p->events[(seq - 1) % PD_CAPACITY], seq);
     __atomic_store_n(&g_clip_busy, 0, __ATOMIC_RELEASE);
 }
@@ -412,20 +425,29 @@ void PORT_MS_ABI port_diag_present(void)
 {
     if (!port_diag_enabled()) return;
     unsigned long long timestamp = lan_host_microseconds();
-    unsigned now = (unsigned)timestamp;
     activity((unsigned)((timestamp - g_start) / 1000));
-    unsigned last = __atomic_exchange_n(&g_last_present, now, __ATOMIC_RELAXED);
+    const unsigned long long last = __atomic_exchange_n(&g_last_present, timestamp, __ATOMIC_RELAXED);
     PD_INC(g_page->metric[PM_PRESENT], 1);
-    const unsigned submitted = __atomic_exchange_n(&g_last_input[1], 0u, __ATOMIC_ACQUIRE);
-    if (submitted && (int)(now - submitted) >= 0) {
-        set_max(&g_page->metric[PM_INPUT_PRESENT_MAX_US], now - submitted);
-        port_diag_event(PD_INPUT_TIME, (int)(now - submitted),
-                        (int)PD_LOAD(g_input_delay),
-                        (int)PD_LOAD(g_page->metric[PM_PRESENT]), 0);
-    }
+    if (!__atomic_exchange_n(&g_input_busy, 1u, __ATOMIC_ACQUIRE)) {
+        const unsigned long long submitted = g_submitted;
+        const unsigned delay = g_input_delay;
+        // A newer submission racing this callback belongs to the next presentation.
+        if (submitted <= timestamp) g_submitted = 0;
+        __atomic_store_n(&g_input_busy, 0u, __ATOMIC_RELEASE);
+        if (submitted && timestamp - submitted <= 0x7fffffffu) {
+            set_max(&g_page->metric[PM_INPUT_PRESENT_MAX_US], (unsigned)(timestamp - submitted));
+            port_diag_event(PD_INPUT_TIME, (int)(timestamp - submitted), (int)delay,
+                            (int)PD_LOAD(g_page->metric[PM_PRESENT]), 0);
+        }
+    } else PD_INC(g_page->header[DH_BUSY], 1);
     if (!last) return;
-    unsigned gap = now - last;
-    // Approximate distribution with explicit upper bounds, retaining the exact worst gap above one second.
+    if (timestamp < last) {
+        PD_INC(g_page->header[DH_ERRORS], 1);
+        return;
+    }
+    const unsigned long long elapsed_us = timestamp - last;
+    const unsigned gap = elapsed_us <= 0x7fffffffu ? (unsigned)elapsed_us : 0x7fffffffu;
+    // Approximate distribution with explicit upper bounds, retaining the worst gap up to INT32_MAX microseconds.
     static const unsigned edges[PD_BUCKETS - 1] = {
         4000, 6000, 8000, 10000, 12000, 14000, 15000, 16667, 18000, 20000, 22000,
         24000, 27000, 30000, 33334, 36000, 40000, 45000, 50000, 58000, 66667, 75000,
@@ -714,8 +736,20 @@ int port_diag_prepare(pd_page *out, unsigned now, int *slot)
     if ((out->header[DH_CAPTURE_EPOCH] & 1) || capture_epoch != out->header[DH_CAPTURE_EPOCH] ||
         out->header[DH_CAPTURE_EPOCH] != PD_LOAD(p->header[DH_CAPTURE_EPOCH])) return 0;
     *slot = -1;
-    g_inflight_end = out->header[DH_NEXT];
-    g_inflight_clip = out->header[DH_CLIP_SEQ];
+    const unsigned last = out->header[DH_NEXT];
+    g_inflight_end = last;
+    // Writers reserve sequence numbers before publishing the row. If this copy
+    // raced a writer, retry from the first missing row even after ring rotation.
+    unsigned first = last > PD_CAPACITY ? last - PD_CAPACITY : 0;
+    if (first < g_snapshot_ack) first = g_snapshot_ack;
+    for (unsigned i = first; i < last; ++i) {
+        if (out->events[i % PD_CAPACITY].sequence != i + 1u) {
+            g_inflight_end = i;
+            break;
+        }
+    }
+    g_inflight_clip = out->incident[PD_PRE].sequence == out->header[DH_CLIP_SEQ]
+        ? out->header[DH_CLIP_SEQ] : PD_LOAD(g_snapshot_clip);
     g_next_snapshot = now + 300000u;
     return __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) == 2;
 }
@@ -734,6 +768,7 @@ unsigned port_diag_history(const pd_page *snapshot, int slot, pd_event *out)
     for (unsigned i = first; i < end; ++i) {
         copy_event(out + n, source + i % PD_HISTORY, i + 1u);
         if (out[n].sequence) ++n;
+        else if (slot < 0 && i < g_inflight_end) g_inflight_end = i;
     }
     return n;
 }

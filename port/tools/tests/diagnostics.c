@@ -87,6 +87,11 @@ int main(int argc, char **argv)
         }
         // Force a genuine history suffix through the production gzip and HTTP path.
         for (int i = 0; i < 950; ++i) PD_EVENT(PD_MAIN, i, 0, 0, 0);
+        port_diag_tick(101, 2, 380);
+        unsigned key[2] = {0};
+        assert(port_diag_recording(key, consent == 2, 1));
+        PD_EVENT(PD_CAPTURE, 1, 380, 1, 1);
+        PD_EVENT(PD_ROUTE, 4, 1, 3, 3);
         for (int i = 0; i < PM_COUNT; ++i) g_page->metric[i] = 0;
         for (int i = 0; i < PM_COUNT; ++i) {
             PD_ADD(i, i + 11);
@@ -99,6 +104,67 @@ int main(int argc, char **argv)
             assert(slot == -1);
             assert(!port_storage_data_write("shared.h3d", &report, sizeof(report)));
         }
+        return 0;
+    }
+    if (!strcmp(argv[2], "timers")) {
+        clock_us = (3ull << 32) - 16667;
+        port_diag_tick(1800, 2, 310);
+        port_diag_present();
+        clock_us += 16667; // low word is exactly zero
+        port_diag_present();
+        port_diag_input(0);
+        clock_us += 4011;
+        port_diag_input(1);
+        clock_us += 33334 - 4011;
+        port_diag_present();
+        assert(g_page->latest[PD_INPUT_TIME].a == 33334 - 4011 && g_page->latest[PD_INPUT_TIME].b == 4011);
+        const unsigned gaps[] = {50000,100000,250000,250001};
+        for (unsigned i = 0; i < 4; ++i) {
+            clock_us += gaps[i];
+            port_diag_present();
+        }
+        port_diag_input(0);
+        port_diag_input(1);
+        clock_us += (1ull << 32) + 1024; // synthetic suspend, never wait for wall time
+        port_diag_present();
+        assert(g_page->metric[PM_FRAME_WORST_US] == 0x7fffffffu);
+        assert(g_page->metric[PM_INPUT_PRESENT_MAX_US] == 33334 - 4011);
+        assert(g_page->metric[PM_FRAME_16] == 1 && g_page->metric[PM_FRAME_33] == 1);
+        assert(g_page->metric[PM_FRAME_50] == 1 && g_page->metric[PM_FRAME_100] == 1);
+        assert(g_page->metric[PM_FRAME_250] == 1 && g_page->metric[PM_FRAME_OVER250] == 2);
+        assert(g_page->metric[PM_PRESENT] == 8 && g_page->metric[PM_FRAME_GAPS] == 4);
+        assert(g_page->latest[PD_FRAME].a == 0x7fffffff);
+        return 0;
+    }
+    if (!strcmp(argv[2], "publication")) {
+        static pd_store packet;
+        clock_us += 40000000;
+        for (int i = 0; i < 760; ++i) PD_EVENT(PD_MAIN, i, 0, 0, 0);
+        const unsigned pending = g_page->header[DH_NEXT] - 3;
+        pd_event *writer = &g_page->events[(pending - 1) % PD_CAPACITY];
+        assert(writer->sequence == pending);
+        writer->sequence = 0; // a reservation still being filled by another thread
+        assert(port_diag_prepare(&packet.page, 40000, &slot) && slot < 0);
+        port_diag_history(&packet.page, slot, packet.history);
+        port_diag_result(slot, 200);
+        assert(g_page->header[DH_LAST_ACK] == pending - 1);
+        writer->sequence = pending;
+        for (int i = 0; i < 800; ++i) PD_EVENT(PD_MAIN, i, 0, 0, 0);
+        assert(port_diag_prepare(&packet.page, 105000, &slot) && slot < 0);
+        // The missing row is now historical. A second history row is being recycled.
+        pd_event *older = &g_store->history[(pending + 3) % PD_HISTORY];
+        assert(older->sequence == pending + 4);
+        older->sequence = 0;
+        assert(port_diag_history(&packet.page, slot, packet.history) > 5);
+        assert(packet.history[0].sequence == pending && packet.history[4].sequence == pending + 5);
+        port_diag_result(slot, 200);
+        assert(g_page->header[DH_LAST_ACK] == pending + 3);
+        older->sequence = pending + 4;
+        assert(port_diag_prepare(&packet.page, 170000, &slot) && slot < 0);
+        assert(port_diag_history(&packet.page, slot, packet.history) > 0);
+        assert(packet.history[0].sequence == pending + 4);
+        port_diag_result(slot, 200);
+        assert(g_page->header[DH_LAST_ACK] == packet.page.header[DH_NEXT]);
         return 0;
     }
     if (!strcmp(argv[2], "history")) {

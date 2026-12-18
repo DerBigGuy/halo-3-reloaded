@@ -1446,8 +1446,9 @@ async function main() {
     brec.writeUInt32LE(20, 32);        // bytes
     const second = Buffer.from(brec);
     second.writeUInt16LE(1, 24);
-    const completeBrec = Buffer.concat([brec, second]);
-    const gzBrec = zlib.gzipSync(completeBrec);
+    const recordingFixture = process.env.HALO3_TEST_BREC_FIXTURE;
+    const gzBrec = recordingFixture ? fs.readFileSync(recordingFixture) : zlib.gzipSync(Buffer.concat([brec, second]));
+    const completeBrec = zlib.gunzipSync(gzBrec);
     const otherMatch = Buffer.from(second);
     otherMatch.writeInt32LE(1700000001, 20);
     for (const invalid of [completeBrec.subarray(0, completeBrec.length - 1), second,
@@ -1470,7 +1471,11 @@ async function main() {
     assert.strictEqual(meta.mapId, 380);
     assert.strictEqual(meta.engine, 1);
     assert.strictEqual(meta.durationSec, 420);
-    assert.strictEqual(meta.chunks, 2);
+    assert.strictEqual(meta.chunks, recordingFixture ? 3 : 2);
+    if (recordingFixture && process.env.HALO3_TEST_BREC_ACCEPTED) {
+        for (const file of [recFiles[0], recFiles[0].replace(/\.rec\.gz$/, '.meta.json')])
+            fs.copyFileSync(path.join(recDir, file), path.join(process.env.HALO3_TEST_BREC_ACCEPTED, file));
+    }
     assert.strictEqual(meta.uncompressedSha256, require('crypto').createHash('sha256').update(completeBrec).digest('hex'));
     assert.ok(meta.trueskill.bestMu > 3.1);
     assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(recDir, recFiles[0]))).equals(completeBrec));
