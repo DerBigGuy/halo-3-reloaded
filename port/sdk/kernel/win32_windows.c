@@ -24,7 +24,6 @@ PORT_HOST_IMPORT(void, LeaveCriticalSection, 4, (void *section));
 PORT_HOST_IMPORT(int, TryEnterCriticalSection, 4, (void *section));
 #ifdef _WIN64
 PORT_HOST_IMPORT(void, AcquireSRWLockExclusive, 4, (void **lock));
-PORT_HOST_IMPORT(unsigned char, TryAcquireSRWLockExclusive, 4, (void **lock));
 PORT_HOST_IMPORT(void, ReleaseSRWLockExclusive, 4, (void **lock));
 PORT_HOST_IMPORT(port_dword, GetCurrentThreadId, 0, (void));
 PORT_HOST_IMPORT(port_size, VirtualQuery, 12, (const void *address, void *info, port_size length));
@@ -162,7 +161,7 @@ port_dword RtlTryEnterCriticalSection(void *section)
         cs->recursion++;
         return 1;
     }
-    if (!host_TryAcquireSRWLockExclusive(&cs->srw))
+    if (!port_try_acquire_srw_exclusive(&cs->srw))
         return 0;
     __atomic_store_n(&cs->owner, self, __ATOMIC_RELAXED);
     cs->recursion = 1;
@@ -1115,6 +1114,32 @@ port_dword port_file_transfer_at(void *file, void *buffer, port_dword bytes, uns
 // port_runtime.h: advapi32's RtlGenRandom (exported as SystemFunction036), loaded on first use.
 PORT_HOST_IMPORT(void *, LoadLibraryA, 4, (const char *name));
 PORT_HOST_IMPORT(void *, GetProcAddress, 8, (void *module, const char *name));
+PORT_HOST_IMPORT(void *, GetModuleHandleA, 4, (const char *name));
+
+// win32_host.h: TryAcquireSRWLockExclusive, resolved on its first call (a race only stores the same pointer twice)
+static unsigned char __stdcall port_try_acquire_srw_exclusive_bts(void **lock)
+{
+    unsigned char was_locked;
+    // lock bts: kernel32's own instruction (a fetch_or can compile to a compare-exchange loop instead)
+    __asm__ __volatile__("lock bts %2, %0"
+                         : "+m"(*(port_size *)lock), "=@ccc"(was_locked)
+                         : "r"((port_size)0)
+                         : "memory");
+    return !was_locked;
+}
+static unsigned char __stdcall port_try_acquire_srw_exclusive_resolve(void **lock)
+{
+    typedef unsigned char(__stdcall * port_try_acquire)(void **lock);
+    void *kernel32 = host_GetModuleHandleA("kernel32.dll");
+    port_try_acquire host =
+        kernel32 != 0 ? (port_try_acquire)host_GetProcAddress(kernel32, "TryAcquireSRWLockExclusive") : 0;
+    if (host == 0)
+        host = port_try_acquire_srw_exclusive_bts;
+    __atomic_store_n(&port_try_acquire_srw_exclusive, host, __ATOMIC_RELEASE);
+    return host(lock);
+}
+unsigned char(__stdcall *port_try_acquire_srw_exclusive)(void **lock) = port_try_acquire_srw_exclusive_resolve;
+
 int port_host_random(void *buffer, unsigned long size)
 {
     typedef unsigned char(__stdcall * port_gen_random)(void *buffer, unsigned long size);

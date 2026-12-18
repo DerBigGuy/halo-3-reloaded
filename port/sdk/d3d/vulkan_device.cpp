@@ -510,7 +510,7 @@ uint32_t g_index_range[2];
 // i with vfetch and writes it with memexport (eA = a stream constant, eM# = the data), and later draws read the
 // records back with vfetch from the same buffer. Bungie's DX11 build replaced each update with a compute shader writing
 // RWStructuredBuffer<s_raw_*> u0, and the render vertex shaders read it as StructuredBuffer t16; the pack's microcode
-// table maps the retail update vertex shader to that compute shader (port/tools/shaderpack microcode.odin). Both index
+// table maps the retail update vertex shader to that compute shader (port/tools/shaderpack microcode.cpp). Both index
 // records by the Xbox vertex index (beam_update, particle_update: index = vertex index; the render shaders compute the
 // same buffer_index), so each exported guest buffer gets one device-local storage buffer of the pack's record stride,
 // kept across frames: the effect state lives only there, as on the console it lives only in GPU-written memory (the
@@ -4022,7 +4022,7 @@ void release_texture_image(s_texture_entry *entry)
 // its image here is linear, so a plain fetch of it reads the PWL encode; any other resolve's memory holds what its
 // image holds (a gamma target into a plain texture: the decoded linear light), so a gamma fetch of it reads the decode.
 // Converted into a side image once per resolve (one per direction so flipping never retires images or bumps view_epoch).
-// A version 3 pack degammas a gamma fetch in the shader (io.odin fetch_gamma), so every fetch reads the memory's values
+// A version 3 pack degammas a gamma fetch in the shader (io.cpp fetch_gamma), so every fetch reads the memory's values
 // there — except when sampling a linear_storage resolve through a gamma header (out_skip_gamma != 0), where we sample
 // the 16-bit linear image directly and clear derived[n][0] so the shader skips pwl_gamma_to_linear().
 s_gpu_image *resolved_image(s_texture_entry *resolved, uint32_t fetch_format, bool *out_skip_gamma = 0,
@@ -4357,7 +4357,7 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
     }
     if (host_order != 0)
         convert_desc.d3d_format &= ~(3u << 6);
-    // A version 3 pack degammas GPUSIGN_GAMMA components in the shader, after filtering, as Xenia does (io.odin
+    // A version 3 pack degammas GPUSIGN_GAMMA components in the shader, after filtering, as Xenia does (io.cpp
     // fetch_gamma): the image keeps the raw codes, so those channels convert as unsigned.
     if (g_xenos)
         for (uint32_t c = 0; c < 4; c++)
@@ -7015,7 +7015,8 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     // backends the first chance and never retry a device loss at runtime.
     if (!g_gpu && kind_count > 1 && desktop_window_required() &&
         gpu_renderer_requested() == k_gpu_renderer_auto &&
-        (!gpu_backend_shader_pack(k_gpu_backend_d3d12) || !gpu_backend_shader_pack(k_gpu_backend_d3d11))) {
+        ((!gpu_backend_shader_pack(k_gpu_backend_d3d12) && d3d12_runtime_installed()) ||
+         !gpu_backend_shader_pack(k_gpu_backend_d3d11))) {
         const char *request = getenv("HALO3_REQUEST_DIRECT_PACKS");
         if (request && request[0] == '1' && !request[1]) {
             log_text("No installed renderer started. Requesting Direct3D shaders from setup.\n");
@@ -11609,7 +11610,7 @@ enum e_xe_block {
 };
 constexpr uint32_t k_xe_block_size[k_xe_block_count] = { sizeof(xe_system), 4096, 4096, sizeof(xe_bool_loop), sizeof(xe_fetch),
                                                      sizeof(xe_vertex_fetch) };
-static_assert(sizeof(xe_system) == 288, "xe_system is the translator's 288-byte XeSystem (abi.odin SYS_SIZE)");
+static_assert(sizeof(xe_system) == 288, "xe_system is the translator's 288-byte XeSystem (xenos.h SYS_SIZE)");
 static_assert(sizeof(xe_bool_loop) == 160, "xe_bool_loop is XeBoolLoop");
 static_assert(sizeof(xe_vertex_fetch) == 1792, "xe_vertex_fetch is XeVertexFetch");
 static_assert(sizeof(xe_fetch) == 1280, "xe_fetch is XeFetch");
@@ -12340,7 +12341,7 @@ uint32_t xe_gpu_dword(const void *cpu)
 // ---- the rows of set 0 a translated shader reads ----
 //
 // The translated shaders read set 0's blocks through access chains with constant indices (port/tools/xenos_spirv
-// translate.odin, io.odin, helpers.odin: a float register c#, the dwords of a fetch constant, a vertex element's
+// translate.cpp, io.cpp, helpers.cpp: a float register c#, the dwords of a fetch constant, a vertex element's
 // record, a system constant), except where the index is computed: a relatively addressed float register (c[a0 + n],
 // c[aL + n], clamped to the 256 registers) and the stream record of a vertex element. Each module is walked once for
 // the 16-byte rows of each block it may read: a constant index names its row, a computed one the whole array it
@@ -13440,7 +13441,7 @@ void xe_fetch_constants(const s_port_vk_draw *draw, const s_xe_rows &rows,
             const s_port_vk_sampler &slot = draw->samplers[n];
             memcpy(c, slot.texture.source.fetch_constant, 24);
             // the sampler's fields the translated shaders read themselves (no host sampler state covers them: the
-            // stacked fetches' layer addressing and filtering, xenos_spirv io.odin sample_stacked) as the hardware
+            // stacked fetches' layer addressing and filtering, xenos_spirv io.cpp sample_stacked) as the hardware
             // constant holds them, not the texture header's defaults: ClampZ (dword 0 bits 16-18; the D3DTADDRESS
             // values address_w holds are the GPUCLAMP ones) and VolMagFilter / VolMinFilter (dword 4 bits 0, 1)
             c[0] = (c[0] & ~(7u << 16)) | (slot.state.address_w & 7u) << 16;
@@ -15216,7 +15217,7 @@ void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
     // guest pixels per host pixel (1/HALO3_RES_SCALE): VPOS = floor(host pixel) * pixel_scale stays in guest pixels, as
     // xenia applies its resolution scale inversion after truncating; VPOS is tile-relative as on the Xbox (the shaders
     // add their own tile offset, the render target is the tile's), and the half-pixel offset is the viewport's
-    // (set_viewport_scissor). Point sizes are divided by it (io.odin).
+    // (set_viewport_scissor). Point sizes are divided by it (io.cpp).
     sys->pixel_scale[0] = sys->pixel_scale[1] = 1.0f / (float)bound_res_scale();
     // the Xenos alpha test on oC0.a (fixed function: RB_COLORCONTROL), D3DCMP_* = the Xenos CompareFunction
     const s_port_vk_render_state &rs = draw->state;
@@ -15229,7 +15230,7 @@ void xe_system_fill(const s_port_vk_draw *draw, xe_system *sys)
         const uint32_t bits = (uint32_t)(127 + bias) << 23; // 2^bias (RB_COLORi_INFO.ColorExpBias)
         memcpy(&sys->color_exp_bias[i], &bits, 4);
     }
-    // the vertex shader point size clamp (PA_SU_POINT_MINMAX, guest pixel diameters; io.odin divides by pixel_scale)
+    // the vertex shader point size clamp (PA_SU_POINT_MINMAX, guest pixel diameters; io.cpp divides by pixel_scale)
     sys->point[0] = draw->point_size_min;
     sys->point[1] = draw->point_size_max;
     // guest pixels to NDC, 2 / the guest viewport size, for a point geometry shader that expands points itself (the
@@ -17415,7 +17416,7 @@ void xe_memexport_sync_ranges(const s_shader_pack_xenos &cs, uint64_t hash, cons
             continue;
         const uint32_t format = (ea[2] >> 8) & 63;
         uint32_t bytes;
-        switch (format) { // io.odin memexport_store_fn
+        switch (format) { // io.cpp memexport_store_fn
         case 38: bytes = 16; break;
         case 37: case 32: case 26: bytes = 8; break;
         case 36: case 31: case 25: case 7: case 6: bytes = 4; break;
@@ -17992,7 +17993,7 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     } else {
         xe_system_fill(draw.packet, &sys_local);
         // the Xenos rasterizes a point list as sprites: the pixel shader's param gen register carries their coordinates
-        // (PsParamGen zw, read as SPRITETEXCOORD: the loading screen's sparkles) and a negative y (io.odin)
+        // (PsParamGen zw, read as SPRITETEXCOORD: the loading screen's sparkles) and a negative y (io.cpp)
         if (primitive_type == PORT_VK_PT_POINTLIST)
             sys_local.alpha_test[2] |= XE_SYS_FLAG_POINT_PRIMITIVE;
         // gl_VertexIndex counts from the draw's vertex offset (indexed) or first vertex; Direct3D 12's SV_VertexID from 0

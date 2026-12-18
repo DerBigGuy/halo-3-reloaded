@@ -2,7 +2,7 @@
 #
 #   Stage 1 (mingw-sysroot):
 #     - Fedora 44 by digest, base release repo only (frozen packages).
-#     - MinGW-w64 13.0.0-3.fc44 CRT + headers for both i686 (halo3.exe) and x86_64 (Odin Windows tools / future x64).
+#     - MinGW-w64 13.0.0-3.fc44 CRT + headers for both i686 (halo3.exe) and x86_64 (Windows tools / future x64).
 #       Older MinGW CRTs lack _invalid_parameter.
 #
 #   Stage 2 (openssl-win64): private Windows OpenSSL 3.5 LTS DLLs built from pinned source.
@@ -12,7 +12,7 @@
 #       RHEL/Rocky/Alma 9+, Fedora, Arch, SteamOS, Bazzite, Mint, Pop!_OS — zero 32-bit host packages needed).
 #     - LLVM / Clang / LLD 22.1.8 pinned from apt.llvm.org (bullseye-22), GPG key verified by sha256:
 #       exact same compiler builds BOTH Linux and Windows, emitting MSVC ??_E vector deleting destructors.
-#     - CMake 3.31.7, Ninja 1.13.2, static Odin dev-2026-11a, static zlib 1.3.1 (built for both Linux x86_64
+#     - CMake 3.31.7, Ninja 1.13.2, static zlib 1.3.1 (built for both Linux x86_64
 #       and Windows x86_64 so shaderpack needs neither libz.so.1 nor zlib1.dll), and pinned AppImage
 #       type2-runtime (20251108, static-pie musl + libfuse3 + zstd) — all verified by sha256.
 #     - FreeType headers (libfreetype6-dev) for optional runtime-dlopen'd HALO3_GUIDE_HD_TEXT=1.
@@ -69,15 +69,16 @@ ARG CMAKE_SHA256=14e15d0b445dbeac686acc13fe13b3135e8307f69ccf4c5c91403996ce5aa2d
 ARG NINJA_VERSION=1.13.2
 ARG NINJA_SHA256=5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6
 
-ARG ODIN_TAG=dev-2026-11a
-ARG ODIN_SHA256=65c9f6e97d6f8a30930e151f270ce5aeaa98fe8b2ba49fe067394e2af04f7618
-
 ARG ZLIB_VERSION=1.3.1
 ARG ZLIB_SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
 
 ARG DXC_TAG=v1.9.2609
 ARG DXC_ZIP=dxc_2026_09_29.zip
 ARG DXC_SHA256=ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
+
+ARG WINSDK_CPP_VERSION=10.0.26100.9457
+ARG WINSDK_CPP_SHA256=1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd
+ARG D3DCOMPILER_SHA256=1da540a0ddbc54de4142570c8ec4a4566ef610fce72c181efb55a9332c480790
 
 ARG APPIMAGE_RT_TAG=20251108
 ARG APPIMAGE_RT_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
@@ -133,15 +134,6 @@ RUN curl -fsSL -o /tmp/ninja.zip \
  && chmod 0755 /usr/local/bin/ninja \
  && rm -f /tmp/ninja.zip
 
-# Pinned static Odin compiler
-RUN curl -fsSL -o /tmp/odin.tar.gz \
-      "https://github.com/odin-lang/Odin/releases/download/${ODIN_TAG}/odin-linux-amd64-${ODIN_TAG}.tar.gz" \
- && echo "${ODIN_SHA256}  /tmp/odin.tar.gz" | sha256sum -c - \
- && mkdir -p /opt/odin \
- && tar -xzf /tmp/odin.tar.gz --strip-components=1 -C /opt/odin \
- && rm -f /tmp/odin.tar.gz \
- && ln -sf /opt/odin/odin /usr/local/bin/odin
-
 # Pinned DirectX Shader Compiler (Windows x64 release), shipped in the Windows build as bin/dxc: the launcher builds
 # the Direct3D 12 shader pack with it when that renderer is chosen. The zip names its entries with backslashes, which
 # unzip converts and reports with exit status 1 (a warning).
@@ -155,7 +147,20 @@ RUN curl -fsSL -o /tmp/dxc.zip \
     done \
  && rm -rf /tmp/dxc.zip /tmp/dxc
 
-# Pinned MinGW-w64 13.0.0 sysroots (32-bit for halo3.exe + 64-bit for Windows Odin tools)
+# Pinned d3dcompiler_47.dll (x64) from the Windows SDK's redistributable Direct3D files (Redist/D3D in the
+# Microsoft.Windows.SDK.CPP NuGet package; nuget.org packages are immutable), shipped in the Windows build beside
+# shaderpack.exe: the Direct3D 11 shader pack is compiled with it on every Windows version. The one Windows 8.1 has,
+# which Vista and 7 machines tend to carry too (6.3.9600), applies warnings-as-errors before #pragma warning(disable).
+# This one runs on Vista.
+RUN curl -fsSL -o /tmp/winsdk.nupkg \
+      "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/${WINSDK_CPP_VERSION}/microsoft.windows.sdk.cpp.${WINSDK_CPP_VERSION}.nupkg" \
+ && echo "${WINSDK_CPP_SHA256}  /tmp/winsdk.nupkg" | sha256sum -c - \
+ && unzip -q -o /tmp/winsdk.nupkg c/Redist/D3D/x64/d3dcompiler_47.dll -d /tmp/winsdk \
+ && echo "${D3DCOMPILER_SHA256}  /tmp/winsdk/c/Redist/D3D/x64/d3dcompiler_47.dll" | sha256sum -c - \
+ && install -D -m644 /tmp/winsdk/c/Redist/D3D/x64/d3dcompiler_47.dll /opt/d3dcompiler-win64/d3dcompiler_47.dll \
+ && rm -rf /tmp/winsdk.nupkg /tmp/winsdk
+
+# Pinned MinGW-w64 13.0.0 sysroots (32-bit for halo3.exe + 64-bit for the Windows tools)
 COPY --from=mingw-sysroot /usr/i686-w64-mingw32/sys-root/mingw /opt/mingw32
 COPY --from=mingw-sysroot /usr/x86_64-w64-mingw32/sys-root/mingw /opt/mingw64
 RUN mkdir -p /usr/i686-w64-mingw32/sys-root /usr/x86_64-w64-mingw32/sys-root \
@@ -210,7 +215,6 @@ RUN { echo "# halo3 PC port unified reproducible build image (Debian 11 glibc 2.
       ldd --version | head -1; \
       clang --version | head -1; \
       lld-link --version; \
-      odin version; \
       cmake --version | head -1; \
       echo "ninja $(ninja --version)"; \
       mksquashfs -version | head -1; \
@@ -221,6 +225,7 @@ RUN { echo "# halo3 PC port unified reproducible build image (Debian 11 glibc 2.
       echo "zlib-static ${ZLIB_VERSION} sha256=${ZLIB_SHA256}"; \
       echo "SDL3-static ${SDL_VERSION} sha256=${SDL_SHA256} udev-dev-sha256=${UDEV_DEV_SHA256}"; \
       echo "dxc ${DXC_TAG} ${DXC_ZIP} sha256=${DXC_SHA256}"; \
+      echo "d3dcompiler_47 Microsoft.Windows.SDK.CPP ${WINSDK_CPP_VERSION} sha256=${WINSDK_CPP_SHA256} dll-sha256=${D3DCOMPILER_SHA256}"; \
       echo "appimage-type2-runtime ${APPIMAGE_RT_TAG} sha256=${APPIMAGE_RT_SHA256}"; \
       echo "# packages"; \
       dpkg-query -W -f='${Package}=${Version} (${Architecture})\n' | sort; \

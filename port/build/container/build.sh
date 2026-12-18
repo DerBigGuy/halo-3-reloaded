@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds Halo 3 PC port artifacts inside the pinned multi-stage container image
 # (port/build/container/Containerfile: Debian 11 glibc 2.31 + LLVM/Clang/LLD 22.1.8 +
-# MinGW-w64 13.0.0 + static Odin + static zlib 1.3.1 + AppImage runtime + Flatpak + NSIS).
+# MinGW-w64 13.0.0 + static zlib 1.3.1 + AppImage runtime + Flatpak + NSIS).
 #
 # Usage:
 #   port/build/container/build.sh [target] [ninja arguments...]
@@ -155,6 +155,29 @@ fi
   "$image" bash -euo pipefail -c '
     target=$1 build_type=$2 jobs=$3 clean=$4 out_dir=$5 version=$6 fp_rt=$7; shift 7
 
+    # The offline tools (port/tools): C++17 without the C++ standard library (port/tools/common/tool.h), compiled and
+    # linked by the C driver, so nothing links a C++ runtime. shaderpack is its own files and port/tools/xenos_spirv.
+    tool_cxxflags=(-std=c++17 -O2 -fno-exceptions -fno-rtti -ffp-contract=off -Wall -Wextra -Wno-unused-function -Wno-unused-parameter)
+    tool_sources() {
+      if [[ $1 == shaderpack ]]; then echo /src/port/tools/shaderpack/*.cpp /src/port/tools/xenos_spirv/*.cpp
+      else echo "/src/port/tools/$1/$1.cpp"; fi
+    }
+    # build_tool_linux TOOL OUT [LIBS...]: a 64-bit Linux tool
+    build_tool_linux() {
+      local t=$1 out=$2; shift 2
+      clang --target=x86_64-linux-gnu "${tool_cxxflags[@]}" -fuse-ld=lld -Wl,--build-id=sha1 \
+        $(tool_sources "$t") -o "$out" "$@" -lpthread
+    }
+    # build_tool_win64_objs TOOL DIR: the objects of a 64-bit Windows tool, DIR/TOOL.objs/*.obj (link_win64_tool links them)
+    build_tool_win64_objs() {
+      local t=$1 odir=$2/$1.objs f
+      mkdir -p "$odir"
+      for f in $(tool_sources "$t"); do
+        clang --target=x86_64-w64-mingw32 --sysroot=/opt/mingw64 -isystem /opt/mingw64/include "${tool_cxxflags[@]}" \
+          -c "$f" -o "$odir/$(basename "$(dirname "$f")")_$(basename "${f%.cpp}").obj"
+      done
+    }
+
     # Resolve /retail/default.pe (unpack from /retail/default.xex if needed).
     retail_pe=/retail/default.pe
     if [[ $target == desktop-release ]]; then
@@ -163,14 +186,15 @@ fi
       # remains the target architecture. The object-only step never opens it.
     elif [[ ! -f $retail_pe ]]; then
       mkdir -p /tmp/halo3-xex
-      odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed -microarch:x86-64
+      build_tool_linux xex2pe /tmp/halo3-xex/xex2pe
       /tmp/halo3-xex/xex2pe /retail/default.xex /tmp/halo3-xex/default.pe
       retail_pe=/tmp/halo3-xex/default.pe
     fi
     if [[ $target != desktop-release ]]; then echo "    using retail PE sha256=$(sha256sum "$retail_pe" | cut -d" " -f1)"; fi
 
     xe_abi=$(awk "/^#define XE_ABI_VERSION[[:space:]]/ {print \$3}" /src/port/shaders/xenos_spirv_abi.h)
-    xenos_rev=$(LC_ALL=C cat /src/port/tools/xenos_spirv/*.odin /src/port/tools/shaderpack/*.odin | sha256sum | cut -c1-8)
+    xenos_rev=$(LC_ALL=C cat /src/port/tools/common/tool.h /src/port/tools/xenos_spirv/*.h /src/port/tools/xenos_spirv/*.cpp \
+      /src/port/tools/shaderpack/*.h /src/port/tools/shaderpack/*.cpp | sha256sum | cut -c1-8)
     shader_abi="${xe_abi}-${xenos_rev}"
     iso_ts=$(date -u -d "@$SOURCE_DATE_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -185,7 +209,7 @@ fi
       for sz in 16 32 48 64 128 256 512; do
         rsvg-convert -w "$sz" -h "$sz" /src/port/packaging/halo3.svg -o "$ICON_DIR/halo3_${sz}.png"
       done
-      odin build /src/port/tools/png2ico -out:"$ICON_DIR/png2ico" -o:speed -microarch:x86-64
+      build_tool_linux png2ico "$ICON_DIR/png2ico"
       "$ICON_DIR/png2ico" "$ICON_DIR/halo3.ico" \
         "$ICON_DIR/halo3_16.png" "$ICON_DIR/halo3_32.png" \
         "$ICON_DIR/halo3_48.png" "$ICON_DIR/halo3_64.png" \
@@ -264,14 +288,10 @@ fi
       clang --target=x86_64-linux-gnu -O2 -Wall -Wextra \
         -fuse-ld=lld -Wl,--build-id=sha1 \
         /src/port/tools/extract-odst-dlc/extract_odst_dlc.c -o "$tdir/extract-odst-dlc"
-      for t in xiso xex2pe; do
-        odin build "/src/port/tools/$t" -out:"$tdir/$t" -o:speed -microarch:x86-64 \
-          -extra-linker-flags:"-fuse-ld=lld -Wl,--build-id=sha1"
-      done
+      build_tool_linux xiso "$tdir/xiso"
+      build_tool_linux xex2pe "$tdir/xex2pe"
       # Link shaderpack against static /opt/static-zlib/linux/libz.a (zero libz.so.1 runtime dependency).
-      odin build /src/port/tools/shaderpack -build-mode:obj -out:"$tdir/shaderpack.o" -o:speed -microarch:x86-64
-      clang --target=x86_64-linux-gnu -fuse-ld=lld -Wl,--build-id=sha1 \
-        -o "$tdir/shaderpack" "$tdir/shaderpack.o" "$HALO3_STATIC_ZLIB_LINUX" -lpthread -lm -ldl
+      build_tool_linux shaderpack "$tdir/shaderpack" "$HALO3_STATIC_ZLIB_LINUX" -lm
     }
 
     build_windows_tools_and_launcher() {
@@ -300,15 +320,15 @@ fi
         "$MINGW64_LIB/libkernel32.a"
 
       for t in xiso xex2pe shaderpack; do
-        odin build "/src/port/tools/$t" -target:windows_amd64 -build-mode:obj -out:"$wdir/$t.obj" -o:speed -microarch:x86-64
+        build_tool_win64_objs "$t" "$wdir"
       done
+      # crt2u.o: the Unicode C runtime start-up, which calls the wmain of each tool (UTF-8 arguments, tool.h)
       link_win64_tool() {
         local name=$1; shift
-        lld-link /nologo /machine:x64 /subsystem:console /entry:mainCRTStartup /nodefaultlib /force:multiple /Brepro \
-          /out:"$wdir/$name.exe" "$wdir/$name.obj" "$wdir/win64_crt_glue.obj" "$@" \
+        lld-link /nologo /machine:x64 /subsystem:console /entry:mainCRTStartup /nodefaultlib /Brepro \
+          /out:"$wdir/$name.exe" "$wdir/$name.objs"/*.obj "$wdir/win64_crt_glue.obj" "$@" \
           "$MINGW64_LIB/crt2u.o" "$MINGW64_LIB/libmingw32.a" "$MINGW64_LIB/libmsvcrt.a" "$MINGW64_LIB/libmingwex.a" \
-          "$MINGW64_LIB/libkernel32.a" "$MINGW64_LIB/libntdll.a" "$MINGW64_LIB/libshell32.a" "$MINGW64_LIB/libadvapi32.a" \
-          "$MINGW64_LIB/libuser32.a" "$MINGW64_LIB/libbcrypt.a" "$MINGW64_LIB/libsynchronization.a"
+          "$MINGW64_LIB/libkernel32.a"
       }
       link_win64_tool xiso
       link_win64_tool xex2pe
@@ -653,6 +673,8 @@ EOF
       cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
       chmod 0644 "$WIN_STAGE/bin/dxc/"*
       chmod 0755 "$WIN_STAGE/bin/dxc" "$WIN_STAGE/bin/dxc/dxc.exe"
+      # the Direct3D 11 shader compiler, beside shaderpack.exe and halo3.exe (Containerfile pins it)
+      install -m644 /opt/d3dcompiler-win64/d3dcompiler_47.dll "$WIN_STAGE/bin/d3dcompiler_47.dll"
       install -d -m755 "$WIN_STAGE/bin/openssl"
       install -m644 /opt/openssl-win64/{libcrypto-3-x64.dll,libssl-3-x64.dll,LICENSE.txt} "$WIN_STAGE/bin/openssl/"
       if [[ -f /src/port/data/pipeline_keys.bin ]]; then

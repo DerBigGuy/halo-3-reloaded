@@ -916,7 +916,9 @@ static void show_renderer_menu(HWND hwnd) {
     HMENU menu = box && !g_cfg.renderer_from_env ? CreatePopupMenu() : NULL;
     if (!menu) return;
     for (int r = 0; r < RENDERER_COUNT; ++r)
-        AppendMenuW(menu, MF_STRING | (g_cfg.renderer == r ? MF_CHECKED : 0), IDM_RENDERER_BASE + r, k_renderer_labels[r]);
+        AppendMenuW(menu, MF_STRING | (g_cfg.renderer == r ? MF_CHECKED : 0) |
+                              (r == RENDERER_D3D12 && !d3d12_installed() ? MF_GRAYED : 0),
+                    IDM_RENDERER_BASE + r, k_renderer_labels[r]);
     POINT at = { ui_px(box->x0), ui_px(box->y1) + 2 };
     ClientToScreen(hwnd, &at);
     TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, hwnd, NULL);

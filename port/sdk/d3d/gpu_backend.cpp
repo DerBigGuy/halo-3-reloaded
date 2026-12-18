@@ -149,9 +149,15 @@ int gpu_renderer_fallback_allowed(void)
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
 {
     // auto: the platform's default, Vulkan; on Windows Direct3D 12, then Direct3D 11, when Vulkan cannot start (no
-    // driver, no device: the other renderers after it, unless HALO3_RENDERER_FALLBACK=0)
+    // driver, no device: the other renderers after it, unless HALO3_RENDERER_FALLBACK=0). Direct3D 12 only where
+    // Windows has d3d12.dll (not Vista, 7 or 8.1).
     const s_backend_entry *d3d12 = backend_entry(k_gpu_backend_d3d12);
-    const bool have_d3d12 = d3d12 != 0 && d3d12->create != 0;
+#if defined(_WIN32)
+    const bool d3d12_missing = d3d12 != 0 && d3d12->create != 0 && !d3d12_runtime_installed();
+#else
+    const bool d3d12_missing = false;
+#endif
+    const bool have_d3d12 = d3d12 != 0 && d3d12->create != 0 && !d3d12_missing;
     const s_backend_entry *d3d11 = backend_entry(k_gpu_backend_d3d11);
     const bool have_d3d11 = d3d11 != 0 && d3d11->create != 0;
     if (request == k_gpu_renderer_auto || request == k_gpu_renderer_vulkan) {
@@ -183,7 +189,7 @@ uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
         return 1;
     }
 #if defined(_WIN32)
-    const char *why = "the Direct3D 12 renderer is not in this build";
+    const char *why = d3d12_missing ? "Windows has no d3d12.dll" : "the Direct3D 12 renderer is not in this build";
 #else
     const char *why = "Direct3D 12 is Windows only";
 #endif
@@ -200,8 +206,13 @@ uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
         port_write_error(" (HALO3_RENDERER_FALLBACK=0: no renderer)\n");
         return 0;
     }
-    port_write_error("; using Vulkan\n");
     out_kinds[0] = k_gpu_backend_vulkan;
+    if (d3d12_missing && have_d3d11) {
+        port_write_error("; using Vulkan, then Direct3D 11\n");
+        out_kinds[1] = k_gpu_backend_d3d11;
+        return 2;
+    }
+    port_write_error("; using Vulkan\n");
     return 1;
 }
 

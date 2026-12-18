@@ -25,8 +25,8 @@ case ${1:-} in
   --arm64|--x86_64) architecture=${1#--}; shift ;;
 esac
 case "$architecture" in
-  arm64) game_name=halo3-arm64; odin_target=darwin_arm64 ;;
-  x86_64) game_name=halo3; odin_target=darwin_amd64 ;;
+  arm64) game_name=halo3-arm64 ;;
+  x86_64) game_name=halo3 ;;
   *) echo "package.sh: unsupported architecture $architecture" >&2; exit 1 ;;
 esac
 destination=${1:?usage: package.sh [--arm64 | --x86_64] /path/to/Halo 3.app or /path/to/Halo 3.dmg}
@@ -86,7 +86,6 @@ mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/Tools"
 mkdir "$contents/Resources/Licenses"
 cp "$repo/LICENSE" "$contents/Resources/Licenses/Halo 3.txt"
 cp "${MOLTENVK_LICENSE:-$here/licenses/MoltenVK.txt}" "$contents/Resources/Licenses/MoltenVK.txt"
-cp "$here/licenses/Odin.txt" "$contents/Resources/Licenses/Odin.txt"
 cp "$game" "$contents/MacOS/halo3-game"
 cp "$repo/recomplauncher.json" "$contents/Resources/recomplauncher.json"
 cp "$moltenvk" "$contents/Frameworks/libMoltenVK.dylib"
@@ -95,8 +94,8 @@ for tool in xiso xex2pe shaderpack; do
     if tool_is_compatible "$tools/$tool"; then
         cp "$tools/$tool" "$bundled_tool"
     else
-        odin build "$repo/port/tools/$tool" -target:"$odin_target" \
-            -minimum-os-version:"$minimum_macos.0" -out:"$bundled_tool" -o:speed
+        bash "$repo/port/tools/build-tool.sh" "$tool" "$bundled_tool" -arch "$architecture" \
+            -mmacosx-version-min="$minimum_macos"
         if ! tool_is_compatible "$bundled_tool"; then
             echo "package.sh: rebuilt $tool must support macOS $minimum_macos on $architecture" >&2
             exit 1

@@ -13,4 +13,8 @@
     extern ret(__stdcall *host_##name) params __asm__("__imp__" #name "@" #bytes)
 #endif
 
+// TryAcquireSRWLockExclusive (Windows 7 and later): looked up in kernel32 on the first call, else (Vista) the lock-bit
+// test-and-set that kernel32 does from Windows 7 and Vista's AcquireSRWLockExclusive takes a free lock with.
+extern unsigned char(__stdcall *port_try_acquire_srw_exclusive)(void **lock);
+
 #endif

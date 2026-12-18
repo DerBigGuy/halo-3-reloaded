@@ -39,6 +39,7 @@
 #include "d3d12_copy_dxil.h"
 
 PORT_HOST_IMPORT(void *, LoadLibraryA, 4, (const char *name));
+PORT_HOST_IMPORT(void *, LoadLibraryExA, 12, (const char *name, void *file, uint32_t flags));
 PORT_HOST_IMPORT(void *, GetProcAddress, 8, (void *module, const char *name));
 PORT_HOST_IMPORT(int, FreeLibrary, 4, (void *module));
 PORT_HOST_IMPORT(void *, CreateEventA, 16, (void *attributes, int manual_reset, int initial_state, const char *name));
@@ -5640,6 +5641,19 @@ void backend_destroy(s_d3d12 *d)
 }
 
 } // namespace
+
+extern "C" int d3d12_runtime_installed(void)
+{
+    // d3d12.dll looked up as a data file (LOAD_LIBRARY_AS_DATAFILE), so none of its code runs: Vista, 7 and 8.1 lack it
+    static int known = -1;
+    if (known < 0) {
+        void *dll = host_LoadLibraryExA("d3d12.dll", 0, 0x00000002u);
+        known = dll != 0;
+        if (dll != 0)
+            host_FreeLibrary(dll);
+    }
+    return known;
+}
 
 extern "C" gpu_result d3d12_gpu_backend_create(const s_gpu_backend_create_info *info, s_gpu_backend **out_backend)
 {

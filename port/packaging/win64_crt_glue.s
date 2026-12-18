@@ -1,4 +1,4 @@
-/* Minimal x86_64 Windows CRT glue for linking Odin windows_amd64 COFF objects with lld-link + MinGW64 CRT. */
+/* Minimal x86_64 Windows CRT glue for linking the 64-bit Windows tools and launcher with lld-link + MinGW64 CRT. */
 .data
 .globl _fltused
 _fltused:

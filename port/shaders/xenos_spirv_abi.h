@@ -1,9 +1,9 @@
 /*
  * xenos_spirv_abi.h — the binding contract between the AOT Xenos-microcode -> SPIR-V translator
- * (port/tools/xenos_spirv, Odin package `xenos`; shader pack version 3, port/tools/shaderpack --xenos) and
+ * (port/tools/xenos_spirv, C++ namespace `xenos`; shader pack version 3, port/tools/shaderpack --xenos) and
  * port/sdk/d3d/vulkan_device.cpp.
  *
- * Mirrors port/tools/xenos_spirv/abi.odin (XE_ABI_VERSION is its ABI_VERSION; the pack records it). Every translated
+ * Mirrors port/tools/xenos_spirv/xenos.h (XE_ABI_VERSION is its ABI_VERSION; the pack records it). Every translated
  * module (VS, PS, memexport CS, water TES) and the two tessellation helpers use the same universal pipeline layout, so
  * one VkPipelineLayout serves all of them:
  *
@@ -116,7 +116,7 @@ static_assert(XE_V6_CHUNK_COUNT * XE_V6_CHUNK_BYTES == XE_V6_ZERO_TABLE, "ABI 6 
 
 /* std140, 288 bytes */
 #define XE_CLIP_PLANES 6
-/* xe_system.alpha_test[2] (abi.odin SYS_FLAG_*): XE_SYS_FLAG_POINT_PRIMITIVE = the draw is a point list (the pixel
+/* xe_system.alpha_test[2] (xenos.h SYS_FLAG_*): XE_SYS_FLAG_POINT_PRIMITIVE = the draw is a point list (the pixel
  * shader's param gen register gets the point sprite coordinates in zw and a negative y, as the Xenos PsParamGen) */
 #define XE_SYS_FLAG_POINT_PRIMITIVE 1u
 typedef struct xe_system {
@@ -282,14 +282,14 @@ static inline uint32_t xe_vertex_element_flags(uint32_t d3d_decl_type)
            XE_VF_HAS_SWIZZLE | ((d3d_decl_type >> 10) & 0xfffu) << XE_VF_SWIZZLE_SHIFT;
 }
 
-/* Direct3D 12 (shader pack version 4, port/tools/shaderpack --dxil; abi.odin D3D12_*): the same contract with
+/* Direct3D 12 (shader pack version 4, port/tools/shaderpack --dxil; xenos.h D3D12_*): the same contract with
  * register = binding and space = set, one version 1.1 root signature for every module (each embeds it; the pack also
  * carries it alone, s_shader_pack_file_header_v4.root_signature_module, for CreateRootSignature). Root parameters:
  * 0-5 root CBVs b0-b5 space0 (the set 0 bindings, same layouts), 6 SRV table t0-t127 space1 (the set 1 images),
  * 7 sampler table s128-s319 space1 (the set 1 samplers), 8 SRV table t0-t15 space2 (a ByteAddressBuffer per
  * xe_vertex_stream), 9 UAV table u0-u3 space2 (a RWByteAddressBuffer per xe_system.memexport entry). Every table is
  * DESCRIPTORS_VOLATILE (only the descriptors a shader names are read); 192 samplers need resource binding tier 2.
- * Interface: one fixed signature (abi.odin HLSL_INTERFACE): locations 0-27 at registers 0-27, BLENDWEIGHT .. other
+ * Interface: one fixed signature (xenos.h HLSL_INTERFACE): locations 0-27 at registers 0-27, BLENDWEIGHT .. other
  * (28-31) unsupported. Points draw through the point GS module (xe_system.point.zw). */
 #define XE_D3D12_ROOT_SIGNATURE \
     "RootFlags(0), " \

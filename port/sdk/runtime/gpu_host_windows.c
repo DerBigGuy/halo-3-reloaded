@@ -17,12 +17,20 @@ PORT_HOST_IMPORT(void, WakeAllConditionVariable, 4, (void **condition));
 PORT_HOST_IMPORT(void *, HeapAlloc, 12, (void *heap, unsigned long flags, __SIZE_TYPE__ bytes));
 PORT_HOST_IMPORT(int, HeapFree, 12, (void *heap, unsigned long flags, void *memory));
 PORT_HOST_IMPORT(void *, GetProcessHeap, 0, (void));
-PORT_HOST_IMPORT(unsigned long, GetActiveProcessorCount, 4, (unsigned short group));
+// SYSTEM_INFO
+struct s_port_system_info {
+    unsigned short processor_architecture, reserved;
+    unsigned long page_size;
+    void *minimum_application_address, *maximum_application_address;
+    __SIZE_TYPE__ active_processor_mask;
+    unsigned long number_of_processors, processor_type, allocation_granularity;
+    unsigned short processor_level, processor_revision;
+};
+PORT_HOST_IMPORT(void, GetSystemInfo, 4, (struct s_port_system_info *info));
 PORT_HOST_IMPORT(void *, GetCurrentThread, 0, (void));
 PORT_HOST_IMPORT(int, SetThreadPriority, 8, (void *thread, int priority));
 
 #define HEAP_ZERO_MEMORY 0x00000008ul
-#define ALL_PROCESSOR_GROUPS 0xffffu
 #define THREAD_PRIORITY_BELOW_NORMAL (-1)
 
 struct s_port_gpu_monitor {
@@ -95,8 +103,11 @@ void port_gpu_thread_set_low_priority(void)
 
 unsigned int port_gpu_cpu_count(void)
 {
-    const unsigned long count = host_GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    return count > 0 ? (unsigned int)count : 1u;
+    // The current processor group's count (Vista has no GetActiveProcessorCount). Groups only exist past 64 logical
+    // processors and hold 32 or more each, above where the prewarm's worker count stops growing.
+    struct s_port_system_info info;
+    host_GetSystemInfo(&info);
+    return info.number_of_processors > 0 ? (unsigned int)info.number_of_processors : 1u;
 }
 
 double port_gpu_thread_cpu_ms(void)
