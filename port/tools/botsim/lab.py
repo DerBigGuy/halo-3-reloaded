@@ -545,7 +545,7 @@ def flight_checks(exe):
 
 def checks(tmp, cc):
     subprocess.run([sys.executable,"-B","-m","unittest","discover","-s",HERE,"-p","test_*.py"],check=True)
-    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability","bot_connectivity","bot_discovery"):
+    for case in ("bot_crossing","bot_director","bot_team","bot_journey","bot_recorder","bot_reliability","bot_connectivity","bot_discovery"):
         exe = tmp / (case+".exe")
         subprocess.run([cc,"-std=c++17","-O0",HERE.parent/"tests"/(case+".cpp"),"-o",exe],check=True)
         if case=="bot_recorder":

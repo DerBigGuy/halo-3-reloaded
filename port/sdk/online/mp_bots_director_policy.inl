@@ -2,7 +2,8 @@
 // and dated reports only. No object handles for opponents or world lookups.
 enum e_director_role {
     _dir_free, _dir_recover, _dir_carry, _dir_screen, _dir_support, _dir_flank, _dir_advance,
-    _dir_check, _dir_exit, _dir_help, _dir_watch, _dir_sweep
+    _dir_check, _dir_exit, _dir_help, _dir_watch, _dir_sweep,
+    _dir_return, _dir_defuse, _dir_intercept, _dir_anchor, _dir_cover, _dir_cutoff, _dir_regroup
 };
 
 struct s_director_member {

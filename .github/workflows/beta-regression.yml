@@ -26,7 +26,7 @@ jobs:
         run: |
           python -B -m unittest discover -s port/tools/botsim -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'bot_research', 'bot_director', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
+          foreach ($test in 'bot_research', 'bot_director', 'bot_team', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Wno-unused-function "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($test -eq 'bot_recorder') { & ".\$test.exe" "$env:RUNNER_TEMP/bot.frames" }

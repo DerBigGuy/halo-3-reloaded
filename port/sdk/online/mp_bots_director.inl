@@ -1,5 +1,15 @@
 // Host-side movement advice. No simulation writes or extra network state.
 #include "mp_bots_director_policy.inl"
+#include "mp_bots_team_policy.inl"
+#include "mp_bots_team_task.inl"
+
+struct s_team_live {
+    s_team_plan plan;
+    const c_area *defuse;
+    real_point3d escape;
+    float touch_radius;
+    long quarry_unit;
+};
 
 struct s_director_advice {
     s_director_order order;
@@ -14,6 +24,11 @@ struct s_director_state {
     long tick, round, engine;
     int sides[16];
     s_director_team team[16];
+    s_team_live strategy[16];
+    s_team_player players[16];
+    long lost[16];
+    long won[16][16]; // observed enemy deaths, indexed by observing side and opponent
+    bool live[16];
     s_director_order order[16];
     s_director_view view[16];
     float heat[16][PLACE_MAX];
@@ -112,7 +127,7 @@ static void director_map(int self, long now, const int *projected)
 
 // Only coordinate friendly deliveries and loose objectives assigned to
 // this team. Enemy possession never contributes a position to a team order.
-static bool director_item(int team, const s_director_view &view, s_director_item &item)
+static bool director_item(int team, const s_director_view &view, s_director_item &item, bool plan_sites = false)
 {
     auto *ge = game_engine_globals;
     if (!ge || (ge->game_engine_index != _game_engine_assault && ge->game_engine_index != _game_engine_ctf))
@@ -126,8 +141,10 @@ static bool director_item(int team, const s_director_view &view, s_director_item
         const auto &tr = ge->multiplayer_weapons[i];
         if (tr.weapon_index == NONE || tr.id < 0 || tr.id > 8)
             continue;
-        if (bomb && (ge->bomb_weapon_flags[tr.id] & 4))
-            return false; // armed: the existing plant/defuse logic owns this phase
+        if (bomb && (ge->bomb_weapon_flags[tr.id] & 4)) {
+            if (plan_sites) continue;
+            return false;
+        }
         if (bomb ? (tr.id != team && tr.id != 8) : tr.id == team)
             continue;
         int c = tr.carrier_player_index == NONE ? -1 : (int)(tr.carrier_player_index & 0xffff);
@@ -160,6 +177,21 @@ static bool director_item(int team, const s_director_view &view, s_director_item
     return nearest < 1e30f;
 }
 
+static bool director_team_task(int p, s_bot_task &t)
+{
+    const int s = g_obj_players[p].side;
+    if (s < 0 || s >= 16 || g_director.sides[p] != s || bot_order_holds(p)) return false;
+    const auto &live = g_director.strategy[s];
+    const auto &job = live.plan.jobs[p];
+    if (!live.plan.active || !job.order.role || job.unit != g_obj_players[p].unit) return false;
+    if (!team_bind(job, live.defuse, live.escape, live.quarry_unit, t)) return false;
+    if (job.order.role == _dir_return) t.radius = live.touch_radius;
+    if (t.kind == _bot_task_take && g_game.engine == _game_engine_ctf &&
+        g_director.tick < g_brains[p].juggle_regrab_until && vec_dist_sq(g_obj_players[p].pos, t.pos) < 100.0f)
+        t.weight = 3;
+    return true;
+}
+
 static void director_task(int p, s_bot_task &t)
 {
     const auto &o = g_director.order[p];
@@ -167,6 +199,8 @@ static void director_task(int p, s_bot_task &t)
         return;
     int side = g_director.sides[p];
     if (side < 0 || side >= 16)
+        return;
+    if (g_director.strategy[side].plan.active)
         return;
     const auto &side_state = g_director.team[side];
     if (o.role == _dir_recover) {
@@ -215,6 +249,7 @@ static real_point3d director_post(const s_director_order &o, const real_point3d 
 }
 
 #include "mp_bots_coach.inl"
+#include "mp_bots_team.inl"
 
 static void bot_telemetry_movement(long now, const s_director_member *members);
 
@@ -222,11 +257,11 @@ static void bot_telemetry_movement(long now, const s_director_member *members);
 // buffer, an input to the assignment policy, or part of uploaded telemetry.
 static void director_log(long now, const s_director_member *members)
 {
-    if (!bot_play_log_on() || now % 30)
+    if (now % 30 || !bot_tele_on())
         return;
     char line[230];
     csnzprintf(line, sizeof(line), "botsim DF %ld %ld %ld\n", now, g_director.round, g_director.engine);
-    bot_play_log_write(line);
+    bot_tele_out(line);
     bool logged[18] = {};
     for (int p = 0; p < 16; ++p) {
         const auto &m = members[p];
@@ -237,20 +272,40 @@ static void director_log(long now, const s_director_member *members)
         int side = g_director.sides[p];
         const auto &b = g_brains[p];
         const auto &target = o.role ? o.target : m.pos;
-        bool applied = m.bot && b.alive && b.last_unit_index == m.unit &&
-            (advice.order.role ? director_fresh(now, g_director.followed[p], 6) : b.task.directed);
+        const auto *plan = side >= 0 && side < 16 && g_director.strategy[side].plan.active ?
+            &g_director.strategy[side].plan : nullptr;
+        const bool applied = m.bot && b.alive && b.last_unit_index == m.unit &&
+            (advice.order.role ? director_fresh(now, g_director.followed[p], 6) :
+                (plan && o.role == _dir_carry) ? b.task_carrying :
+                b.task.directed && (!plan || (o.role && b.task.key == team_task_key(o))));
         csnzprintf(line, sizeof(line), "botsim DP %d %d %d %ld %ld %ld %d %ld %ld %ld %d %d\n",
             p, side, (int)m.bot, (long)(100*m.pos.x), (long)(100*m.pos.y), (long)(100*m.pos.z),
             o.role, (long)(100*target.x), (long)(100*target.y), (long)(100*target.z), (int)applied,
             m.bot && b.last_unit_index == m.unit ? b.task.kind : 0);
-        bot_play_log_write(line);
+        bot_tele_out(line);
         if (advice.order.role) {
             csnzprintf(line, sizeof(line), "botsim DA %d %d %d %ld %d %ld\n", p, advice.subject,
                 advice.room, advice.evidence ? now - advice.evidence : -1L, (int)advice.shared, now - advice.since);
-            bot_play_log_write(line);
+            bot_tele_out(line);
         }
         int slot = plan_side_slot(side);
         bool first = slot >= 0 && !logged[slot];
+        if (first && plan) {
+            csnzprintf(line, sizeof(line), "botsim DT %d %d %d %d %d %d %d %ld %ld %d %d %d %d\n",
+                side, plan->phase, plan->available, plan->humans, plan->runners, plan->defenders, plan->helpers,
+                plan->deadline, plan->work, (int)plan->covered, (int)plan->collecting, (int)plan->push,
+                (int)(plan->group_until > now));
+            bot_tele_out(line);
+        }
+        if (plan && o.role) {
+            const auto &j = plan->jobs[p];
+            const auto &choice = g_bot_intent[p];
+            csnzprintf(line, sizeof(line), "botsim DJ %d %d %d %ld %ld %ld %ld %d %d\n",
+                p, o.slot, j.subject, now-j.since, (long)j.eta, (long)(j.odds*100.0f),
+                j.progress ? now-j.progress : 0L, (int)(now < plan->relief[p].until),
+                m.bot && choice.unit_index == m.unit ? choice.cur_kind : -1);
+            bot_tele_out(line);
+        }
         for (int j = 0; j < 16; ++j) {
             if (j == p)
                 continue;
@@ -263,7 +318,7 @@ static void director_log(long now, const s_director_member *members)
                 csnzprintf(line, sizeof(line), "botsim DC %d %d %d %ld %ld %ld %ld\n",
                     scope ? 16 + slot : p, j, r.source, now - r.tick,
                     (long)(100*r.pos.x), (long)(100*r.pos.y), (long)(100*r.pos.z));
-                bot_play_log_write(line);
+                bot_tele_out(line);
             }
         }
         if (slot >= 0)
@@ -297,6 +352,17 @@ static void director_tick(long now)
     }
 
     s_director_member members[16] = {};
+    const bool tactics = game_engine_has_teams() && (bot_sim_ab_mask() & _bot_ab_team) == 0;
+    if (tactics) for (int q = 0; q < 16; ++q) {
+        // Only a teammate who was actually in the fight can report a win.
+        // Read the previous snapshot before invalidating the old lives.
+        const auto &a = d.players[q];
+        const int side = d.sides[q], victim = a.opponent;
+        if (!a.fighting || side < 0 || side >= 16 || victim < 0 || victim >= 16 ||
+            !d.live[victim] || !g_obj_players[victim].present || g_obj_players[victim].side != d.sides[victim])
+            continue;
+        if (!plan_player_alive(victim)) d.won[side][victim] = now;
+    }
     int projected[16];
     for (int i = 0; i < 16; ++i) {
         const auto &p = g_obj_players[i];
@@ -319,7 +385,12 @@ static void director_tick(long now)
             memset(d.heat[i], 0, sizeof(d.heat[i]));
             if (p.present)
                 g_brains[i].task_tick = 0;
+            d.lost[i] = 0;
+            for (auto &side : d.won) side[i] = 0;
         }
+        else if (d.live[i] && !plan_player_alive(i)) d.lost[i] = now;
+        d.live[i] = false;
+        d.players[i] = {};
         d.sides[i] = p.present ? p.side : -1;
         projected[i] = -1;
         if (!p.present || !plan_player_alive(i))
@@ -328,6 +399,7 @@ static void director_tick(long now)
         if (!u)
             continue;
         m.live = true;
+        d.live[i] = true;
         m.bot = p.bot;
         m.unit = p.unit;
         m.pos = p.pos;
@@ -339,6 +411,11 @@ static void director_tick(long now)
             real_point3d ahead = { m.pos.x + m.velocity.i * 0.85f, m.pos.y + m.velocity.j * 0.85f, m.pos.z };
             projected[i] = picture_place_of_pos(ahead);
         }
+    }
+    // Resolve fights only after all life and side changes are known.
+    if (tactics) for (int i = 0; i < 16; ++i) if (members[i].live) {
+        const auto *u = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(members[i].unit, _object_mask_unit);
+        if (u) team_player_tick(i, u, now);
     }
     director_broadcast(now, members);
     // Snapshot only after the live roster is complete, before any bot acts.
@@ -357,20 +434,24 @@ static void director_tick(long now)
         if (side < 0 || side >= 16 || planned[side] || !game_engine_has_teams())
             continue;
         planned[side] = true;
+        // Private hearing and radar cannot leak into team assignments.
+        s_director_view team_view = v;
+        for (int j = 0; j < 16; ++j)
+            team_view.reports[j] = d.sides[j] == side ? s_director_report{} : director_contact(i, j, now, true);
+        if (tactics && team_strategy(side, i, team_view, now)) continue;
+        d.strategy[side] = {};
         s_director_item item = {};
         if (director_item(side, v, item)) {
-            // Private hearing and radar cannot leak into team assignments.
-            s_director_view team_view = v;
-            for (int j = 0; j < 16; ++j)
-                team_view.reports[j] = director_contact(i, j, now, true);
             director_assign(d.team[side], team_view, item, now);
         } else {
             d.team[side] = {};
         }
     }
     for (int s = 0; s < 16; ++s)
-        if (!planned[s])
+        if (!planned[s]) {
             d.team[s] = {};
+            d.strategy[s] = {};
+        }
 
     for (int i = 0; i < 16; ++i) {
         int side = d.sides[i];
@@ -378,11 +459,15 @@ static void director_tick(long now)
             continue;
         auto &old = d.order[i];
         auto next = (side >= 0 && side < 16) ? d.team[side].orders[i] : s_director_order{};
-        bool changed = old.role != next.role || old.slot != next.slot;
-        if (next.role >= _dir_screen) {
-            next.target = director_post(next, d.team[side].anchor);
+        const bool managed = side >= 0 && side < 16 && d.strategy[side].plan.active;
+        const bool fresh = managed && next.role && next.role != _dir_carry &&
+            d.strategy[side].plan.jobs[i].since == now;
+        bool changed = old.role != next.role || old.slot != next.slot || fresh;
+        if (next.role >= _dir_screen && !team_primary(next.role)) {
+            if (!managed) next.target = director_post(next, d.team[side].anchor);
             if (!changed && vec_dist_sq(next.target, old.target) < 1.5f)
                 next.target = old.target;
+            if (managed) d.strategy[side].plan.jobs[i].order.target = next.target;
         }
         old = next;
         if (!members[i].bot)
@@ -395,7 +480,17 @@ static void director_tick(long now)
             brain.regroup_until_tick = 0;
             brain.lane_node = -1;
             brain.veh_want = NONE;
-        } else if (brain.task.directed && next.role >= _dir_screen) {
+            if (managed && !bot_order_holds(i)) {
+                brain.focus_until_tick = brain.task_spot_tick = 0;
+                brain.hold_on_arrival = false;
+                brain.goal_node = -1;
+                auto &state = g_bot_intent[i];
+                if (state.unit_index == members[i].unit) {
+                    if (!bot_intent_is_interruption(state.cur_kind)) state.commit_until = now;
+                    if (state.paused.kind == _intent_objective) bot_intent_drop_paused(state, i, now, 3);
+                }
+            }
+        } else if (brain.task.directed && next.role >= _dir_screen && !bot_order_holds(i)) {
             brain.task.pos = next.target;
         }
     }

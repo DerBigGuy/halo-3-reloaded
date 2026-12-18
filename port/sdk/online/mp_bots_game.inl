@@ -427,6 +427,8 @@ static float game_task_reach(const s_bot_task &t)
 static bool game_post_allows(const s_bot_task &t, const real_point3d &where)
 {
     float d = vec_dist_2d(where, t.pos);
+    if (t.directed && t.kind == _bot_task_guard)
+        return d < t.radius + 4.0f && fabsf(where.z - t.pos.z) < 3.0f;
     if (d < t.radius + 5.0f)
         return true;
     return t.kind == _bot_task_guard && d < t.radius + 17.0f;
