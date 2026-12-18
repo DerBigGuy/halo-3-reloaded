@@ -37,7 +37,7 @@ def generate(folder, target, reference=None):
         files[name] = value
     require({"Halo3.exe", "bin/halo3.exe", "bin/update.ps1", "VERSION", "BUILD_MANIFEST.txt"} <= files.keys(),
             "Missing core Windows files")
-    require({"bin/dxc/dxc.exe", "bin/dxc/dxcompiler.dll", "bin/dxc/dxil.dll",
+    require({"bin/dxc/dxc.exe", "bin/dxc/dxcompiler.dll", "bin/dxc/dxil.dll", "bin/d3dcompiler_47.dll",
              "bin/shaderpack.exe", "recomplauncher.json"} <= files.keys(), "Missing Windows shader tools or settings")
     require({"bin/openssl/libcrypto-3-x64.dll", "bin/openssl/libssl-3-x64.dll", "bin/openssl/LICENSE.txt"}
             <= files.keys(), "Missing Windows OpenSSL libraries or licence")

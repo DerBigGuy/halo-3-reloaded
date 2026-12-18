@@ -27,6 +27,7 @@ class ReportTests(unittest.TestCase):
         self.entries.update({f"bin/openssl/{name}": b"fixture" for name in
                              ("libcrypto-3-x64.dll", "libssl-3-x64.dll", "LICENSE.txt")})
         self.entries["bin/shaderpack.exe"] = b"fixture"
+        self.entries["bin/d3dcompiler_47.dll"] = b"fixture"
         fragment = Path(__file__).resolve().parents[2] / "packaging/windows_renderer.json.in"
         self.entries["recomplauncher.json"] = ('{"settings": [' + fragment.read_text().strip().rstrip(",") + ']}').encode()
         manifest = "".join(f"{sha(data)}  {name}\n" for name, data in self.entries.items()).encode()

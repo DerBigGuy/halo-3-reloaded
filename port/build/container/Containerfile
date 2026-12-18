@@ -76,6 +76,10 @@ ARG DXC_TAG=v1.9.2609
 ARG DXC_ZIP=dxc_2026_09_29.zip
 ARG DXC_SHA256=ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
 
+ARG WINSDK_CPP_VERSION=10.0.26100.9457
+ARG WINSDK_CPP_SHA256=1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd
+ARG D3DCOMPILER_SHA256=1da540a0ddbc54de4142570c8ec4a4566ef610fce72c181efb55a9332c480790
+
 ARG APPIMAGE_RT_TAG=20251108
 ARG APPIMAGE_RT_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
@@ -143,6 +147,19 @@ RUN curl -fsSL -o /tmp/dxc.zip \
     done \
  && rm -rf /tmp/dxc.zip /tmp/dxc
 
+# Pinned d3dcompiler_47.dll (x64) from the Windows SDK's redistributable Direct3D files (Redist/D3D in the
+# Microsoft.Windows.SDK.CPP NuGet package; nuget.org packages are immutable), shipped in the Windows build beside
+# shaderpack.exe: the Direct3D 11 shader pack is compiled with it on every Windows version. The one Windows 8.1 has,
+# which Vista and 7 machines tend to carry too (6.3.9600), applies warnings-as-errors before #pragma warning(disable).
+# This one runs on Vista.
+RUN curl -fsSL -o /tmp/winsdk.nupkg \
+      "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/${WINSDK_CPP_VERSION}/microsoft.windows.sdk.cpp.${WINSDK_CPP_VERSION}.nupkg" \
+ && echo "${WINSDK_CPP_SHA256}  /tmp/winsdk.nupkg" | sha256sum -c - \
+ && unzip -q -o /tmp/winsdk.nupkg c/Redist/D3D/x64/d3dcompiler_47.dll -d /tmp/winsdk \
+ && echo "${D3DCOMPILER_SHA256}  /tmp/winsdk/c/Redist/D3D/x64/d3dcompiler_47.dll" | sha256sum -c - \
+ && install -D -m644 /tmp/winsdk/c/Redist/D3D/x64/d3dcompiler_47.dll /opt/d3dcompiler-win64/d3dcompiler_47.dll \
+ && rm -rf /tmp/winsdk.nupkg /tmp/winsdk
+
 # Pinned MinGW-w64 13.0.0 sysroots (32-bit for halo3.exe + 64-bit for the Windows tools)
 COPY --from=mingw-sysroot /usr/i686-w64-mingw32/sys-root/mingw /opt/mingw32
 COPY --from=mingw-sysroot /usr/x86_64-w64-mingw32/sys-root/mingw /opt/mingw64
@@ -208,6 +225,7 @@ RUN { echo "# halo3 PC port unified reproducible build image (Debian 11 glibc 2.
       echo "zlib-static ${ZLIB_VERSION} sha256=${ZLIB_SHA256}"; \
       echo "SDL3-static ${SDL_VERSION} sha256=${SDL_SHA256} udev-dev-sha256=${UDEV_DEV_SHA256}"; \
       echo "dxc ${DXC_TAG} ${DXC_ZIP} sha256=${DXC_SHA256}"; \
+      echo "d3dcompiler_47 Microsoft.Windows.SDK.CPP ${WINSDK_CPP_VERSION} sha256=${WINSDK_CPP_SHA256} dll-sha256=${D3DCOMPILER_SHA256}"; \
       echo "appimage-type2-runtime ${APPIMAGE_RT_TAG} sha256=${APPIMAGE_RT_SHA256}"; \
       echo "# packages"; \
       dpkg-query -W -f='${Package}=${Version} (${Architecture})\n' | sort; \

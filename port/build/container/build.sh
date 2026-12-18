@@ -673,6 +673,8 @@ EOF
       cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
       chmod 0644 "$WIN_STAGE/bin/dxc/"*
       chmod 0755 "$WIN_STAGE/bin/dxc" "$WIN_STAGE/bin/dxc/dxc.exe"
+      # the Direct3D 11 shader compiler, beside shaderpack.exe and halo3.exe (Containerfile pins it)
+      install -m644 /opt/d3dcompiler-win64/d3dcompiler_47.dll "$WIN_STAGE/bin/d3dcompiler_47.dll"
       install -d -m755 "$WIN_STAGE/bin/openssl"
       install -m644 /opt/openssl-win64/{libcrypto-3-x64.dll,libssl-3-x64.dll,LICENSE.txt} "$WIN_STAGE/bin/openssl/"
       if [[ -f /src/port/data/pipeline_keys.bin ]]; then
