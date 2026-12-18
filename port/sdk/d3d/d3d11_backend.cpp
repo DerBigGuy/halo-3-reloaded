@@ -4,7 +4,7 @@
 // through d3d11_mini.h, with d3d11.dll and dxgi.dll opened at run time (no import of either).
 //
 // What it maps the seam onto:
-//   - shaders: the DXBC pack (shaderpack --dxbc, dxbc.odin): each module's reflection (RDEF) names the universal
+//   - shaders: the DXBC pack (shaderpack --dxbc, dxbc.cpp): each module's reflection (RDEF) names the universal
 //     layout's textures and samplers it reads in its own compacted slots t0.. / s0.., which prepare() fills from the
 //     bound texture group; views cannot swizzle, so each slot's swizzle goes to the shader in cbuffer b6;
 //   - constant blocks: the frontend writes them into its upload ring (a CPU copy here: Direct3D 11 has no persistent
@@ -46,7 +46,7 @@ const uint32_t k_group_samplers = 6u * XE_SAMPLER_VARIANT_STRIDE;     // 128-319
 const uint32_t k_blocks = XE_BINDING_VERTEX_FETCH + 1u;               // the six constant blocks b0-b5
 const uint32_t k_slot_swizzle = 6;                                    // b6: the shaders' texture swizzles
 const uint32_t k_slot_pass = 7;                                       // b7: the backend's own passes' constants
-const uint32_t k_max_textures = 32;                                   // a module's texture slots (dxbc.odin)
+const uint32_t k_max_textures = 32;                                   // a module's texture slots (dxbc.cpp)
 const uint32_t k_max_samplers = 16;
 const uint32_t k_stream_slot = 32;                                    // t32-t47: the vertex streams
 const uint32_t k_streams = XE_D3D12_VERTEX_STREAMS;
@@ -192,7 +192,7 @@ bool format_is_integer(uint32_t format)
     }
 }
 
-// The swizzle code a shader applies to a view's texels (dxbc.odin xe_swizzle: one e_gpu_swizzle byte per component,
+// The swizzle code a shader applies to a view's texels (dxbc.cpp xe_swizzle: one e_gpu_swizzle byte per component,
 // 1 zero, 2 one, 3-6 r-a; k_identity_swizzle passes them through): the view's swizzle (GPU_SWIZZLE) through the
 // format's own component order.
 uint32_t swizzle_code(const s_format &format, uint32_t swizzle)
@@ -1505,7 +1505,7 @@ bool starts_with(const char *text, const char *prefix)
     return true;
 }
 
-// What a module binds, from its reflection (dxbc.odin: the names say the universal slots).
+// What a module binds, from its reflection (dxbc.cpp: the names say the universal slots).
 bool shader_reflect(s_d3d11 *d, s_shader *shader)
 {
     uint32_t size = 0;

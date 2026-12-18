@@ -59,7 +59,7 @@ jobs:
       - name: Install build dependencies
         shell: bash
         run: |
-          brew install librsvg odin
+          brew install librsvg
           xcrun clang --version
       - name: Build and verify on a case-sensitive volume
         env:

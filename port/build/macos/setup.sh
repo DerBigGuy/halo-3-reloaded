@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# port/build/macos/setup.sh DISC_DIR: one-time asset preparation (needs Odin: brew install odin).
+# port/build/macos/setup.sh DISC_DIR: one-time asset preparation (builds the tools with Xcode's clang).
 #   unpacks default.xex -> default.pe, then translates the Xenos shaders into the ABI 6 (bindless) shader pack, with rectangle lists as tessellation modules (MoltenVK has no geometry shaders).
 #   Set HALO3_DLC to include extracted DLC maps in that shader pack.
 set -euo pipefail
@@ -10,7 +10,7 @@ data="${HALO3_DATA:-$HOME/Library/Application Support/halo3}"
 tools=$repo/build-pc/macos/tools
 mkdir -p "$tools" "$data/shaders"
 for t in xex2pe shaderpack xiso; do
-  [ -x "$tools/$t" ] && [ ! "$repo/port/tools/$t/main.odin" -nt "$tools/$t" ] || odin build "$repo/port/tools/$t" -out:"$tools/$t" -o:speed
+  bash "$repo/port/tools/build-tool.sh" --if-stale "$t" "$tools/$t"
 done
 "$tools/xex2pe" "$disc/default.xex" "$data/default.pe"
 dlc_args=()

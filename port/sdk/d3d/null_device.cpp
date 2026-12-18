@@ -1197,7 +1197,7 @@ uint64_t take_draw_dirty(s_port_device *pd)
 const DWORD k_container_magic = 0x102a1100u;
 
 // The semantics a container declares (a vertex shader's vertex elements and interpolators, a pixel shader's
-// interpolators), as port/tools/shaderpack/microcode.odin microcode_semantics hashes them: FNV-1a 64 over the words'
+// interpolators), as port/tools/shaderpack/microcode.cpp microcode_semantics hashes them: FNV-1a 64 over the words'
 // big-endian bytes, 0 if the record does not fit. The same microcode can declare different ones (Title Update 2's
 // shared vertex shader 8 is vertex shader 1's microcode with Texcoord1 for Color0), and the translation binds by them.
 uint64_t shader_semantics(uint32_t stage, const DWORD *header, bool host)

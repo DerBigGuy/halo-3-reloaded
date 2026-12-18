@@ -460,7 +460,7 @@ struct s_shader_pack_file_header_v3 {
     uint32_t blob_size;
     uint32_t blob_offset;
     uint32_t table_crc32;         /* CRC-32 of bytes [header_size, blob_offset) */
-    uint32_t tess_vs_module;      /* the adaptive tessellation helpers (xenos_spirv helpers.odin): vertex shader */
+    uint32_t tess_vs_module;      /* the adaptive tessellation helpers (xenos_spirv helpers.cpp): vertex shader */
     uint32_t tess_tcs_module;     /* ... and tessellation control shader */
     uint32_t rect_gs_count;
     uint32_t rect_gs_offset;      /* s_shader_pack_file_xenos_rect_gs[rect_gs_count], sorted by locations */
@@ -646,7 +646,7 @@ enum e_shader_pack_rect_stages shader_pack_xenos_rect_stages(s_shader_pack *pack
 
 /* ---- version 4: the same retail Xenos microcode translated to HLSL and compiled to DXIL, for Direct3D 12 ----
  *
- * port/tools/shaderpack --dxil (dxil.odin; port/tools/xenos_spirv hlsl.odin, the D3D12 section of abi.odin). The
+ * port/tools/shaderpack --dxil (dxil.cpp; port/tools/xenos_spirv hlsl.cpp, the D3D12 section of xenos.h). The
  * version 3 layout and tables exactly (the shaders, keys, module grouping, texture uses, vertex elements, literal
  * constants, memexport registers and rectangle-list table are version 3's), with a longer header and DXIL containers
  * (DXBC, validated and hashed by DXC, each embedding the root signature) as modules: s_shader_pack_file_module's
@@ -666,8 +666,8 @@ enum e_shader_pack_rect_stages shader_pack_xenos_rect_stages(s_shader_pack *pack
 struct s_shader_pack_file_header_v4 {
     struct s_shader_pack_file_header_v3 v3; /* version SHADER_PACK_VERSION_XENOS_DXIL, header_size 116 */
     uint32_t module_format;       /* SHADER_PACK_MODULE_FORMAT_DXIL */
-    uint32_t point_gs_module;     /* the point-sprite geometry shader (D3D12 has no point sprites; abi.odin D3D12) */
-    uint32_t root_signature_module; /* the root signature (abi.odin D3D12_ROOT_SIGNATURE), a DXBC container with RTS0 */
+    uint32_t point_gs_module;     /* the point-sprite geometry shader (D3D12 has no point sprites; xenos.h D3D12) */
+    uint32_t root_signature_module; /* the root signature (xenos.h XENOS_D3D12_ROOT_SIGNATURE), a DXBC container with RTS0 */
 };
 
 /* The pack's version (SHADER_PACK_VERSION, _XENOS or _XENOS_DXIL), 0 for NULL. */

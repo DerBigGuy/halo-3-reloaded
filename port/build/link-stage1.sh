@@ -17,10 +17,7 @@ if [[ ${HALO3_OBJECT_LIST_ONLY:-0} != 1 && ! -f "$retail" ]]; then
 fi
 
 for tool in stubgen datagen; do
-  if [ ! -x "$build/tools/$tool" ] || [ "$port/tools/$tool/main.odin" -nt "$build/tools/$tool" ]; then
-    mkdir -p "$build/tools"
-    odin build "$port/tools/$tool" -out:"$build/tools/$tool" -o:speed
-  fi
+  bash "$port/tools/build-tool.sh" --if-stale "$tool" "$build/tools/$tool"
 done
 stubgen=$build/tools/stubgen
 
