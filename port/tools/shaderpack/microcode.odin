@@ -1,10 +1,9 @@
 package main
 
 // The retail Xenos shaders, by microcode: every compiled shader the game can bind, with the Xbox constant table the
-// tag stores beside it, attributed to the pack shader (DX11 SPIR-V) that implements it. The pack keeps a
-// (stage, FNV-1a 64 of the microcode) -> pack shader table with each entry's MaterialParameters gather and sampler
-// map, so the PC D3D device resolves a retail D3DVertexShader / D3DPixelShader (or a CreateVertexShader /
-// CreatePixelShader function) to its SPIR-V without knowing anything about tags.
+// tag stores beside it and what the tags say it implements. The pack builders (xenos.odin, dxil.odin) translate each
+// one and key it by (stage, FNV-1a 64 of the microcode), the key the PC D3D device resolves a retail D3DVertexShader /
+// D3DPixelShader (or a CreateVertexShader / CreatePixelShader function) by.
 //
 // Where the game's shaders come from (tu/graphicslibxbox/render_method_submit.cpp, rasterizer_main.cpp):
 //   - explicit shaders: rasterizer_globals ('rasg') explicit slot -> vtsh + pixl tags;
@@ -35,7 +34,6 @@ import "core:fmt"
 import "core:hash"
 import "core:os"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import xenos "../xenos_spirv"
 
@@ -202,8 +200,7 @@ microcode_read_compiled :: proc(m: ^Map, set: ^Microcode_Set, element: u32, stag
 // +0x10 the offset of the constant table's size word; the D3DXSHADER_CONSTANTTABLE follows that word (Size 0x1c,
 // Creator, Version 0xfffe/0xffff...., Constants, ConstantInfo, Flags, Target; offsets from the table) with 20-byte
 // D3DXSHADER_CONSTANTINFO records (Name, RegisterSet u16, RegisterIndex u16, RegisterCount u16, ..). The physical
-// microcode follows the virtual part. The HLSL reconstruction that implements a function names its microcode hash
-// (//@function vs|ps <fnv64>, make_jobs).
+// microcode follows the virtual part.
 microcode_read_executable :: proc(path: string, set: ^Microcode_Set) -> (found: int, ok: bool) {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
@@ -453,265 +450,6 @@ map_read_microcode :: proc(m: ^Map, set: ^Microcode_Set) -> bool {
 		}
 	}
 	return true
-}
-
-// ---- resolution to pack shaders ----
-
-// template option tuple ("shaders\shader_templates\_0_1_0" -> [0, 1, 0])
-template_options :: proc(name: string) -> []int {
-	i := strings.last_index(name, "\\_")
-	if i < 0 {return nil}
-	parts := strings.split(name[i + 2:], "_", context.temp_allocator)
-	out := make([]int, len(parts), context.temp_allocator)
-	for p, k in parts {
-		v, ok := strconv.parse_int(p)
-		out[k] = ok ? v : -1
-	}
-	return out
-}
-
-Pack_Key :: struct {
-	kind, stage, ep, vt: u8,
-	explicit:            u16,
-	name:                string,
-}
-
-// Gather: one copy from the Xbox register files into a uniform buffer (s_shader_pack_file_gather).
-Gather_Source :: enum u8 {
-	Float      = 0, // float4 register c#: `size` bytes from .x
-	Bool       = 1, // bool register b#: one uint32 0 / 1
-	Int        = 2, // integer register i#: `size` bytes of int32 components (count, start, step, 0)
-	Float_Int  = 3, // float4 register c# read as int32 components (HLSL int / uint members on Xbox c registers)
-	Int_Float  = 4, // integer register i# converted to float components (the DX11 tree declares Xbox int parameters float: PARAM(float, layers_of_4), CATEGORY_PARAM)
-}
-Gather :: struct {
-	dst:    u32,
-	size:   u32,
-	src:    Gather_Source,
-	reg:    u32,
-	buffer: u32, // microcode entries: GATHER_MATERIAL_PARAMETERS or the cbuffer table index of an override
-}
-GATHER_MATERIAL_PARAMETERS :: 0xffff
-
-Sampler_Map :: struct {
-	binding: u32, // index in the pack shader's binding list
-	sampler: u32, // Xbox sampler register
-}
-
-Microcode_Entry :: struct {
-	hash:         u64,
-	source:       string, // the first source tag name (manifest only)
-	size:         int,
-	stage:        Stage,
-	kind:         Microcode_Kind,
-	ep, vt:       int,
-	shader_index: int, // -1: no pack shader
-	gathers:      [dynamic]Gather,
-	samplers:     [dynamic]Sampler_Map,
-	unmatched:    int, // MaterialParameters members / textures with no Xbox constant of their name
-	unmatched_names: [dynamic]string, // their names (manifest only)
-}
-
-Microcode_Stats :: struct {
-	resolved, unresolved:           [Microcode_Kind][Stage]int,
-	vertex_type_mismatch:           int,
-	template_dependent:             int, // shared vertex shaders whose DX11 module differs between templates
-	mp_members, mp_matched:         int,
-	cbuffer_overrides:              int,
-	shaders_with_overrides:         int,
-	textures, textures_matched:     int,
-}
-
-// The binding name without the generator's / HLSL macros' prefixes: what the Xbox constant table calls it.
-binding_base_name :: proc(name: string) -> string {
-	for p in ([]string{"LocalTexture_", "LocalSampler_", "GlobalTexture_", "GlobalSampler_"}) {
-		if strings.has_prefix(name, p) {return name[len(p):]}
-	}
-	return name
-}
-
-microcode_resolve :: proc(set: ^Microcode_Set, sh: ^Map_Shaders, entries: []Pack_Shader, module_of: map[^Job]int, tables: []Cbuffer_Table, table_index: map[string]int, stats: ^Microcode_Stats) -> [dynamic]Microcode_Entry {
-	by_key := make(map[Pack_Key]int)
-	defer delete(by_key)
-	for &e, i in entries {
-		k := Pack_Key{kind = e.kind, stage = e.stage, ep = e.ep, vt = e.vt, explicit = e.kind == 0 ? e.explicit_index : 0xffff, name = e.kind == 0 ? "" : e.name}
-		if !(k in by_key) {by_key[k] = i}
-	}
-	// templates of each render method definition, in name order
-	by_rmdf := make(map[string][dynamic]string)
-	defer delete(by_rmdf)
-	names: [dynamic]string
-	defer delete(names)
-	for k in sh.templates {append(&names, k)}
-	slice.sort(names[:])
-	for n in names {
-		rest := n[len("shaders\\"):]
-		us := strings.index(rest, "_templates\\")
-		if us < 0 {continue}
-		r := strings.concatenate({"shaders\\", rest[:us]})
-		if !(r in by_rmdf) {by_rmdf[r] = {}}
-		append(&by_rmdf[r], n)
-	}
-	find :: proc(by_key: ^map[Pack_Key]int, kind: u8, stage: Stage, ep, vt: int, explicit: int, name: string) -> int {
-		k := Pack_Key{kind = kind, stage = u8(stage), ep = u8(max(ep, 0)), vt = u8(max(vt, 0)), explicit = kind == 0 ? u16(explicit) : 0xffff, name = kind == 0 ? "" : name}
-		if i, ok := by_key[k]; ok {return i}
-		return -1
-	}
-
-	out: [dynamic]Microcode_Entry
-	for &ms in set.shaders {
-		me := Microcode_Entry{hash = ms.hash, size = ms.size, stage = ms.stage, shader_index = -1, ep = -1, vt = -1}
-		chosen: ^Microcode_Source
-		for &src in ms.sources {
-			idx := -1
-			switch src.kind {
-			case .Explicit:
-				// the pack has one shader per explicit slot and stage (its //@generate vertex type)
-				// (a shader outside rasterizer_globals, explicit -1: by its name)
-				// the entry of the microcode's own entry point and vertex type (//@entry, extra vertex types), else
-				// the slot's default entry point
-				best := -1
-				for &e, i in entries {
-					if e.kind == 0 && Stage(e.stage) == ms.stage &&
-					   (src.explicit >= 0 ? int(e.explicit_index) == src.explicit : e.name == src.name) {
-						rank := 0
-						if int(e.ep) == max(src.ep, 0) {rank += 2} else if e.ep != 0 {continue}
-						if ms.stage != .VS || src.vt < 0 || int(e.vt) == src.vt {rank += 1}
-						if rank > best {best, idx = rank, i}
-					}
-				}
-				// a non-default entry point the pack has no module for: a memexport pass (water_ripple's ripple_add),
-				// left to the compute shader below as before
-				if idx >= 0 && src.ep > 0 && int(entries[idx].ep) != src.ep && ms.stage == .VS {
-					for &e in entries {if e.kind == 0 && int(e.explicit_index) == src.explicit && Stage(e.stage) == .CS {idx = -1; break}}
-				}
-				// a memexport update (particle/contrail spawn and update, beam, light volume, water ripple): the
-				// Xbox vertex shader writes memory, DX11 replaces it with the slot's compute shader. The microcode
-				// entry points at that compute shader, so the D3D device runs its draws as dispatches; its gathers
-				// below resolve against the compute shader's cbuffers (the same Xbox vertex constants).
-				if idx < 0 && ms.stage == .VS {
-					for &e, i in entries {
-						if e.kind == 0 && int(e.explicit_index) == src.explicit && Stage(e.stage) == .CS {idx = i; break}
-					}
-				}
-			case .Template:
-				if ms.stage == .PS {
-					idx = find(&by_key, 1, .PS, src.ep, -1, -1, src.name)
-					if idx < 0 { // pixel shaders are compiled for the first vertex type of the render method
-						for &e, i in entries {if e.kind == 1 && Stage(e.stage) == .PS && int(e.ep) == src.ep && e.name == src.name {idx = i; break}}
-					}
-				} else {
-					idx = find(&by_key, 1, .VS, src.ep, src.vt, -1, src.name)
-				}
-			case .Shared:
-				list := by_rmdf[src.name]
-				modules: map[int]bool
-				defer delete(modules)
-				for t in list {
-					if src.category >= 0 {
-						opts := template_options(t)
-						if src.category >= len(opts) || opts[src.category] != src.option {continue}
-					}
-					i := -1
-					if ms.stage == .VS {
-						i = find(&by_key, 1, .VS, src.ep, src.vt, -1, t)
-					} else {
-						for &e, k in entries {if e.kind == 1 && Stage(e.stage) == .PS && int(e.ep) == src.ep && e.name == t {i = k; break}}
-					}
-					if i < 0 {continue}
-					modules[module_of[entries[i].job]] = true
-					if idx < 0 {idx = i}
-				}
-				if len(modules) > 1 && ms.stage == .VS {stats.template_dependent += 1}
-			case .Function:
-				// the reconstruction that names this microcode (//@function), its vertex type from //@generate
-				for &e, i in entries {
-					if e.kind == 2 && Stage(e.stage) == ms.stage && e.job.function_hash == ms.hash {idx = i; break}
-				}
-			}
-			if idx >= 0 {
-				me.shader_index = idx
-				me.kind = src.kind
-				me.ep = src.ep
-				me.vt = src.vt
-				chosen = &src
-				break
-			}
-		}
-		me.source = ms.sources[0].name
-		if chosen != nil && chosen.kind == .Function {me.source = entries[me.shader_index].name}
-		if chosen == nil {
-			me.kind = ms.sources[0].kind
-			me.ep = ms.sources[0].ep
-			me.vt = ms.sources[0].vt
-			stats.unresolved[me.kind][ms.stage] += 1
-			append(&out, me)
-			continue
-		}
-		stats.resolved[me.kind][ms.stage] += 1
-		pe := &entries[me.shader_index]
-		if me.vt >= 0 && int(pe.vt) != me.vt && ms.stage == .VS {stats.vertex_type_mismatch += 1}
-		// MaterialParameters: each member from the Xbox constant of its name
-		r := &pe.job.refl
-		for p in r.params {
-			stats.mp_members += 1
-			found := false
-			for c in chosen.constants {
-				if c.name != p.name {continue}
-				switch c.set {
-				case REGSET_FLOAT4:
-					n := min(u32(c.count), (p.size + 15) / 16)
-					for k in 0 ..< n {append(&me.gathers, Gather{dst = p.offset + 16 * k, size = 16, src = p.kind == 0 ? .Float : .Float_Int, reg = u32(c.reg) + k, buffer = GATHER_MATERIAL_PARAMETERS})}
-					found = true
-				case REGSET_BOOL:
-					n := min(u32(c.count), (p.size + 15) / 16)
-					for k in 0 ..< n {append(&me.gathers, Gather{dst = p.offset + 16 * k, size = 4, src = .Bool, reg = u32(c.reg) + k, buffer = GATHER_MATERIAL_PARAMETERS})}
-					found = true
-				case REGSET_INT4:
-					n := min(u32(c.count), (p.size + 15) / 16)
-					for k in 0 ..< n {append(&me.gathers, Gather{dst = p.offset + 16 * k, size = 16, src = p.kind == 0 ? .Int_Float : .Int, reg = u32(c.reg) + k, buffer = GATHER_MATERIAL_PARAMETERS})}
-					found = true
-				}
-				break
-			}
-			if found {stats.mp_matched += 1} else {me.unmatched += 1; append(&me.unmatched_names, p.name)}
-		}
-		// cbuffer members this shader keeps at other registers than the global table
-		n := microcode_cbuffer_overrides(chosen.constants[:], r, tables, table_index, &me.gathers)
-		stats.cbuffer_overrides += n
-		if n > 0 {stats.shaders_with_overrides += 1}
-		// textures and samplers: the Xbox sampler register of the same name
-		for b, bi in r.bindings {
-			if b.descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b.descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER && b.descriptor_type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {continue}
-			if strings.has_prefix(b.name, "MT__unused_") || strings.has_prefix(b.name, "MS__unused_") {continue}
-			base := binding_base_name(b.name)
-			if b.descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER {stats.textures += 1}
-			found := false
-			// the MCC tree aliases some vertex textures with a stage prefix (water_registers.fx:
-			// #define vs_tex_ripple_buffer_slope_height tex_ripple_buffer_slope_height); the retail table has the 2007 name
-			alias := base
-			if strings.has_prefix(base, "vs_") || strings.has_prefix(base, "ps_") {alias = base[3:]}
-			for want in ([]string{base, alias}) {
-				for c in chosen.constants {
-					if c.set == REGSET_SAMPLER && c.name == want {
-						append(&me.samplers, Sampler_Map{binding = u32(bi), sampler = u32(c.reg)})
-						found = true
-						break
-					}
-				}
-				if found {break}
-			}
-			if b.descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER {
-				if found {stats.textures_matched += 1} else {me.unmatched += 1; append(&me.unmatched_names, base)}
-			}
-		}
-		append(&out, me)
-	}
-	slice.sort_by(out[:], proc(a, b: Microcode_Entry) -> bool {
-		if a.hash != b.hash {return a.hash < b.hash}
-		return a.stage < b.stage
-	})
-	return out
 }
 
 // --survey-microcode: what the maps hold, without compiling anything

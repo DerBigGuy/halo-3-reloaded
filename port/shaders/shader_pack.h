@@ -3,10 +3,11 @@
 
 /*
  * Halo 3 PC shader pack: SPIR-V for the retail explicit shaders (rasterizer_globals 'rasg') and the render-method
- * template permutations ('rmt2'), built offline by port/tools/shaderpack from Bungie's DX11 HLSL path (DXC), with the
- * reflection the Vulkan backend needs to bind them.
+ * template permutations ('rmt2'), built offline from Bungie's DX11 HLSL path (DXC), with the reflection the Vulkan
+ * backend needs to bind them. port/tools/shaderpack no longer builds version 2 (it builds versions 3 and 4, below);
+ * the runtime still reads one.
  *
- * Conventions shared with the builder (port/tools/shaderpack/main.odin):
+ * Conventions of the version 2 builder:
  *   - Register spaces shift as in local/shaders-pc/pgen.sh: b# -> binding #, t# -> 100 + #, s# -> 200 + #,
  *     u# -> 300 + #. MaterialParameters (render-method parameters) is the uniform buffer at b10 (binding 10).
  *   - Descriptor set = stage: vertex shaders use set 0, pixel shaders set 1, compute shaders set 0. A graphics
@@ -19,8 +20,7 @@
  *   microcode table | cbuffer table | gather table | sampler table | string table (NUL-terminated) |
  *   blob (one zlib stream per unique SPIR-V module)
  *
- * Version 2 adds the bridge from the game's Xbox D3D calls to the pack (port/tools/shaderpack/microcode.odin,
- * cbuffer.odin):
+ * Version 2 adds the bridge from the game's Xbox D3D calls to the pack:
  *   - microcode table: (stage, FNV-1a 64 of the retail Xenos microcode) -> pack shader, for every compiled shader the
  *     retail maps can bind (explicit shaders, render-method templates and their shared glvs / glps shaders), with
  *     the shader's MaterialParameters gathers (from the tag's Xbox constant table, by parameter name), its sampler

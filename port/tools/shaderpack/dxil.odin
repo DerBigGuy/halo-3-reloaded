@@ -318,7 +318,7 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 		if !os.exists(d) {_ = os.make_directory_all(d)}
 		if !os.exists(d) {fail("cannot create %s", d)}
 	}
-	cpool := Dxil_Compile_Pool{modules = modules[:], work = work, dxbc = dxbc, dxc_version = dxbc ? "d3dcompiler_47" : cas_tool_version(opts.dxc)}
+	cpool := Dxil_Compile_Pool{modules = modules[:], work = work, dxbc = dxbc, dxc_version = dxbc ? "d3dcompiler_47" : tool_version(opts.dxc)}
 	t1 := time.tick_now()
 	for _ in 0 ..< max(opts.jobs, 1) {append(&threads, thread.create_and_start_with_poly_data(&cpool, dxil_compile_worker))}
 	for th in threads {thread.join(th); thread.destroy(th)}
