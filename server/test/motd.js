@@ -223,7 +223,8 @@ module.exports = async function testMotd({ call, rawStorageBytes, dir, storageDi
         assert.strictEqual(state.current.broadcast.expiresAt, expiresAt);
         const { startupMotd } = await register(startup);
         assert.strictEqual(startupMotd.image, undefined);
-        assert.ok(startupMotd.validForMs > 0 && startupMotd.validForMs <= 300);
+        // the server's clock can read a few ms behind this process's
+        assert.ok(startupMotd.validForMs > 0 && startupMotd.validForMs <= 350, String(startupMotd.validForMs));
         await new Promise((resolve) => setTimeout(resolve, 350));
         assert.strictEqual((await call('GET', '/status'))[1].notice, undefined);
         assert.strictEqual((await register(startup)).startupMotd, undefined);
