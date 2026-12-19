@@ -17,6 +17,7 @@ struct s_team_frame {
     long now, time_left;
     int lost, returning, won;    // recent losses, imminent respawns, observed fights won
     bool trailing, leading, base, delivery, planted, need_home;
+    bool flag_route, last_call; // our missing flag has a public enemy goal
     real_point3d home;
     s_director_item item;       // loose pickup, friendly carrier or friendly plant
     int danger, enemy;          // -1 unless a current team contact
@@ -72,7 +73,24 @@ struct s_team_job {
     real_point3d requested, origin;
 };
 
+// A search survives handoffs and a brief drop. Its progress clock is based
+// on movement towards the area, independent of changing job keys and ETAs.
+struct s_team_search {
+    bool active;
+    long object, started, progress, arrived;
+    int sector, rotations;
+    float closest;
+    real_point3d goal;
+};
+
 struct s_team_plan {
+    s_team_search search;
+    struct s_attack {
+        bool active;
+        long object, progress, change_until;
+        real_point3d goal;
+        float best;
+    } attack;
     s_team_job jobs[16];
     bool active;
     int phase, available, humans, runners, defenders, helpers;
@@ -94,7 +112,7 @@ static bool team_primary(int role)
 static bool team_post(int role)
 {
     return role == _dir_cover || role == _dir_anchor || role == _dir_cutoff ||
-        role == _dir_regroup || role == _dir_help;
+        role == _dir_regroup || role == _dir_help || role == _dir_search;
 }
 
 // Relative strength is a bounded estimate, not an observed win rate. A stale
@@ -208,6 +226,7 @@ static float team_fit(const s_team_player &a, int role)
     case _dir_return: case _dir_defuse: case _dir_recover: return a.objective + 0.45f*a.bold;
     case _dir_intercept: case _dir_screen: return a.bold + 0.35f*a.team;
     case _dir_help: case _dir_support: return a.team + 0.35f*a.objective;
+    case _dir_search: return a.objective + 0.45f*a.flank + 0.35f*a.team;
     case _dir_cutoff: case _dir_flank: return a.flank + 0.25f*a.bold;
     case _dir_cover: case _dir_anchor: return a.patient + 0.65f*a.range;
     default: return 0.55f*a.bold;
@@ -288,7 +307,7 @@ struct s_team_post_option {
 
 static float team_post_cost(int role, const s_team_post_option &a, const s_team_player &player)
 {
-    const bool guard = role == _dir_cover || role == _dir_anchor || role == _dir_cutoff;
+    const bool guard = role == _dir_cover || role == _dir_anchor || role == _dir_cutoff || role == _dir_search;
     const bool wing = role == _dir_flank || role == _dir_advance;
     float score = a.error2;
     if (a.distance2 < 4.0f) score += 48.0f;
@@ -306,6 +325,118 @@ static float team_post_cost(int role, const s_team_post_option &a, const s_team_
     return score;
 }
 
+// A stand and a dated report are navigation goals. Neither is an observation
+// of an opponent. Use the line between stands on arbitrary map orientations.
+static float team_field_fraction(const real_point3d &p, const real_point3d &home,
+    const real_point3d &goal)
+{
+    float x = goal.x-home.x, y = goal.y-home.y;
+    float len2 = x*x+y*y;
+    return len2 < 1.0f ? 0.0f : ((p.x-home.x)*x+(p.y-home.y)*y)/len2;
+}
+
+static void team_search_update(s_team_search &s, const s_team_plan &old,
+    const s_team_frame &f, int runner)
+{
+    const bool loose = f.danger == _team_drop || f.danger == _team_deny;
+    const bool previous = old.search.active && old.search.object == f.threat_object &&
+        f.now >= old.search.started;
+    // Preserve the clock across a dropped flag. Until the next pickup the
+    // actual return/deny site is always more important than a prediction.
+    if (loose && previous) { s = old.search; return; }
+    if (!f.flag_route || (f.danger != _team_missing && f.danger != _team_runner) ||
+        team_field_fraction(f.escape, f.home, f.escape) < 0.5f) return;
+    if (previous && vec_dist_sq(old.search.goal, f.escape) < 4.0f) s = old.search;
+    else {
+        s.active = true;
+        s.object = f.threat_object;
+        s.goal = f.escape;
+        s.started = s.progress = f.now;
+        s.closest = 1e20f;
+    }
+    if (f.danger == _team_runner) {
+        s.progress = f.now;
+        s.arrived = 0;
+        s.closest = 1e20f;
+        return;
+    }
+    bool reached = false;
+    for (int p = 0; p < 16; ++p) {
+        const auto &m = f.view.allies[p];
+        const auto &j = old.jobs[p];
+        if (!m.live || !m.bot || m.riding || p == runner || m.unit != j.unit ||
+            j.object != f.threat_object || j.order.role != _dir_search) continue;
+        const float d = vec_dist(m.pos, s.goal);
+        if (d + 1.0f < s.closest) { s.closest = d; s.progress = f.now; }
+        if (vec_dist_sq(m.pos,j.order.target) <= 12.25f &&
+            fabsf(m.pos.z-j.order.target.z) < 1.8f) reached = true;
+    }
+    if (!reached) s.arrived = 0;
+    else if (!s.arrived) s.arrived = f.now;
+    // Clear a checked sector, or break a failed approach. Changing the
+    // auction winner alone cannot keep a failed search alive indefinitely.
+    if ((s.arrived && f.now-s.arrived >= 90) || f.now-s.progress >= 240) {
+        ++s.rotations;
+        s.sector = s.rotations % 4;
+        s.progress = f.now;
+        s.closest = 1e20f;
+        s.arrived = 0;
+    }
+}
+
+static real_point3d team_search_point(const s_team_frame &f, const s_team_search &s,
+    bool partner)
+{
+    // Approach the stand first, then clear opposite wings and the way out.
+    // Keep the scale proportional on compact layouts.
+    const float scale = clampf(vec_dist(f.home, s.goal)*0.04f, 0.25f, 1.0f);
+    const float lead[] = {1.0f, 2.0f, 3.5f, 7.0f};
+    const float wing[] = {0.0f, 7.0f, -7.0f, 2.5f};
+    float side = wing[s.sector], depth = lead[s.sector];
+    if (partner) {
+        side = side > 0.0f ? -4.8f : 4.8f;
+        depth = 4.0f;
+    }
+    // A recent call on this half of the search is worth checking. Keep the
+    // other player heading for the scoring stand when that call goes stale.
+    if (partner && f.last_call && team_field_fraction(f.site, f.home, s.goal) > 0.52f &&
+        vec_dist_sq(f.site,s.goal) > 36.0f) return f.site;
+    return team_offset(s.goal, f.home, depth*scale, side*scale);
+}
+
+// Look for a teammate already pressing the far side without a second gun.
+// Anticipate a return attempt even before an exchange of fire is reported.
+// The team's own carrier must never count as the forward scout.
+static int team_isolated_push(const s_team_frame &f, const s_team_search &s, const s_team_plan &old, int runner)
+{
+    int winner = -1;
+    float best = 0.0f;
+    for (int p = 0; p < 16; ++p) {
+        const auto &m = f.view.allies[p];
+        if (p == runner || !m.live || m.riding || m.delayed ||
+            (m.bot && !f.player[p].reserved && !f.player[p].fighting)) continue;
+        const float depth = team_field_fraction(m.pos, f.home, s.goal);
+        if (depth < 0.55f) continue;
+        float danger = director_risk(f.view,m.pos,f.now);
+        float allies = team_strength(f.view,f.player,m.pos,p);
+        // Arrival of our own reinforcement is success. Don't recall it for
+        // eliminating the very numerical deficit that brought it here.
+        for (int q = 0; q < 16; ++q) {
+            const auto &old_help = old.jobs[q];
+            const auto &helper = f.view.allies[q];
+            if (old_help.order.role == _dir_search && old_help.subject == p &&
+                helper.live && helper.unit == old_help.unit && old_help.object == f.threat_object)
+                allies -= team_presence(helper.pos,m.pos)*f.player[q].fitness;
+        }
+        if (allies < 0.0f) allies = 0.0f;
+        if (allies >= 0.7f && allies+0.4f >= danger) continue;
+        const float gain = clampf(depth,0.55f,1.0f) + 0.35f*danger - 0.4f*allies +
+            (f.player[p].fighting ? 0.5f : 0.0f);
+        if (gain > best) { best = gain; winner = p; }
+    }
+    return winner;
+}
+
 // Travel returns estimated ticks by the available route. A bounded auction for
 // each distinct job lets both a human action and a bot's earlier job remove
 // demand before the next bot bids. Ties are stable in roster order.
@@ -321,6 +452,7 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
     next.work = f.work;
     const int runner = f.delivery ? f.item.carrier : -1;
     const bool carrying = runner >= 0;
+    team_search_update(next.search, plan, f, runner);
     const bool pickup = f.delivery && !carrying && !f.planted;
     // Retain the formation during a short flag throw. Only the real holder
     // can get a carry job. A changed life or a distant drop ends this window.
@@ -409,7 +541,7 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         float best = 1e30f, eta = 0.0f, chance = 0.0f;
         int best_p = -1;
         for (int p = 0; p < 16; ++p) {
-            if (!free[p] || (only >= 0 && p != only) || (role == _dir_help && p == subject)) continue;
+            if (!free[p] || (only >= 0 && p != only) || ((role == _dir_help || role == _dir_search) && p == subject)) continue;
             const auto &m = v.allies[p];
             const auto &a = f.player[p];
             const auto &old = plan.jobs[p];
@@ -422,7 +554,7 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
             const bool same = team_same(old, role, slot, subject, object, m.unit);
             const bool in_place = team_in_position(role, a, vec_dist_sq(pos, m.pos));
             const bool unavailable = !in_place && a.recovering &&
-                (team_primary(role) || role == _dir_screen || role == _dir_support);
+                (team_primary(role) || role == _dir_screen || role == _dir_support || role == _dir_search);
             const bool stuck = same && !in_place && now - old.progress > (m.delayed ? 75 : 135);
             float odds = team_odds(friendly + (1.0f - team_presence(m.pos, pos))*a.fitness, danger);
             float cost = ticks - team_fit(a, role)*14.0f - odds*35.0f +
@@ -445,6 +577,11 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
                 else if (!urgent && now - old.since < 90) cost += 24.0f;
             }
             if (!here && (stuck || m.delayed)) cost += stuck ? 230.0f : 52.0f;
+            // Keep a mobile reserve for the recovery party. A bot repeatedly
+            // stuck on a different job cannot rescue a distant teammate.
+            if (!here && m.delayed && ticks > 45.0f &&
+                (role == _dir_search || role == _dir_intercept || role == _dir_cover))
+                cost += 180.0f;
             if (!here && next.relief[p].role == role && next.relief[p].object == object) cost += 95.0f;
             if (a.fighting && !here && ticks > 40.0f) cost += 28.0f;
             if (role == _dir_defuse || role == _dir_return) {
@@ -474,7 +611,7 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         j.origin = progress ? m.pos : old.origin;
         j.progress = progress ? now : old.progress;
         j.best = progress ? eta : old.best;
-        if (team_primary(role)) {
+        if (team_primary(role) || role == _dir_search) {
             for (int q = 0; q < 16; ++q) {
                 const auto &prior = plan.jobs[q];
                 if (q != p && team_same(prior, role, slot, subject, object, v.allies[q].unit) &&
@@ -501,10 +638,19 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
     // Preserve the short handoff window unless it costs the only possible save.
     bool regrabbing = !pickup_covered && regrab >= 0 && (left > 1 || !must_save || occupied || !can_finish) &&
         assign(_dir_recover, 0, f.item.pos, -1, f.item.object, regrab) >= 0;
-    if (save_first && handling && !occupied && can_finish) {
+    const bool search = next.search.active && f.danger == _team_missing;
+    const bool duel = next.search.active && (carrying || pass);
+    const bool rescue = duel && f.need_home;
+    const bool lone_guard = carrying && !close_mates && left == 1 &&
+        (danger > 1.2f || (!f.need_home && danger > 0.3f));
+    int lead_search = -1;
+    if (search && !lone_guard && (save_first || rescue || !f.delivery || left > 1)) {
+        lead_search = assign(_dir_search, 0, team_search_point(f,next.search,false), -1, f.threat_object);
+        if (lead_search >= 0) ++next.defenders;
+    } else if (save_first && handling && !occupied && can_finish) {
         int role = red ? _dir_defuse : _dir_return;
         if (assign(role, 0, f.site, -1, f.threat_object) >= 0) ++next.defenders;
-    } else if (save_first && chase) {
+    } else if ((save_first || rescue) && chase && !(duel && lone_guard)) {
         if (assign(_dir_intercept, 0, f.site, f.enemy, f.threat_object) >= 0) ++next.defenders;
     }
 
@@ -526,16 +672,59 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         next.group_retry = now + 360;
     }
     const bool regroup = now < next.group_until;
+    bool change_lane = false;
+    // The pickup can stay in exactly the same place while a succession
+    // of attackers die on the way in. Measure the team's closest approach,
+    // so a handoff or a new estimated travel time cannot reset the clock.
+    if (pickup && !pressured && f.base && !pass && vec_dist_sq(f.home,f.item.pos) > 144.0f) {
+        auto &attack = next.attack;
+        if (plan.attack.active && plan.attack.object == f.item.object &&
+            vec_dist_sq(plan.attack.goal,f.item.pos) <= 9.0f) attack = plan.attack;
+        else {
+            attack.active = true;
+            attack.object = f.item.object;
+            attack.goal = f.item.pos;
+            attack.progress = now;
+            attack.best = 1e30f;
+        }
+        float distance = 1e30f;
+        for (int p = 0; p < 16; ++p) {
+            const auto &m = v.allies[p];
+            if (!m.live || m.riding || f.player[p].reserved) continue;
+            float d = vec_dist(m.pos,attack.goal);
+            if (d < distance) distance = d;
+        }
+        if (distance+1.25f < attack.best || distance < 2.0f) {
+            attack.progress = now;
+            attack.best = distance;
+        }
+        if (!regroup && !nearby && !defend_lead && !pickup_covered && !regrabbing &&
+            left >= 2 && now-attack.progress >= (f.lost >= 2 ? 180 : 300)) {
+            attack.progress = now;
+            attack.best = distance;
+            change_lane = true;
+            attack.change_until = now+150;
+            for (int p = 0; p < 16; ++p) {
+                const auto &j = plan.jobs[p];
+                if (free[p] && j.order.role == _dir_recover && j.unit == v.allies[p].unit &&
+                    now-j.progress > 75) next.relief[p] = {_dir_recover,j.unit,j.object,now+120};
+            }
+        }
+    }
     int collector = regrabbing ? regrab : pickup_covered ? claimant : -1;
     if (pickup && collector < 0 && !regroup)
         collector = assign(_dir_recover, 0, f.item.pos, -1, f.item.object);
     const bool relay = pass && collector == prior;
     const int focus = relay ? prior : runner;
-    // Leave a shield on the friendly carrier even with both flags away.
-    if ((carrying || relay) && (close_mates == 0 || danger > 0.65f)) {
+    // A slow teammate near home may still protect the carrier. Let the
+    // mobile pair bid first when a defender can be kept in reserve.
+    const bool escort = (carrying || relay) && (close_mates == 0 || danger > 0.65f);
+    const bool defer = escort && duel && (chase || search) && left >= 2 && danger < 0.65f;
+    auto send_escort = [&]() {
         const real_point3d near = team_offset(f.item.pos, f.item.goal, 1.7f, -1.9f);
         assign(_dir_support, 0, near, focus, f.item.object);
-    }
+    };
+    if (escort && !defer) send_escort();
 
     // Cover the likeliest entrance next to the interaction, not the interaction
     // itself. Only one player advances a return or defuse timer per tick.
@@ -547,7 +736,41 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         if (risk > strongest) { strongest = risk; front = r.pos; }
     }
     if (strongest < 0.2f && f.confidence > 0.15f) front = f.approach;
-    const bool exit_lane = chase || f.danger == _team_missing;
+    // The second gun meets an isolated forward teammate before the return
+    // timer starts. Otherwise split the last call and the scoring stand.
+    const bool deep = next.search.active && (chase || search);
+    const int scout = left && deep ? team_isolated_push(f,next.search,plan,runner) : -1;
+    const bool reinforce = duel && (f.now-next.search.started >= 360 ||
+        scout >= 0 || f.trailing || site_risk > 1.0f);
+    if (left && deep && (duel || scout >= 0) && (chase || lead_search >= 0)) {
+        real_point3d watch = team_search_point(f,next.search,true);
+        if (chase) {
+            const float run = clampf(vec_dist(f.site,f.escape)*0.40f,0.0f,7.0f);
+            watch = team_offset(f.site,f.escape,run,3.0f);
+        }
+        if (scout >= 0) {
+            const auto &mate = v.allies[scout].pos;
+            const auto &toward = f.player[scout].fighting ? f.player[scout].contact :
+                chase ? f.site : next.search.goal;
+            watch = team_offset(mate,toward,1.2f,next.search.sector == 1 ? -3.0f : 3.0f);
+        }
+        if (assign(_dir_search,1,watch,scout,f.threat_object) >= 0) ++next.defenders;
+        else if (scout >= 0 && assign(_dir_search,1,team_search_point(f,next.search,true),
+                                         -1,f.threat_object) >= 0) ++next.defenders;
+        if (defer) send_escort();
+        // Commit another angle if the first approach failed or an ally is
+        // in trouble, unless the defence needs that player more urgently.
+        if (left && reinforce && danger < 1.25f && (scout >= 0 || site_risk > 0.85f ||
+            next.search.rotations > 0 || f.lost >= 2)) {
+            const float wing = next.search.sector & 1 ? 1.0f : -1.0f;
+            auto cross = team_offset(chase ? f.site : next.search.goal, f.home, 5.0f, wing*6.0f);
+            if (vec_dist_sq(cross,watch) < 12.25f)
+                cross = team_offset(next.search.goal, f.home, 2.0f,-wing*6.0f);
+            if (assign(_dir_search,2,cross,-1,f.threat_object) >= 0) ++next.defenders;
+        }
+    } else if (defer) send_escort();
+    const bool exit_lane = (chase || f.danger == _team_missing) &&
+        !(deep && (duel || search || scout >= 0));
     const bool need_cover = red || exit_lane || f.danger == _team_deny ||
         (handling && (site_risk > 0.25f || occupied || next.available >= 4 || !f.delivery));
     if (left && need_cover) {
@@ -603,6 +826,34 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
     }
     if (caller >= 0)
         assign(_dir_help, 0, crossfire, caller, v.allies[caller].unit, -1, team_help_window(f.player[caller]));
+    else if (left >= 2 && next.attack.active && !regroup && !defend_lead && !pickup_covered) {
+        // A human or explicitly ordered teammate is already making the
+        // approach. Offer cover before waiting for them to take damage.
+        int push = -1;
+        float nearest = 12.0f;
+        for (int p = 0; p < 16; ++p) {
+            const auto &m = v.allies[p];
+            if (!m.live || m.riding || (m.bot && !f.player[p].reserved) || p == collector ||
+                team_field_fraction(m.pos,f.home,f.item.pos) < 0.55f) continue;
+            float d = vec_dist(m.pos,f.item.pos);
+            if (d >= nearest) continue;
+            float extras = team_strength(v,f.player,m.pos,p);
+            for (int q = 0; q < 16; ++q) {
+                const auto &j = plan.jobs[q];
+                if (j.order.role == _dir_help && j.subject == p && j.object == m.unit &&
+                    free[q] && j.unit == v.allies[q].unit)
+                    extras -= team_presence(v.allies[q].pos,m.pos)*f.player[q].fitness;
+            }
+            if (extras >= 0.9f+director_risk(v,m.pos,now)) continue;
+            nearest = d;
+            push = p;
+        }
+        if (push >= 0) {
+            const auto &at = v.allies[push].pos;
+            auto post = team_offset(at,f.item.pos,1.5f,plan.wing > 0.0f ? -3.0f : 3.0f);
+            assign(_dir_help,0,post,push,v.allies[push].unit);
+        }
+    }
 
     // Allocate excess strength to approach lanes. Split simultaneous
     // plants between the disarm and protecting our own countdown.
@@ -614,8 +865,11 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         director_risk(v, team_offset(anchor, aim, 4.0f, -4.0f), now);
     // Keep a formation through small differences in fading reports. The
     // screen faces the threat, the next runner takes the less exposed wing.
-    const bool hold_wing = plan.wing && (fabsf(bias) < 0.25f || now - plan.wing_since < 75);
+    const bool hold_wing = plan.wing && (fabsf(bias) < 0.25f || now - plan.wing_since < 75 ||
+        now < next.attack.change_until);
     next.wing = hold_wing ? plan.wing : (bias > 0.0f ? 1.0f : -1.0f);
+    if (change_lane && plan.wing)
+        next.wing = fabsf(bias) > 0.4f ? (bias > 0.0f ? -1.0f : 1.0f) : -plan.wing;
     next.wing_since = next.wing == plan.wing ? plan.wing_since : now;
     const float side = next.wing;
     const int count = left;
@@ -638,6 +892,11 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
             float lead = clampf(vec_dist(at, anchor)*0.55f, 0.0f, 4.0f);
             auto point = team_offset(at, anchor, lead, side*2.6f);
             assign(_dir_screen, 1, point, collector, f.item.object);
+        } else if (i == 1 && now < next.attack.change_until && collector >= 0) {
+            // Cut across the stalled approach instead of adding another
+            // follower to the pickup. Keep the outlet on a different lane.
+            auto post = team_offset(anchor,aim,6.0f,side*7.0f);
+            assign(_dir_advance,i,post,collector,f.item.object);
         } else if (i == 1 && f.base && !next.defenders && !human_cover && !next.push && !(late && f.trailing)) {
             if (assign(_dir_anchor, 0, team_offset(f.home, anchor, 4.0f, -3.0f), -1, 0) >= 0)
                 ++next.defenders;
@@ -672,7 +931,7 @@ static void team_assign(s_team_plan &plan, const s_team_frame &f, Travel travel)
         const int r = j.order.role;
         if (r == _dir_help) ++next.helpers;
         else if (r == _dir_return || r == _dir_defuse || r == _dir_intercept ||
-                 r == _dir_cutoff || r == _dir_anchor ||
+                 r == _dir_search || r == _dir_cutoff || r == _dir_anchor ||
                  (r == _dir_cover && !(f.planted && j.object == f.item.object))) ++next.defenders;
         else if (r) ++next.runners;
     }

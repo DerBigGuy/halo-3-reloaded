@@ -265,14 +265,18 @@ static bool team_situation(int side, int self, s_team_frame &f, s_team_live &liv
             f.danger = _team_missing;
             // A last call can guide a cut-off. Never read the hidden carrier's position.
             const auto &heard = g_director.radio[side][c].last;
-            if (director_fresh(f.now, heard.tick, 180)) f.site = heard.pos;
+            if (director_fresh(f.now, heard.tick, 180)) {
+                f.site = heard.pos;
+                f.last_call = true;
+            }
         }
         // The other side's scoring stand is public even if its carrier
         // has disappeared. Use only our last report (or home) as the origin.
         if (!bomb) {
             int dest = (int)game_engine_team_index_to_team_designator((e_game_team)g_obj_players[c].team);
-            if (dest >= 0 && dest < 8)
-                obj_nearest_area(ge->assault_goal_areas[dest], f.site, &f.escape);
+            if (dest >= 0 && dest < 8 &&
+                obj_nearest_area(ge->assault_goal_areas[dest], f.site, &f.escape))
+                f.flag_route = home && quarry->id == side;
         }
     }
     team_approach(side, f);
@@ -294,11 +298,14 @@ static real_point3d team_project(int p, const s_team_frame &f, const s_team_plan
     s_team_lanes &lanes)
 {
     const auto &o = plan.jobs[p].order;
+    const bool search = o.role == _dir_search;
     const bool defending = o.role == _dir_cutoff ||
         (o.role == _dir_cover && !(f.planted && plan.jobs[p].object == f.item.object));
     const bool paired = o.role == _dir_screen && plan.jobs[p].subject >= 0 && f.item.carrier < 0;
     const real_point3d &anchor = o.role == _dir_anchor ? f.home :
-        (o.role == _dir_help || paired) ? f.view.allies[plan.jobs[p].subject].pos :
+        (o.role == _dir_help || paired || (search && plan.jobs[p].subject >= 0)) ?
+            f.view.allies[plan.jobs[p].subject].pos :
+        search ? (f.danger == _team_runner ? f.site : plan.search.goal) :
         defending ? (f.danger ? f.site : f.home) : f.delivery ? f.item.pos : f.home;
     const int n = nav_find_nearest(o.target, true);
     if (n < 0) return o.target;
@@ -308,7 +315,7 @@ static real_point3d team_project(int p, const s_team_frame &f, const s_team_plan
     const int side = g_director.sides[p];
     const auto &prior = g_director.order[p];
     const auto &seed = g_nav.nodes[n];
-    const bool close = o.role == _dir_support || o.role == _dir_help || paired;
+    const bool close = o.role == _dir_support || o.role == _dir_help || paired || search;
     float best = 1e30f;
     int winner = -1;
     auto check = [&](int q) {
@@ -317,6 +324,8 @@ static real_point3d team_project(int p, const s_team_frame &f, const s_team_plan
         if (node.kind == 5 || !node.neighbor_count || bot_node_unreachable(&g_brains[p], q, f.now)) return;
         const float error = vec_dist_sq(node.pos, o.target);
         if (error > (close ? 16.0f : 49.0f) || fabsf(node.pos.z - o.target.z) > 2.2f) return;
+        if (search && team_field_fraction(o.target, f.home, plan.search.goal) > 0.6f &&
+            team_field_fraction(node.pos, f.home, plan.search.goal) < 0.5f) return;
         int room = place_of_node(q);
         if (room >= 0 && origin >= 0 && origin < g_places.count &&
             (g_places.walk[origin][room] >= 1e29f || g_pic_noway_until[p][room] > f.now)) return;
@@ -367,6 +376,9 @@ static real_point3d team_project(int p, const s_team_frame &f, const s_team_plan
         }
     }
     if (winner >= 0) return g_nav.nodes[winner].pos;
+    // If a wing falls outside the nav mesh, fall back to the public goal
+    // or the reported position, keeping the party on the right side.
+    if (search) return anchor;
     return director_post(o, anchor);
 }
 

@@ -8045,6 +8045,7 @@ static void nav_check_spawn_floor(long now)
     }
 }
 
+#include "mp_bots_spawn_runtime.inl"
 #include "mp_bots_spatial.inl"
 #include "mp_bots_tactical.inl"
 #include "mp_bots_director.inl"
@@ -8087,6 +8088,7 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     bot_portals_tick(now_tick);
     bot_train_tick(now_tick);
     spatial_tick(now_tick);
+    spawn_audit_tick(now_tick,restarted);
     update_live_action_spots(now_tick);
     update_hazards(now_tick);
     danger_tick(now_tick);
@@ -10337,7 +10339,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             real_point3d spot = my_pos;
             float value = 0.0f;
             // On the way somewhere with a plan: only what is near the way, unless there is nothing left to fire.
-            bool on_plan = (!primary_empty && (brain.plan_kind != 0 ||
+            bool on_plan = (!primary_empty && (brain.plan_kind != 0 || duty == _dir_search ||
                 (game_objective_first() && task.kind != _bot_task_none && task.kind != _bot_task_guard &&
                  task.kind != _bot_task_escort)));
             float reach = on_plan ? 14.0f : 34.0f;
@@ -11107,7 +11109,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         task_dist > task.radius + 1.0f && (!best_enemy_unit || best_enemy_dist > 6.0f)) {
         // Told to hold a place, and drawn away from it (a chase, a gun to pick up): back to it.
         float return_score = task_dist > 8.0f ? 7.6f : 6.4f;
-        if (duty == _dir_help || duty == _dir_cutoff || duty == _dir_cover) return_score += 0.8f;
+        if (duty == _dir_help || duty == _dir_cutoff || duty == _dir_cover || duty == _dir_search) return_score += 0.8f;
         push_cand(_intent_objective, return_score, task.pos, _bot_mode_roam,
             false, false, false, best_enemy_unit != 0, false, task.kind);
     }
@@ -11389,11 +11391,25 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         (brain.launched || now_tick < brain.leap_until_tick) && my_pos.z > brain.leap_takeoff.z + 0.4f &&
         my_pos.z < brain.leap_land.z + (brain.launched ? 1.5f : 0.25f) &&
         vec_dist_2d(my_pos, brain.leap_takeoff) < 4.0f;
-    const bool direct_entry = !riding_lift && !tx_committed && route_active && !in_vehicle && !task_inside &&
+    // Resolve only the missing connector at the beginning of a life. A
+    // verified landing hands the original objective back to normal routing.
+    s_spawn_input spawn_input = {};
+    real_vector3d spawn_velocity = {(my_pos.x-brain.last_pos.x)/dt,(my_pos.y-brain.last_pos.y)/dt,0.0f};
+    bool spawn_exit = spawn_drive_tick(bot_slot,me->unit_index,brain.spawn_tick,now_tick,my_pos,
+        spawn_velocity,tx_phys,on_ground,!in_vehicle && !riding_lift && !tx_committed && !brain.launched,
+        route_active && !task_inside && !running_to_cover &&
+        (vec_dist_sq(my_pos,travel_destination) > 4.0f || fabsf(my_pos.z-travel_destination.z) > 0.85f),
+        spawn_input,nav_target);
+    const bool direct_entry = !spawn_exit && !riding_lift && !tx_committed && route_active && !in_vehicle && !task_inside &&
         intent_kind == _intent_objective && task.kind == _bot_task_stand &&
         vec_dist_sq(nav_target, task.pos) < 0.25f && now_tick >= brain.no_cut_until_tick &&
         travel_enter_area(my_pos, me->unit_index, task, &nav_target);
-    if (direct_entry) {
+    if (direct_entry || spawn_exit) {
+        if (spawn_exit) {
+            brain.route_tick = 0;
+            brain.leap_until_tick = 0;
+            brain.stuck_escape_ticks = 0;
+        }
         brain.route_step_node = brain.route_from_node = -1;
         brain.leap_kind = 0;
         brain.leap_go = false;
@@ -11573,7 +11589,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 prefs.place_weight = clampf(0.45f - 0.45f * temper.bold + (temper.flank > 0.0f ? 1.3f : 0.6f) * temper.flank,
                     0.0f, 1.8f);
                 if (intent_kind == _intent_objective && !running_to_cover && !hurry) {
-                    if (duty == _dir_flank || duty == _dir_cutoff) {
+                    if (duty == _dir_flank || duty == _dir_cutoff || (duty == _dir_search && order.slot != 0)) {
                         prefs.crowd_weight += 0.28f;
                         prefs.place_weight += 0.38f + 0.12f*temper.flank;
                     } else if (duty == _dir_support || duty == _dir_help) {
@@ -12930,7 +12946,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     const bool active_phys_cross = (has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.backing_up || tx_exec.committed)) ||
         (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
          motion_tx_get(bot_slot)->kind <= _motion_tx_gap);
-    if (waiting_screen) {
+    // Dodge a live grenade before committing to an exit. Once airborne,
+    // finish steering to the tested landing rather than changing direction.
+    if (spawn_exit && dodging && on_ground && !g_spawn_audit.lives[bot_slot].drive.airborne) {
+        g_spawn_audit.lives[bot_slot].drive = {};
+        spawn_exit = false;
+    }
+    if (spawn_exit) {
+        move_fwd = spawn_input.x*cosf(brain.yaw) + spawn_input.y*sinf(brain.yaw);
+        move_left = spawn_input.y*cosf(brain.yaw) - spawn_input.x*sinf(brain.yaw);
+        if (spawn_input.jump) do_jump(_bot_jump_ledge,16,true);
+    } else if (waiting_screen) {
         move_fwd = move_left = 0.0f;
     } else if (sidestepping || diverting) {
         float rel = angle_diff(brain.yaw, sidestepping ? response.sidestep_yaw : diversion_yaw);
@@ -13335,7 +13361,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         (!on_ground || (active_move.jump_tick > 0 && active_move.jump_tick == now_tick));
     if (crossing_flight)
         brain.stuck_travel_ticks = 0;
-    bool walking_route = route_active && !crossing_flight && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
+    bool walking_route = route_active && !spawn_exit && !crossing_flight && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
         !dodging && brain.stuck_escape_ticks <= 0 && brain.leap_kind == 0 && now_tick >= brain.leap_until_tick;
     const bool entering = intent_kind == _intent_objective && task.kind == _bot_task_stand && !task_inside;
     bool pacing = motion_loop(brain.motion.foot, now_tick, walking_route &&
@@ -13343,7 +13369,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Independent detection for repeated false success / lack of displacement during active travel,
     // without depending on the ordinary stuck gate and without penalizing intentional holds or combat.
     {
-        const bool nav_travel_expected = route_active && !crossing_flight && !holding && !waiting_screen && !sidestepping &&
+        const bool nav_travel_expected = route_active && !spawn_exit && !crossing_flight && !holding && !waiting_screen && !sidestepping &&
             !dodging && !diverting && !in_vehicle && !on_portal_ride && !riding_lift &&
             !best_enemy_unit && !retreating && brain.mode != _bot_mode_hold &&
             now_tick - brain.last_damage_tick > 20 && brain.stuck_escape_ticks <= 0 &&
@@ -13410,7 +13436,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             }
         }
     }
-    if (trying_to_travel && !crossing_flight && !dodging && !waiting_screen && !on_portal_ride)
+    if (trying_to_travel && !spawn_exit && !crossing_flight && !dodging && !waiting_screen && !on_portal_ride)
         brain.stuck_travel_ticks++;
     if (bot_tele_on() || (g_bt.active && g_bt.authority))
         travel_observe(brain, now_tick, player_absolute_index, my_pos, intent_kind, on_ground, in_vehicle);
@@ -13640,11 +13666,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Obstacle steering while travelling (sees BSP + ALL Forge crates, containers, ramps & scenery!).
     // Suppress obstacle whiskers/crate repulsion while lining up for or executing a surveyed physical crossing,
     // so a climbable ledge or crate face never steers the bot sideways off takeoff.
-    const bool crossing_exec = !in_vehicle && !dodging &&
+    const bool crossing_exec = spawn_exit || (!in_vehicle && !dodging &&
         ((has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.want_jump || tx_exec.committed || tx_exec.backing_up)) ||
          brain.leap_tick == now_tick ||
          (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
-          motion_tx_get(bot_slot)->kind <= _motion_tx_gap));
+          motion_tx_get(bot_slot)->kind <= _motion_tx_gap)));
     bool steering = (!in_vehicle && !dodging && !crossing_exec &&
         (!best_enemy_unit || route_active) &&
         (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f));
@@ -14083,9 +14109,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         move_fwd *= speed;
         move_left *= speed;
     }
-    // Last of all: whatever it is doing, a bot on its feet does not walk off the map. Nothing but a long fall the
-    // way it is about to go, and it stops and thinks again.
-    if (!in_vehicle && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
+    // An audited spawn path has its own end-to-end clearance, velocity
+    // and drop checks. The nearest waypoint can be directly underneath it.
+    if (spawn_exit) {
+        move_fwd = spawn_input.x*cosf(brain.yaw) + spawn_input.y*sinf(brain.yaw);
+        move_left = spawn_input.y*cosf(brain.yaw) - spawn_input.x*sinf(brain.yaw);
+    } else if (!in_vehicle && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
         float going = brain.yaw + atan2f(move_left, move_fwd);
         float lethal = brain.stuck_escape_ticks > 0 ? motion_escape_drop(brain.stuck_streak)
             : (brain.cliff_held_ticks >= 12 && now_tick - brain.cliff_held_tick <= 45) ? 6.6f : 3.6f;
@@ -15086,7 +15115,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Objective Craft intentionally triggers a CTF Flag Juggle or an Oddball Drop-to-Fight!
     if (carried) {
         bool want_drop_carried = false;
-        if (!in_vehicle && g_game.engine == _game_engine_ctf && task.kind == _bot_task_carry) {
+        if (!spawn_exit && !in_vehicle && g_game.engine == _game_engine_ctf && task.kind == _bot_task_carry) {
             bool juggle_jump = false, juggle_drop = false;
             bool enemy_close_j = (best_enemy_unit != 0 && best_enemy_dist < 14.0f);
             bot_ctf_juggle_tick(brain, player_absolute_index, now_tick, me->unit_index, my_pos, task.pos,

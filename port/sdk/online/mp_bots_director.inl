@@ -296,6 +296,13 @@ static void director_log(long now, const s_director_member *members)
                 plan->deadline, plan->work, (int)plan->covered, (int)plan->collecting, (int)plan->push,
                 (int)(plan->group_until > now));
             bot_tele_out(line);
+            const auto &search = plan->search;
+            if (search.active) {
+                csnzprintf(line, sizeof(line), "botsim DQ %d %ld %d %d %ld %ld %ld %ld\n",
+                    side, now-search.started, search.sector, search.rotations, now-search.progress,
+                    (long)(search.goal.x*100.0f), (long)(search.goal.y*100.0f), (long)(search.goal.z*100.0f));
+                bot_tele_out(line);
+            }
         }
         if (plan && o.role) {
             const auto &j = plan->jobs[p];

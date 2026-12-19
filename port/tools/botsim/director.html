@@ -28,12 +28,12 @@ tr:hover{background:#1c3247}aside{overflow-x:auto}#message{color:#77e1cf}small{c
 </main>
 <script>
 'use strict';
-const el=id=>document.getElementById(id), slider=el('time'), roles=['Free','Recover','Carrier','Screen','Support','Flank','Advance','Check','Exit','Help','Watch','Sweep','Return','Disarm','Intercept','Anchor','Cover','Cut off','Regroup'], tasks=['Free','Pickup','Carry','Area','Guard','Escort','Hunt','Board'], sources=['','Sight','Team','Sound','Radar','Public marker'];
+const el=id=>document.getElementById(id), slider=el('time'), roles=['Free','Recover','Carrier','Screen','Support','Flank','Advance','Check','Exit','Help','Watch','Sweep','Return','Disarm','Intercept','Anchor','Cover','Cut off','Regroup','Search'], tasks=['Free','Pickup','Carry','Area','Guard','Escort','Hunt','Board'], sources=['','Sight','Team','Sound','Radar','Public marker'];
 let frames=[], current=null, sides=new Set(), bots=new Set(), universe=0;
 const colors=['#ff7479','#61baff','#ffca64','#76d5a1','#c4a2ff','#f9a9cd','#70d2dc','#f79452'];
 function parse(s){
  if(!s.startsWith('botsim D'))return;
- const k=s.slice(7,9), sizes={DF:3,DP:12,DC:7,DA:6,DT:13,DJ:9};
+ const k=s.slice(7,9), sizes={DF:3,DP:12,DC:7,DA:6,DT:13,DJ:9,DQ:8};
  if(!sizes[k])return;
  const f=s.slice(10).trim().split(/\s+/).map(Number);
  if(f.length!==sizes[k]||!f.every(Number.isSafeInteger))return;
@@ -52,6 +52,9 @@ function parse(s){
  }else if(k==='DT'&&current.plans.length<16){
   const [side,phase,available,humans,runners,defenders,helpers,deadline,work,covered,collecting,push,regroup]=f;
   current.plans.push({side,phase,available,humans,runners,defenders,helpers,deadline,work,covered,collecting,push,regroup});
+ }else if(k==='DQ'){
+  const plan=current.plans.find(q=>q.side===f[0]);
+  if(plan)plan.search={age:f[1],sector:f[2],rotations:f[3],stalled:f[4]};
  }else if(k==='DJ'){
   const person=current.people.find(q=>q.p===f[0]);
   if(person)person.duty={slot:f[1],subject:f[2],age:f[3],eta:f[4],strength:f[5],stall:f[6],relief:f[7],intent:f[8]};
@@ -147,6 +150,7 @@ function render(){
   if(plan.covered)details.push('Interaction covered');
   if(plan.collecting)details.push('Pickup covered');
   if(plan.deadline>=0)details.push((plan.deadline/30).toFixed(1)+' s left', (plan.work/30).toFixed(1)+' s needed');
+  if(plan.search)details.push('Search '+(plan.search.age/30).toFixed(0)+' s, sector '+(plan.search.sector+1)+', '+plan.search.rotations+' changes');
   if(plan.push||plan.regroup)details.push(plan.push?'Push':'Regroup');
   const line=document.createElement('div');line.textContent=details.join(' · ');summary.append(line);
  }

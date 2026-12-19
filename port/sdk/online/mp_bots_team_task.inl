@@ -32,6 +32,11 @@ static bool team_bind(const s_team_job &job, const c_area *defuse,
         task.dest = escape;
         task.has_dest = true;
         break;
+    case _dir_search:
+        // Search a place. No hidden carrier identity or weapon handle is a target.
+        obj_task(&task, _bot_task_guard, 2, pos);
+        task.radius = 2.0f;
+        break;
     case _dir_help: case _dir_anchor: case _dir_cover: case _dir_cutoff: case _dir_regroup:
         obj_task(&task, _bot_task_guard, 1, pos);
         task.radius = role == _dir_anchor ? 6.0f : role == _dir_regroup ? 2.5f : 3.5f;

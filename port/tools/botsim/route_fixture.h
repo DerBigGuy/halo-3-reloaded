@@ -65,6 +65,8 @@ static bool bot_ray_solid(const real_point3d &from, const real_vector3d &delta,l
 #include "places.inc"
 #include "collision_trial.h"
 #include "survey_fixture.h"
+#include "mp_bots_spawn.inl"
+#include "spawn_fixture.h"
 
 static void check_place_propagation() {
     nav_lanes_clear();
@@ -243,7 +245,7 @@ static void check_discovery_to_planner() {
 
 // In-memory discovery on local collision surfaces. No human crossings
 // or saved special moves are supplied to the boundary search.
-static int inspect_scene(const char *floor) {
+static int inspect_scene(const char *floor, bool spawns=false, bool observed=false) {
     if(floor) {
         std::ifstream stream(floor,std::ios::binary|std::ios::ate);
         auto size=stream.tellg();
@@ -261,6 +263,38 @@ static int inspect_scene(const char *floor) {
            &g_phys.soft_fall,&g_phys.safe_fall)!=9) return 18;
     g_phys.slope_tan=sqrtf(1-g_phys.walk_k*g_phys.walk_k)/g_phys.walk_k;
     g_phys.jump_height=g_phys.jump_velocity*g_phys.jump_velocity/(2*g_phys.gravity);
+    if(spawns) {
+        // Read the seed packet on all maps, but only replace a rejected
+        // cache. The floor loss test is the same one used by the host.
+        if (!blind_survey(nav_lost_playable_floor(g_nav.nodes,g_nav.count))) return 21;
+        const s_motion_tx_phys phys = {g_phys.gravity,g_phys.jump_velocity,g_phys.run_speed,
+                                     g_phys.stand_height-g_phys.crouch_height};
+        real_point3d p;
+        while(scanf("%f%f%f",&p.x,&p.y,&p.z)==3) {
+            s_spawn_exit link={};
+            const auto before=p;
+            const bool valid=spawn_start(before,p);
+            const int owner=valid ? spawn_owner(p) : -1;
+            int i=0;
+            if(valid) for(;i<k_spawn_headings;++i)
+                if(spawn_bearing(link,p,spawn_centre(),phys,i)) break;
+            // Authored markers can be in the air or embedded in trim.
+            // Recorded positions already reflect the engine's placement.
+            const auto &feet=observed ? before : p;
+            int normal=link.kind ? spawn_trial(feet,link,phys,14.0f) : 0;
+            int slow=link.kind ? spawn_trial(feet,link,phys,8.0f) : 0;
+            printf("%d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f",normal,slow,valid && vec_dist_2d(p,before)>0.01f ? 2 : (int)valid,owner,link.kind,i,
+                   link.takeoff.x,link.takeoff.y,link.takeoff.z,link.land.x,link.land.y,link.land.z);
+            if (valid && owner<0) {
+                for (float accel : {14.f,8.f}) {
+                    int ticks=spawn_trial(feet,link,phys,accel,true);
+                    printf(" %d %d %d %d %d",ticks,spawn_trace.plans,spawn_trace.launches,spawn_trace.retries,(int)spawn_trace.rejoined);
+                }
+            }
+            puts("");
+        }
+        return feof(stdin) ? 0 : 23;
+    }
     if(!floor && !blind_survey()) return 21;
     nav_discovery_reset();
     // L rows supplied only for an explicit controller comparison, never
@@ -508,7 +542,7 @@ static void check_lanes() {
 
 int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"blind")) return inspect_scene(nullptr);
-    if (argc==2 && !strcmp(argv[1],"lanes")) { check_lanes(); check_discovery_to_planner(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"lanes")) { check_lanes(); check_discovery_to_planner(); check_spawn_exits(); return 0; }
     // The closest floor is only accessible through a special link.
     g_nav.count=2;
     g_nav.nodes[0].neighbor_count=1;
@@ -565,6 +599,8 @@ int main(int argc, char **argv) {
         if (g_nav_lanes.count!=lane_count) return 15;
         g_nav_lanes.complete=true;
     }
+    if (argc==3 && !strcmp(argv[1],"spawn-samples")) return inspect_scene(argv[2],true,true);
+    if (argc==3 && !strcmp(argv[1],"spawns")) return inspect_scene(argv[2],true);
     if (argc==3 && !strcmp(argv[1],"scene")) return inspect_scene(argv[2]);
     if (argc==2 && !strcmp(argv[1],"examples")) {
         int map;

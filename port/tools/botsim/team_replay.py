@@ -44,8 +44,10 @@ class Frame:
     jobs: dict = field(default_factory=dict)
     accepted: dict = field(default_factory=dict)
     targets: dict = field(default_factory=dict)
+    search: dict = field(default_factory=dict)
     round_id: int = -1
     left: int = -1
+    scores: dict = field(default_factory=dict)
 
 
 def matches(path, bomb_defence=None):
@@ -67,10 +69,23 @@ def matches(path, bomb_defence=None):
                 continue
             if engine not in (1, 9):
                 continue
+            if line.startswith(b"botsim M ") and b"ev=end" in line:
+                # The host still ticks the scoreboard after the last action.
+                # Also discard a snapshot taken just before the end marker.
+                end = fields(line)["t"]
+                active = {t:f for t,f in frames.items() if t < end}
+                if active:
+                    yield map_id, engine, active
+                engine, frames, current = 0, {}, None
+                continue
             if line.startswith(b"botsim GS "):
                 r = fields(line)
                 if r["engine"] == engine:
-                    frames.setdefault(r["t"], Frame()).left = r["tl"] * 30 if r["tl"] >= 0 else -1
+                    snapshot = frames.setdefault(r["t"], Frame())
+                    snapshot.left = r["tl"] * 30 if r["tl"] >= 0 else -1
+                    raw_scores = line.partition(b" sc=")[2]
+                    snapshot.scores = {int(side):int(score) for side,score in
+                                       re.findall(rb"(?:^|,)(\d+):(-?\d+):",raw_scores)}
             elif line.startswith(b"botsim IT "):
                 r = fields(line)
                 if r["id"] in (0, 1, 8):
@@ -90,6 +105,10 @@ def matches(path, bomb_defence=None):
                     side, *plan = map(int, line.split()[2:])
                     if len(plan) == 12:
                         current.plans[side] = plan
+                elif current and line.startswith(b"botsim DQ "):
+                    side, *search = map(int, line.split()[2:])
+                    if len(search) == 7:
+                        current.search[side] = search
                 elif current and line.startswith(b"botsim DJ "):
                     p, *job = map(int, line.split()[2:])
                     if len(job) == 8:

@@ -569,6 +569,151 @@ static void points_and_routes() {
     assert(plan.wing != first);
 }
 
+static void rotating_attack() {
+    auto f = make_frame(5);
+    s_team_plan plan = {};
+    decide(plan,f);
+    const float first = plan.wing;
+    for (int i=0; i<49; ++i) { f.now += 6; decide(plan,f); }
+    assert(plan.wing == first && !plan.attack.change_until);
+    f.now += 6;
+    decide(plan,f);
+    assert(plan.wing != first && plan.attack.change_until > f.now);
+    assert(count(plan,_dir_advance) && count(plan,_dir_anchor) && count(plan,_dir_recover)==1);
+    plan = {};
+    for (int i=0; i<60; ++i) {
+        f.now += 6;
+        f.view.allies[4].pos.x += 0.20f;
+        decide(plan,f);
+    }
+    assert(!plan.attack.change_until); // no reshuffle during a steady advance
+    f.view.allies[4].bot = false;
+    f.view.allies[4].pos = {22,2,0};
+    f.now += 6;
+    decide(plan,f);
+    int helper = who(plan,_dir_help);
+    assert(helper >= 0 && plan.jobs[helper].subject == 4 && !f.player[4].fighting);
+    f.view.allies[helper].pos = plan.jobs[helper].order.target;
+    f.now += 6;
+    decide(plan,f);
+    // If the helper is now closest they can take the flag themselves.
+    // In either case they must keep pushing rather than recall to base.
+    assert(who(plan,_dir_help) == helper || who(plan,_dir_recover) == helper);
+    assert(plan.jobs[helper].order.target.x > 18.0f);
+    f.danger = _team_armed;
+    f.remaining = 200;
+    f.now += 6;
+    decide(plan,f);
+    assert(!plan.attack.active && count(plan,_dir_defuse)==1);
+}
+
+static void recovery_party() {
+    auto f = make_frame(5);
+    // The Pit at 8:06. Everyone except the human starts on the home half.
+    f.home = {17,-5,0};
+    f.escape = {-17,-5,0};
+    f.site = f.home;
+    f.danger = _team_missing;
+    f.flag_route = true;
+    f.item.carrier = 3;
+    f.item.pos = f.item.goal = f.home;
+    f.view.allies[0].bot = false;
+    f.view.allies[0].pos = {-17,10,2.4f};
+    for (int p = 1; p < 5; ++p) f.view.allies[p].pos = f.home;
+    f.view.allies[1].pos.x = 7.5f;
+    f.view.allies[4].delayed = true;
+    s_team_plan s = {};
+    decide(s,f);
+    assert(s.search.active && count(s,_dir_search) == 2 && count(s,_dir_support) == 1);
+    assert(!tasks(s,_bot_task_hunt) && !s.jobs[0].order.role);
+    int wing = -1, lead = -1;
+    for (int p = 0; p < 5; ++p) {
+        const auto &job = s.jobs[p];
+        if (job.order.role != _dir_search) continue;
+        if (job.order.slot == 1) wing = p;
+        else lead = p;
+        assert(job.order.target.x < -8.0f);
+        s_bot_task task = {};
+        assert(team_bind(job,nullptr,{},NONE,task) && task.kind == _bot_task_guard &&
+               task.weight == 2 && task.player_abs == -1 && team_post(job.order.role));
+    }
+    assert(lead > 0 && wing > 0 && lead != wing && lead != 4 && wing != 4);
+    assert(s.jobs[wing].subject == 0 && vec_dist(s.jobs[wing].order.target,f.view.allies[0].pos) < 4.0f);
+    f.view.allies[wing].pos = s.jobs[wing].order.target;
+    f.now += 6;
+    decide(s,f);
+    assert(s.jobs[wing].subject == 0);
+    // A fresh report permits exactly one pursuit. A human on the flag
+    // needs cover immediately. They cannot be ordered to stay there.
+    f.now += 6;
+    f.danger = _team_runner;
+    f.enemy = 12;
+    f.site = {-16,9,2};
+    decide(s,f);
+    assert(tasks(s,_bot_task_hunt) == 1 && count(s,_dir_search) == 1);
+    f.now += 6;
+    f.danger = _team_drop;
+    f.enemy = -1;
+    f.site = f.view.allies[0].pos;
+    f.player[0].at_site = true;
+    decide(s,f);
+    assert(s.covered && count(s,_dir_cover) == 1 && !count(s,_dir_return));
+    assert(!count(s,_dir_search) && s.search.started == 300);
+    assert(s.jobs[who(s,_dir_cover)].order.target.x < -8.0f);
+    f.player[0].at_site = false;
+    f.view.allies[0].live = false;
+    f.now += 6;
+    decide(s,f);
+    assert(count(s,_dir_return) == 1 && count(s,_dir_support) == 1);
+    f.now += 6;
+    f.danger = _team_missing;
+    f.site = f.home;
+    decide(s,f);
+    assert(s.search.started == 300 && !tasks(s,_bot_task_hunt));
+    f.danger = _team_quiet;
+    decide(s,f);
+    assert(!s.search.active && !count(s,_dir_search));
+
+    // A static formation never gets credit for changing targets in place.
+    f = make_frame(5);
+    f.danger = _team_missing;
+    f.flag_route = true;
+    f.site = f.home;
+    f.item.carrier = 0;
+    f.item.pos = f.home;
+    for (auto &m : f.view.allies) m.pos = f.home;
+    s = {};
+    decide(s,f);
+    assert(count(s,_dir_search) == 2 && count(s,_dir_support) == 1);
+    auto first = s.jobs[who(s,_dir_search)].order.target;
+    for (int i=0; i<61; ++i) { f.now += 6; decide(s,f); }
+    assert(s.search.rotations == 1 && s.search.sector == 1);
+    assert(count(s,_dir_search) == 3 && count(s,_dir_support) == 1);
+    for (int p=0; p<5; ++p) if (s.jobs[p].order.role == _dir_search) {
+        assert(s.jobs[p].order.target.x > 0.0f);
+        if (!s.jobs[p].order.slot) assert(vec_dist(first,s.jobs[p].order.target) > 5.0f);
+        f.view.allies[p].pos = s.jobs[p].order.target;
+    }
+    for (int i=0; i<17; ++i) { f.now += 6; decide(s,f); }
+    assert(s.search.rotations == 2);
+    ++f.threat_object;
+    decide(s,f);
+    assert(s.search.rotations == 0 && s.search.started == f.now);
+    f.flag_route = false; // no known enemy stand, including Assault
+    decide(s,f);
+    assert(!s.search.active && !count(s,_dir_search));
+    f.flag_route = true;
+    f.view.allies[1].riding = true;
+    f.player[2].reserved = true;
+    f.view.allies[3].live = false;
+    decide(s,f);
+    assert(count(s,_dir_search) == 1 && s.jobs[4].order.role == _dir_search);
+    f.view.reports[9] = {f.item.pos,f.now,2};
+    f.view.reports[10] = {f.item.pos,f.now,2};
+    decide(s,f);
+    assert(count(s,_dir_support) == 1 && !count(s,_dir_search));
+}
+
 static void roster_matrix() {
     for (int n = 1; n <= 16; ++n) for (int phase = _team_quiet; phase <= _team_armed; ++phase)
     for (int item = 0; item < 4; ++item) for (int reserve = 0; reserve <= 1; ++reserve) {
@@ -608,7 +753,7 @@ static void roster_matrix() {
 
 // Whitespace-delimited input from botsim/team_replay.py. A replay sends
 // one team's information, never the other side's live coordinates.
-static int replay() {
+static int replay(bool goals) {
     s_team_plan plan[2] = {};
     long last[2] = {};
     int side, reset, phase, pickup, runner, enemy, allies, reports;
@@ -626,6 +771,7 @@ static int replay() {
         f.danger = phase;
         f.enemy = enemy;
         f.delivery = pickup != 0;
+        f.flag_route = f.delivery && (phase == _team_missing || phase == _team_runner);
         f.item.carrier = runner;
         auto xyz = [](real_point3d &at) {
             if (!(std::cin >> at.x >> at.y >> at.z)) return false;
@@ -660,13 +806,19 @@ static int replay() {
         auto &s = plan[side];
         decide(s, f);
         for (const auto &j : s.jobs) std::cout << j.order.role << ' ' << task_for(j) << ' ';
+        if (goals) for (const auto &j : s.jobs) {
+            const auto &t = j.order.target;
+            std::cout << std::lround(t.x*100.0f) << ' ' << std::lround(t.y*100.0f) << ' '
+                      << std::lround(t.z*100.0f) << ' ';
+        }
         std::cout << '\n';
     }
     return std::cin.eof() ? 0 : 2;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && std::strcmp(argv[1],"--replay") == 0) return replay();
+    if (argc == 2 && std::strcmp(argv[1],"--replay") == 0) return replay(false);
+    if (argc == 2 && std::strcmp(argv[1],"--goals") == 0) return replay(true);
     if (argc != 1) return 2;
     flags_and_handoffs();
     clocks();
@@ -675,6 +827,8 @@ int main(int argc, char **argv) {
     pairs_and_throws();
     awareness();
     points_and_routes();
+    rotating_attack();
+    recovery_party();
     roster_matrix();
     std::puts("Bot team assignment, role rotation and task binding checks passed");
 }
