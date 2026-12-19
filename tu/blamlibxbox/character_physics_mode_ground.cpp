@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/character_physics_mode_ground.obj: from the records 0xe7118 0xe7498 0xe7a38 0x10baa8 0x10c518 0x10d248 0x10d6e0 0x2b1998 0x2b19f8 0x2b1b38
 // @compiler xdk6130
 #include "memory/data.h"
@@ -247,6 +250,10 @@ void c_character_physics_mode_ground_datum::update_internal(
     bool limit_upward = (input->flags & (1 << 11)) != 0;
     bool input_gravity = (input->flags & (1 << 4)) != 0;
     bool apply_gravity = input_gravity;
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_SURFACE, input->havok_component_index & 0xffff, pd_scaled(input->ground_friction, 1000),
+             apply_friction, (snap_to_ground ? 1 : 0) | (airborne ? 2 : 0) | (input_gravity ? 4 : 0));
+#endif
     // written but never read, as in the March source; c2 numbers these symbols
     float ground_i = 0.0f;
     float ground_j = 0.0f;
@@ -720,6 +727,12 @@ bool c_character_physics_mode_ground_datum::update_ground_velocity(
                         &input->current_position);
                     matrix4x3_inverse(&relative_transform, &relative_transform);
                     *rotation = relative_transform.rotation;
+#if !defined(_XBOX) || defined(__clang__)
+                    PD_EVENT(PD_SUPPORT, (input->havok_component_index & 0xffff) |
+                             ((unsigned)(object_index & 0xffff) << 16),
+                             pd_scaled(linear_velocity->i, 100), pd_scaled(linear_velocity->j, 100),
+                             pd_scaled(linear_velocity->k, 100));
+#endif
                     result = true;
                 }
             }
@@ -1174,6 +1187,10 @@ void c_character_physics_mode_ground_datum::move(s_character_physics_move_output
                     &m_landing_velocity, &output->material))
             {
                 set_contact(input->havok_component_index, &fastest_contact_point_reference, &ground_plane);
+#if !defined(_XBOX) || defined(__clang__)
+                PD_EVENT(PD_CONTACT, input->havok_component_index & 0xffff, pd_scaled(ground_plane.i, 1000),
+                         pd_scaled(ground_plane.j, 1000), pd_scaled(ground_plane.k, 1000));
+#endif
                 if (havok_contact_point_reference_valid(&best_contact_point_reference))
                 {
                     output->set_flag(1, true);

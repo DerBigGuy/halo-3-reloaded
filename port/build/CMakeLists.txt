@@ -271,6 +271,11 @@ target_compile_options(halo3_sdk PRIVATE ${halo3_flags} "SHELL:-include ${HALO3_
 target_include_directories(halo3_sdk PRIVATE ${halo3_includes})
 target_include_directories(halo3_sdk SYSTEM PRIVATE ${halo3_system_includes})
 
+# Standalone fixtures can omit the runtime. Production builds link the real diagnostic sink.
+foreach(target halo3_game halo3_runtime halo3_sdk halo3_data halo3_gpu)
+  target_compile_definitions(${target} PRIVATE PORT_GAME_DIAGNOSTICS=1)
+endforeach()
+
 # Stage-1 link: a trial link lists what is undefined, port/tools/stubgen defines it, the final link makes the binary
 # (port/build/link-stage1.sh). Rerun after every change to tu/ or port/sdk.
 add_custom_target(halo3 ALL

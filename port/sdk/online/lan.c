@@ -19,6 +19,7 @@
 //   16 sender XNADDR: u32 ina, u32 inaOnline, u16 wPortOnline, u8 abEnet[6], u8 abOnline[20]
 //   52 u8 XNKID[8] (zero for broadcasts)   60 payload
 #include "lan.h"
+#include "../runtime/diagnostics.h"
 #include "lan_host.h"
 #include "live.h"
 #include "../kernel/storage.h"
@@ -932,6 +933,7 @@ static void relay_register(u64 now)
         relay->missed_acks++;
     if (relay->missed_acks >= 3)
         relay->ready = 0;
+    PD_EVENT(PD_RELAY, 0, relay->ready, relay->awaiting_ack, relay->missed_acks);
     // An ACK restores the normal refresh period. Until it arrives, retry sooner.
     relay->next_register_us = now + RELAY_REGISTER_RETRY_US;
 }
@@ -982,6 +984,7 @@ static int frame_send_peer(u8 kind, u16 source_port, u16 destination_port, const
             relay_punch_request(e, now);
             if (now >= e->fallback_us) {
                 int result = relay_data_send(wire, size, mac);
+                PD_EVENT(PD_LINK_STATE, 2, result, size, 0);
                 if (result != LAN_HOST_UNREACHABLE)
                     return result;
                 // The relay leg has no route. Give the direct candidate one send.
@@ -991,12 +994,15 @@ static int frame_send_peer(u8 kind, u16 source_port, u16 destination_port, const
     }
     int result = unicast_ipv4(to.address) ? lan_host_send(g_lan.host, inner, size, to.address, to.port)
                                          : LAN_HOST_UNREACHABLE;
+    PD_EVENT(PD_LINK_STATE, local ? 0 : 1, result, size, can_relay);
     if (result == LAN_HOST_UNREACHABLE && can_relay) {
         e = endpoint_get(mac, now);
         e->direct_seen_us = 0;
         e->fallback_us = now;
         relay_punch_request(e, now);
-        return relay_data_send(wire, size, mac);
+        result = relay_data_send(wire, size, mac);
+        PD_EVENT(PD_LINK_STATE, 3, result, size, 1);
+        return result;
     }
     return result;
 }
@@ -1748,6 +1754,7 @@ static void receive_datagram(const u8 *wire, u32 size, u32 address, u16 port, u6
                 relay->rtt_min_ms = rtt_ms;
             relay->rtt_avg_ms = relay->rtt_avg_ms == 0 ? rtt_ms : (relay->rtt_avg_ms * 3u + rtt_ms + 2u) / 4u;
         }
+        PD_EVENT(PD_RELAY, 1, relay->ready, relay->awaiting_ack, relay->missed_acks);
         relay->ready = 1;
         relay->awaiting_ack = 0;
         relay->missed_acks = 0;

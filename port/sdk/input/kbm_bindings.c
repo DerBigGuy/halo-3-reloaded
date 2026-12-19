@@ -1,5 +1,6 @@
 // port/sdk/input (both hosts): the keyboard and mouse bindings' table and the rules for changing them (kbm_bindings.h).
 #include "kbm_bindings.h"
+#include "../runtime/diagnostics.h"
 #include "port_input.h"
 
 // ---- names ----
@@ -397,5 +398,6 @@ int port_kbm_assign(port_kbm_bindings *bindings, int action, int slot, int code,
     }
     codes[slot] = (unsigned char)code;
     result->changed = 1;
+    PD_EVENT(PD_BIND, action, slot, result->other, code == PORT_KBM_NONE);
     return 1;
 }

@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/game.obj: from the records 0x807a0 0x8b4f8 0x8bfe0 0x905c8 0x98818 0xa3918 0xa39f0 0xa7860 0xa7940 0xaaca8 0xc1510 0xd5b10 0x1194d8 0x119b98 0x1b7088 0x1b7098 0x1b7160 0x1b7258 0x1b7318 0x1b7440 0x1b7538 0x1b76a8 0x1b77c8 0x1b7828 0x1b7880 0x1b7e40 0x1b8100 0x1b84f8 0x1b8578 0x1b8600 0x1b8708 0x1b8750 0x1b8a00 0x1b8b08 0x1b8c30 0x1b8ca0 0x1b8cf8 0x1b8d38 0x1b9010 0x1b9100 0x1b9180 0x1b9248 0x1b9358 0x1b9548 0x1b98b8 0x1b99d8 0x1b9b38 0x1b9be8 0x1b9c70 0x1b9d88 0x1b9e28 0x1b9e40 0x1e1b58 0x1e2300 0x31d7f8
 // @address 0x8c3f24 ?g_active_structure_bsp_mask@@3KA
 // @address 0x120205c g_director_camera_scripted
@@ -891,6 +894,14 @@ extern "C" void game_dispose_from_old_structure_bsp(const game_options *options)
 // @address 0x1c70b0 ?game_initialize_for_new_map@@YAXPBUgame_options@@@Z
 void game_initialize_for_new_map(const game_options *options)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    PD_ADD(PM_MAP_LOADS, 1);
+    if (port_diag_enabled()) port_diag_game(options->game_instance, options->map_id, options->simulation_type);
+    if (options->game_mode == 1)
+        PD_EVENT(PD_MISSION, options->map_id, options->campaign_insertion_point,
+                 options->campaign_difficulty, options->initial_zone_set_index);
+    PD_EVENT(PD_MAP, options->map_id, options->game_mode, options->simulation_type, options->game_tick_rate);
+#endif
     game_globals_storage *globals = game_globals;
     memset(globals->cluster_pvs, 0, sizeof(globals->cluster_pvs));
     memset(globals->cluster_pvs_local, 0, sizeof(globals->cluster_pvs_local));
@@ -1450,6 +1461,9 @@ void game_mark_map_completed_at_difficulty(short campaign_difficulty)
     if (globals->options.game_mode != 1)
         return;
 
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_PROGRESS, 1, globals->options.map_id, campaign_difficulty, 0);
+#endif
     if (game_is_cooperative())
         return;
 

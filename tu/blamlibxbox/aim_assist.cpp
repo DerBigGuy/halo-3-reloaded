@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/aim_assist.obj: from the records 0x99800 0x99f30 0x9b368 0x9c570 0x9d338 0xa2c28 0x278c28 0x279120 0x279258 0x279418 0x279580 0x279760 0x2798d0 0x279a20 0x279c68 0x27a098 0x27a2e8 0x27a490 0x27a5e0 0x27a740 0x27a9f8 0x27ac38 0x27ad98
 // @flags /TP /O2 /Oc
 #include "game/player_control_globals.h"
@@ -1295,6 +1298,10 @@ extern "C" void aim_assist_compute_control(long input_user_index, c_flags<e_aim_
                 (e_game_team)ignore_object_index, player->configuration.host.team_index, &target))
         {
             out_aim_assist_targeting->primary_autoaim_level = target.primary_score;
+#if !defined(_XBOX) || defined(__clang__)
+            PD_EVENT(PD_ASSIST, input_user_index, pd_scaled(target.primary_score, 1000),
+                     pd_scaled(target.secondary_score, 1000), pd_scaled(target.tertiary_score, 1000));
+#endif
             out_aim_assist_targeting->secondary_autoaim_level = target.secondary_score;
             out_aim_assist_control->scale = (parameters.weapon_flags & 2) != 0 ? aim_assist_one : target.tertiary_score;
             real_vector3d unit_velocity;

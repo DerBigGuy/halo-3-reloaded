@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/simulation_game_internal.obj: from the records 0x40de30 0x40e340 0x40e770 0x40e9a0 0x40ea10 0x40eb58 0x40ebd8 0x40ec70 0x40ed08 0x40f0e0
 // @flags /TP /O2 /Oc
 #include "units/biped_types.h"
@@ -430,6 +433,14 @@ void simulation_apply_position_update(long object_index, long context, long resu
     const real_vector3d *forward, const real_vector3d *up, const real_vector3d *linear_velocity, const real_vector3d *angular_velocity)
 {
 #if !defined(_XBOX) || defined(__clang__)
+    if (port_diag_enabled() && position &&
+        simulation_game_internal_object_datum(object_index)->object.parent_object_index == -1) {
+        const auto &origin = simulation_game_internal_object_datum(object_index)->object.position;
+        const float x = origin.x - position->x, y = origin.y - position->y, z = origin.z - position->z;
+        const bool warp = result == _simulation_game_position_update_result_warp ||
+                          result == _simulation_game_position_update_result_warp_position;
+        PD_EVENT(PD_POSITION, object_index & 0xffff, context, pd_scaled(sqrtf(x*x + y*y + z*z), 1000), warp);
+    }
     simulation_netstats_position_update(object_index, context, result, position,
         simulation_game_internal_object_datum(object_index)->object.parent_object_index != -1);
 #endif

@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // objectslibxbox/motor_tasks_common.obj: from the records 0x395420 0x3954f8 0x395508 0x395740 0x3958b0 0x3959d8 0x395a00 0x395c60 0x395d50 0x396160 0x396188 0x396320 0x3963a8 0x3963d0 0x396430 0x3964b8 0x396718 0x396790 0x396930 0x396a78 0x396bb8 0x396c40 0x396f60 0x397118 0x397370 0x3973c8 0x397518 0x397598 0x3975a8
 // @compiler xdk6130
 // @flags /TP /O2 /Oc
@@ -234,6 +237,9 @@ e_motor_result unit_enter_submit(long object_index, const c_motor_request *reque
             state->set_program(object_index, _motor_program_biped_vehicle);
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_VEHICLE, 1, object_index & 0xffff, seat_index, result);
+#endif
     return result;
 }
 
@@ -309,6 +315,9 @@ e_motor_result unit_exit_submit(long object_index, const c_motor_request *reques
             result = _motor_result_success;
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_VEHICLE, 2, object_index & 0xffff, request->m_exit.immediate, result);
+#endif
     return result;
 }
 

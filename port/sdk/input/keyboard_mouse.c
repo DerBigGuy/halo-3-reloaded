@@ -2,6 +2,7 @@
 // game poll drains window input before reading it. The window lock keeps dispatch, focus resets and sampling ordered
 // when the render thread also pumps events.
 #include "port_input.h"
+#include "../runtime/diagnostics.h"
 #include "../include/port_start_menu_settings.h"
 #include "../runtime/port_config.h"
 #include "../xam/guide.h"
@@ -518,6 +519,7 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, int stick_looking, floa
     // nudge, a touchpad, a tool that turns the stick into mouse motion) is dropped, so the stick's turn and its
     // aim assist stand.
     if (stick_looking) {
+        if (dx || dy) PD_EVENT(PD_REJECT, 1, 0, 0, 0);
         g_raw_burst_x = g_raw_burst_y = 0.0;
         return 0;
     }
@@ -536,6 +538,7 @@ PORT_MS_ABI int port_input_mouse_look(unsigned int user, int stick_looking, floa
     const float radians_per_count = mouse_look_scale(dx, dy, dt_ms) * 0.022f * 0.017453292f;
     *right_radians = (float)(dx * radians_per_count);
     *up_radians = (float)(-dy * radians_per_count); // screen y grows downwards
+    PD_EVENT(PD_MOUSE, 1, dt_ms, pd_scaled((float)(adx + ady), 1.0f), pd_scaled(radians_per_count, 1000000.0f));
     if (__atomic_load_n(&g_setting_invert, __ATOMIC_RELAXED))
         *up_radians = -*up_radians;
     return 1;

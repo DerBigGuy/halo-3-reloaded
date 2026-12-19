@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/game_save.obj: from the records 0x1195b0 0x243300 0x243348 0x243388 0x2436a8 0x243748 0x243760
 // @flags /TP /O2 /Oc
 // @address 0x1201f18 g_game_save_globals
@@ -248,6 +251,14 @@ void game_save_update(void)
         }
     }
 
+#if !defined(_XBOX) || defined(__clang__)
+    if (save || cancel) {
+        if (save) PD_ADD(PM_CHECKPOINTS, 1);
+        if (cancel) PD_ADD(PM_CANCELLED_SAVES, 1);
+        PD_EVENT(PD_CHECKPOINT, save ? 1 : 2, g_game_save_globals->state,
+                 game_time_get() - g_game_save_globals->start_time, cinematic_skip);
+    }
+#endif
     if (save)
     {
         g_game_save_globals->state = 0;

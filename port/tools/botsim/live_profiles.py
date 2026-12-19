@@ -11,12 +11,12 @@ from sweep import MODES
 PAD=8+8*TRAIN_LINKS+4*MAX_WAYPOINTS
 
 
-def unpack(folder):
+def unpack(folder, wanted=None):
     folder.mkdir(parents=True,exist_ok=True)
     with (SDK/"mp_bots_shipped.inl").open() as src:
         for line in src:
             m=re.match(r"static const unsigned int k_bot_shipped_map(\d+)_([a-f0-9]+)\[(\d+)\]",line)
-            if not m:
+            if not m or (wanted is not None and int(m[1]) not in wanted):
                 continue
             data=bytearray()
             for row in src:

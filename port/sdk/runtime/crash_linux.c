@@ -7,6 +7,7 @@
 //             with 8.
 #define _GNU_SOURCE
 #include "port_runtime.h"
+#include "diagnostics.h"
 
 #include <link.h>
 #include <pthread.h>
@@ -74,6 +75,7 @@ static void port_write_stack(const unsigned long *stack)
     for (size_t i = 0; i < count && found < 16; ++i) {
         if (words[i] < port_code_begin || words[i] >= port_code_end)
             continue;
+        port_diag_stack((unsigned)(words[i] - port_image_base));
         port_write_error(found++ ? " " : "port: possible game callers: ");
         port_write_hex(words[i]);
     }
@@ -91,6 +93,8 @@ static void port_write_frames(unsigned long eip, unsigned long ebp)
          port_read_words((const unsigned long *)ebp, frame, 2) == 2; ++depth) {
         port_write_error(" ");
         port_write_hex(frame[1]);
+        if (frame[1] >= port_code_begin && frame[1] < port_code_end)
+            port_diag_stack((unsigned)(frame[1] - port_image_base));
         if (frame[0] <= ebp)
             break;
         ebp = frame[0];
@@ -113,6 +117,11 @@ static void port_crash_handler(int signal_number, siginfo_t *info, void *context
     if (signal_number == SIGSEGV && port_poisoned_access(info->si_addr))
         return; // the datum is accessible now: the access runs again
     const ucontext_t *uc = (const ucontext_t *)context;
+#if defined(PORT_GAME_DIAGNOSTICS)
+    const unsigned long pc = (unsigned long)uc->uc_mcontext.gregs[PORT_REG_IP];
+    port_diag_fault(PD_STATE_FAULT, (unsigned)signal_number,
+        pc >= port_code_begin && pc < port_code_end ? (unsigned)(pc - port_image_base) : 0, 0);
+#endif
     port_write_error("port: signal ");
     port_write_error(signal_number == SIGSEGV ? "SIGSEGV" : signal_number == SIGBUS ? "SIGBUS"
                      : signal_number == SIGILL ? "SIGILL" : "SIGFPE");
@@ -144,6 +153,7 @@ static void *port_watchdog(void *parameter)
 {
     (void)parameter;
     sleep(port_watchdog_seconds);
+    port_diag_fault(PD_STATE_WATCHDOG, 8, 0, 0);
     port_write_error("port: watchdog: main thread samples\n");
     for (int sample = 0; sample < 5; sample++) {
         pthread_kill(port_main_thread, SIGPROF);

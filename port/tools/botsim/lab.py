@@ -86,6 +86,12 @@ def compile_lab(tmp, cc, optimize=False):
     (tmp/"places.inc").write_text(rooms,encoding="utf8")
     (tmp/"probe.inc").write_text(section(runtime,"static bool nav_lane_probe(")+
                                  section(runtime,"static bool nav_lane_ready("),encoding="utf8")
+    # The spawn trial runs the host's per-life checks as well as the
+    # steering. Replace only the local event sink and the world bindings.
+    spawn=(SDK/"mp_bots_spawn_runtime.inl").read_text(encoding="utf8")
+    (tmp/"spawn_drive.inc").write_text(
+        section(spawn,"struct s_spawn_life {","static s_spawn_audit g_spawn_audit;")+
+        section(spawn,"static bool spawn_drive_tick("),encoding="utf8")
     # For blind collision tests reuse the actual floor survey, waypoint
     # ownership and special-link rules. Only the engine bindings are stubbed.
     survey=(SDK/"mp_bots_survey.inl").read_text(encoding="utf8")
@@ -98,7 +104,7 @@ def compile_lab(tmp, cc, optimize=False):
     scan+=part("static int sv_scan_col(","static void sv_begin(")
     scan+=part("static bool sv_start_spreading(","static bool sv_step(")
     scan+=survey[survey.index("static int sv_walk_to("):]
-    (tmp/"survey.inc").write_text(section(src,"static bool nav_play_anchor(")+section(src,"template<class Visitor> static void nav_topology_exits(")+section(src,"static int nav_prune_topology(")+scan,encoding="utf8")
+    (tmp/"survey.inc").write_text(section(src,"static bool nav_play_anchor(")+section(src,"static bool nav_lost_playable_floor(")+section(src,"template<class Visitor> static void nav_topology_exits(")+section(src,"static int nav_prune_topology(")+scan,encoding="utf8")
     exe = tmp / "routes.exe"
     subprocess.run([cc, "-std=c++17", "-O1" if optimize else "-O0", "-I", tmp, "-I", SDK, "-x", "c++", HERE / "route_fixture.h",
                     "-o", exe], check=True)
@@ -545,14 +551,17 @@ def flight_checks(exe):
 
 def checks(tmp, cc):
     subprocess.run([sys.executable,"-B","-m","unittest","discover","-s",HERE,"-p","test_*.py"],check=True)
-    for case in ("bot_crossing","bot_director","bot_journey","bot_recorder","bot_reliability","bot_connectivity","bot_discovery"):
+    for case in ("bot_crossing","bot_director","bot_team","bot_journey","bot_recorder","bot_reliability","bot_connectivity","bot_discovery"):
         exe = tmp / (case+".exe")
         subprocess.run([cc,"-std=c++17","-O0",HERE.parent/"tests"/(case+".cpp"),"-o",exe],check=True)
         if case=="bot_recorder":
             from test_recorder import verify_fixture
-            path=tmp/"fixture.frames"
-            subprocess.run([exe,path],check=True)
-            verify_fixture(path)
+            # The recorder intentionally refuses to overwrite earlier frames.
+            # A reused build directory must still start a fresh test capture.
+            with tempfile.TemporaryDirectory(dir=tmp,prefix="capture-") as capture:
+                path=Path(capture)/"fixture.frames"
+                subprocess.run([exe,path],check=True)
+                verify_fixture(path)
         else:
             subprocess.run([exe],check=True)
 

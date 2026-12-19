@@ -26,7 +26,7 @@ jobs:
         run: |
           python -B -m unittest discover -s port/tools/botsim -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'bot_research', 'bot_director', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
+          foreach ($test in 'bot_research', 'bot_director', 'bot_team', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Wno-unused-function "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($test -eq 'bot_recorder') { & ".\$test.exe" "$env:RUNNER_TEMP/bot.frames" }
@@ -47,6 +47,15 @@ jobs:
           .\hit_registration.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B port/tools/tests/hit_registration_trace.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/hit_evidence.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/telemetry_collect.py
+      - name: Check diagnostic capture, replay, authenticated uploads and archive receipts
+        run: |
+          python -B port/tools/tests/bot_reconstruction.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B port/tools/tests/game_diagnostics.py --server
       - name: Verify telemetry defaults and saved opt-outs
         run: |
           clang -O1 port/tools/tests/display_settings.c port/sdk/runtime/start_menu_settings.c port/sdk/input/kbm_bindings.c -o display_settings.exe
@@ -77,6 +86,8 @@ jobs:
           clang -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude \
             port/tools/tests/achievement_sync.c -o "$RUNNER_TEMP/achievement-sync"
           "$RUNNER_TEMP/achievement-sync"
+      - name: Exercise Linux diagnostic mapping, recovery, transfer and replay
+        run: python3 -B port/tools/tests/game_diagnostics.py
       - name: Verify Linux crash addresses without raising a signal
         run: |
           clang -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections port/tools/tests/linux_image_base.c \

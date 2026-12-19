@@ -101,6 +101,7 @@ struct s_bot_movement_summary {
 struct s_bot_match_telemetry {
     s_bot_movement_summary movement;
     bool active;
+    unsigned consent_epoch;
     long map_id;
     unsigned long layout_hash;
     long engine;
@@ -420,8 +421,11 @@ static void bot_telemetry_flush_and_reset(void)
     if (!g_bt.active)
         return;
     long duration_sec = (g_bt.last_tick - g_bt.first_tick) / 30;
-    bool should_send = (port_config_bot_telemetry() >= 1) && duration_sec >= bot_telemetry_min_seconds() &&
-        g_bt.max_players >= 2 && g_bt.alive_ticks >= 300;
+    const int exclusions = (port_config_bot_telemetry() < 1 || g_bt.consent_epoch != port_config_bot_telemetry_epoch() ? 1 : 0) |
+        (duration_sec < bot_telemetry_min_seconds() ? 2 : 0) |
+        (g_bt.max_players < 2 ? 4 : 0) | (g_bt.alive_ticks < 300 ? 8 : 0);
+    const bool should_send = exclusions == 0;
+    PD_EVENT(PD_CAPTURE, 10, duration_sec, exclusions, g_bt.alive_ticks);
     if (should_send) {
         s_bt_json_buf jb = { g_bt_json, sizeof(g_bt_json), 0 };
         jb.data[0] = 0;
@@ -690,6 +694,7 @@ static void bot_telemetry_flush_and_reset(void)
         bt_j_str(&jb, "]}}");
 
         if (jb.len > 0 && jb.len + 1 < jb.cap) {
+            PD_EVENT(PD_CAPTURE, 11, jb.len, g_bt.map_id, g_bt.engine);
             port_live_bot_telemetry_upload(jb.data, jb.len);
             if (bot_log_enabled()) {
                 char line[160];
@@ -697,6 +702,9 @@ static void bot_telemetry_flush_and_reset(void)
                     jb.len, g_bt.map_id, duration_sec);
                 bot_log(line);
             }
+        } else {
+            PD_ADD(PM_RECORD_DROPS, 1);
+            PD_EVENT(PD_CAPTURE, 12, jb.len, jb.cap, 0);
         }
     }
     memset(&g_bt, 0, sizeof(g_bt));
@@ -733,6 +741,7 @@ static void bot_telemetry_tick(const player_action *actions, unsigned long valid
         memset(&g_bt, 0, sizeof(g_bt));
         const c_map_variant *variant = &game_engine_globals->map_info;
         g_bt.active = true;
+        g_bt.consent_epoch = port_config_bot_telemetry_epoch();
         g_bt.map_id = variant->map_id;
         g_bt.layout_hash = bot_map_layout_hash(variant);
         g_bt.engine = game_engine_globals->game_engine_index;

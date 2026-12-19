@@ -115,7 +115,7 @@ fs.writeFileSync(path.join(storageDir, 'default_hoppers', 'manifest_001.bin'),
         '/default_hoppers/network_configuration_125.bin']));
 
 const start = () => spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', API_PORT: API, RELAY_PORT: RELAY,
+    env: { ...process.env, SKILL_SETTLE_MS: '1000', BOT_TELEMETRY_MIN_INTERVAL_MS: '250', BOT_DATA_MAX_BYTES: '32768', API_PORT: API, RELAY_PORT: RELAY,
         STORAGE_PORT: STORAGE, DATA_DIR: path.join(dir, 'data'), STORAGE_DIR: storageDir, PUBLIC_IP: '127.0.0.1',
         MOTD_ORIGINS: 'https://halo3online.net',
         BETA_GITHUB_API: 'http://127.0.0.1:' + GITHUB, BETA_GITHUB_TOKEN: 'smoke-github-token', BETA_REPO: 'tester/builds' },
@@ -1335,6 +1335,72 @@ async function main() {
         assert.strictEqual(r.status, 400, 'a deleted file is gone');
     }
 
+    // Explicitly shared fixed-size diagnostic reports. No user fields in spool filenames.
+    {
+        let d = Buffer.alloc(32768);
+        const headers = { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' };
+        const post = (buffer, token = a.token) =>
+            callRaw('POST', '/xlive/v1/diagnostics', zlib.gzipSync(buffer), token, headers);
+        [0x58443348, 1, 32768, 1, 4, 123, 456, 1].forEach((v, i) => d.writeUInt32LE(v, i * 4));
+        d.writeUInt32LE(1, 25 * 4);
+        assert.strictEqual((await post(d))[0], 400, 'local-only pages are refused');
+        assert.strictEqual((await post(Buffer.alloc(32769)))[0], 400);
+        d.writeUInt32LE(2, 12);
+        d.writeUInt32LE(1, 16 * 4);
+        d.writeUInt32LE(127, 84 * 4);
+        d.writeUInt32LE(96, 85 * 4);
+        d.writeUInt32LE(1, 896);
+        d.writeUInt32LE(777, 908);
+        assert.strictEqual((await post(d))[0], 400, 'unknown diagnostic event');
+        d.writeUInt32LE(1, 908);
+        d.writeUInt32LE(1, 896 + 836 * 32);
+        assert.strictEqual((await post(d))[0], 400, 'unanchored incident events are refused');
+        d.writeUInt32LE(0, 896 + 836 * 32);
+        const inconsistent = Buffer.from(d);
+        d.copy(inconsistent, 896 + 709 * 32, 896, 928);
+        inconsistent.writeUInt32LE(90, 900 + 709 * 32);
+        assert.strictEqual((await post(inconsistent))[0], 400, 'different copies of one event');
+        for (const [index, value] of [[70, 20], [66, 5], [67, 129], [72, 1]]) {
+            const invalid = Buffer.from(d);
+            invalid.writeUInt32LE(value, index * 4);
+            assert.strictEqual((await post(invalid))[0], 400, 'bad diagnostic index');
+        }
+        const noLaunch = Buffer.from(d);
+        noLaunch.fill(0, 20, 28);
+        assert.strictEqual((await post(noLaunch))[0], 400, 'missing launch key');
+        assert.strictEqual((await post(d, null))[0], 401);
+        const badHistory = Buffer.concat([d, Buffer.alloc(32)]);
+        badHistory.writeUInt32LE(1, 32768);
+        badHistory.writeUInt32LE(1, 32780);
+        assert.strictEqual((await post(badHistory))[0], 400, 'history overlaps the live ring');
+        badHistory.writeUInt32LE(800, 16 * 4);
+        badHistory.writeUInt32LE(1, 70 * 4);
+        assert.strictEqual((await post(badHistory))[0], 400, 'already acknowledged history');
+        assert.strictEqual((await post(Buffer.alloc(372609)))[0], 400, 'oversized history');
+        // Optional real page produced by the standalone C recorder fixture.
+        let fixtureGzip;
+        if (process.env.HALO3_TEST_DIAG_FIXTURE) {
+            fixtureGzip = fs.readFileSync(process.env.HALO3_TEST_DIAG_FIXTURE);
+            const fixture = zlib.gunzipSync(fixtureGzip);
+            assert.ok(fixture.length > d.length && fixture.length <= 372608);
+            d = fixture;
+        }
+        const [code, receipt] = fixtureGzip ?
+            await callRaw('POST', '/xlive/v1/diagnostics', fixtureGzip, a.token, headers) : await post(d);
+        assert.strictEqual(code, 200, JSON.stringify(receipt));
+        const gz = zlib.gzipSync(d);
+        assert.strictEqual(receipt.received, gz.readUInt32LE(gz.length - 8));
+        const spool = path.join(dir, 'data', 'bot_telemetry', 'diagnostics');
+        const files = fs.readdirSync(spool);
+        assert.strictEqual(files.length, 1);
+        assert.match(files[0], /^[0-9a-f]{64}\.h3d\.gz$/);
+        assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(spool, files[0]))).equals(d));
+        assert.strictEqual((await post(d))[0], 429);
+        if (process.env.HALO3_TEST_DIAG_ACCEPTED)
+            fs.copyFileSync(path.join(spool, files[0]), path.join(process.env.HALO3_TEST_DIAG_ACCEPTED, files[0]),
+                fs.constants.COPYFILE_EXCL);
+    }
+
     // opt-in community bot telemetry (Tier 1 summaries + Tier 2 gzipped BREC recordings)
     [st] = await call('POST', '/xlive/v1/bots/telemetry', { version: 1, mapId: 380, engine: 2, durationSec: 300 });
     assert.strictEqual(st, 401, 'bot telemetry requires auth');
@@ -1351,7 +1417,11 @@ async function main() {
     }, a.token);
     assert.strictEqual(st, 200, JSON.stringify(body));
     assert.strictEqual(body.ok, true);
-    const sumFile = path.join(dir, 'data', 'bot_telemetry', 'summaries', 'm380_e2.ndjson');
+    const pending = path.join(dir, 'data', 'bot_telemetry', 'pending');
+    const summaries = fs.readdirSync(pending);
+    assert.strictEqual(summaries.length, 1);
+    assert.match(summaries[0], /^m380_e2_[0-9a-f]{32}\.ndjson$/);
+    const sumFile = path.join(pending, summaries[0]);
     const savedLine = JSON.parse(fs.readFileSync(sumFile, 'utf8').trim());
     assert.strictEqual(savedLine.mapId, 380);
     assert.deepStrictEqual(savedLine.combat.botMovement,
@@ -1374,7 +1444,19 @@ async function main() {
     brec.writeUInt8(1, 26);            // team_game
     brec.writeUInt8(1, 27);            // authority
     brec.writeUInt32LE(20, 32);        // bytes
-    const gzBrec = zlib.gzipSync(brec);
+    const second = Buffer.from(brec);
+    second.writeUInt16LE(1, 24);
+    const recordingFixture = process.env.HALO3_TEST_BREC_FIXTURE;
+    const gzBrec = recordingFixture ? fs.readFileSync(recordingFixture) : zlib.gzipSync(Buffer.concat([brec, second]));
+    const completeBrec = zlib.gunzipSync(gzBrec);
+    const otherMatch = Buffer.from(second);
+    otherMatch.writeInt32LE(1700000001, 20);
+    for (const invalid of [completeBrec.subarray(0, completeBrec.length - 1), second,
+        Buffer.concat([brec, brec]), Buffer.concat([brec, otherMatch]), Buffer.concat([brec, Buffer.alloc(2)])]) {
+        [st] = await callRaw('POST', '/xlive/v1/bots/recordings', zlib.gzipSync(invalid), a.token,
+            { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
+        assert.strictEqual(st, 400, 'rejects mixed, out-of-order or incomplete recording before acknowledging it');
+    }
     [st, body] = await callRaw('POST', '/xlive/v1/bots/recordings', zlib.gzipSync(Buffer.from('NOPE_NOT_A_BREC_HEADER_AT_ALL_01234567890123456789')),
         a.token, { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
     assert.strictEqual(st, 400, 'rejects non-BREC gzipped payload');
@@ -1389,12 +1471,24 @@ async function main() {
     assert.strictEqual(meta.mapId, 380);
     assert.strictEqual(meta.engine, 1);
     assert.strictEqual(meta.durationSec, 420);
+    assert.strictEqual(meta.chunks, recordingFixture ? 3 : 2);
+    if (recordingFixture && process.env.HALO3_TEST_BREC_ACCEPTED) {
+        for (const file of [recFiles[0], recFiles[0].replace(/\.rec\.gz$/, '.meta.json')])
+            fs.copyFileSync(path.join(recDir, file), path.join(process.env.HALO3_TEST_BREC_ACCEPTED, file));
+    }
+    assert.strictEqual(meta.uncompressedSha256, require('crypto').createHash('sha256').update(completeBrec).digest('hex'));
     assert.ok(meta.trueskill.bestMu > 3.1);
-    assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(recDir, recFiles[0]))).equals(brec));
+    assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(recDir, recFiles[0]))).equals(completeBrec));
     await new Promise((resolve) => setTimeout(resolve, 300));
     [st] = await callRaw('POST', '/xlive/v1/bots/recordings', Buffer.alloc(1600000, 0x41), a.token,
         { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip' });
     assert.strictEqual(st, 413, 'rejects recording over 1.5 MB');
+    [st] = await call('POST', '/xlive/v1/bots/telemetry', {
+        version: 1, mapId: 380, engine: 2, durationSec: 300, combat: { padding: 'x'.repeat(32768) },
+    }, a.token);
+    assert.strictEqual(st, 503, 'full transfer queue preserves already accepted files');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(sumFile, 'utf8')), savedLine);
+    assert.ok(zlib.gunzipSync(fs.readFileSync(path.join(recDir, recFiles[0]))).equals(completeBrec));
 
     // high-skill matchmaking: title storage widens ranked maximum_skill_level_match_delta from 10 to 50 and strips
     // matchmaking_hopper_011.bin from manifest_001.bin so clients do not reject the widened file against the old hash;

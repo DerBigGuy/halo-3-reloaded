@@ -8,8 +8,10 @@
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #include "port_runtime.h"
+#include "diagnostics.h"
 
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -23,6 +25,14 @@
 
 static unsigned long port_crash_page_size;
 static unsigned long port_crash_image_base;
+#if defined(PORT_GAME_DIAGNOSTICS)
+static unsigned long port_code_begin, port_code_end;
+
+static unsigned relative_pc(unsigned long pc)
+{
+    return pc >= port_code_begin && pc < port_code_end ? (unsigned)(pc - port_crash_image_base) : 0u;
+}
+#endif
 
 static void port_write_hex(unsigned long value)
 {
@@ -50,6 +60,7 @@ static void port_write_frames(unsigned long eip, unsigned long ebp)
          && port_readable(frame + 1); depth++) {
         port_write_error(" ");
         port_write_hex(frame[1]);
+        port_diag_stack(relative_pc(frame[1]));
         frame = (unsigned long *)frame[0];
     }
     port_write_error("\n");
@@ -70,6 +81,7 @@ static void port_crash_handler(int signal_number, siginfo_t *info, void *context
     if ((signal_number == SIGSEGV || signal_number == SIGBUS) && port_poisoned_access(info->si_addr))
         return; // the datum is accessible now: the access runs again
     const ucontext_t *uc = (const ucontext_t *)context;
+    port_diag_fault(PD_STATE_FAULT, (unsigned)signal_number, relative_pc(PORT_CTX_IP(uc)), 0);
     port_write_error("port: signal ");
     port_write_error(signal_number == SIGSEGV ? "SIGSEGV" : signal_number == SIGBUS ? "SIGBUS"
                      : signal_number == SIGILL ? "SIGILL" : signal_number == SIGTRAP ? "SIGTRAP" : "SIGFPE");
@@ -99,6 +111,7 @@ static void port_sample_handler(int signal_number, siginfo_t *info, void *contex
 {
     (void)signal_number; (void)info;
     const ucontext_t *uc = (const ucontext_t *)context;
+    port_diag_stack(relative_pc(PORT_CTX_IP(uc)));
     port_write_frames(PORT_CTX_IP(uc), PORT_CTX_BP(uc));
 }
 
@@ -106,6 +119,7 @@ static void *port_watchdog(void *parameter)
 {
     (void)parameter;
     sleep(port_watchdog_seconds);
+    port_diag_fault(PD_STATE_WATCHDOG, 8, 0, 0);
     port_write_error("port: watchdog: main thread samples\n");
     for (int sample = 0; sample < 5; sample++) {
         pthread_kill(port_main_thread, SIGPROF);
@@ -129,6 +143,23 @@ void port_install_crash_handler(void)
 {
     port_crash_page_size = (unsigned long)sysconf(_SC_PAGESIZE);
     port_crash_image_base = (unsigned long)_dyld_get_image_header(0);
+#if defined(PORT_GAME_DIAGNOSTICS)
+    // Resolve the executable segment once outside signal context. Foreign addresses never leave the process.
+    const struct mach_header_64 *image = (const struct mach_header_64 *)port_crash_image_base;
+    const char *command = (const char *)(image + 1);
+    for (uint32_t i = 0; i < image->ncmds; ++i) {
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)load;
+            if (!strcmp(segment->segname, "__TEXT")) {
+                port_code_begin = segment->vmaddr + _dyld_get_image_vmaddr_slide(0);
+                port_code_end = port_code_begin + segment->vmsize;
+                break;
+            }
+        }
+        command += load->cmdsize;
+    }
+#endif
     // An alternate signal stack, so a stack overflow is reported too.
     static unsigned char alternate_stack[64 * 1024];
     stack_t stack = {alternate_stack, 0, sizeof(alternate_stack)};

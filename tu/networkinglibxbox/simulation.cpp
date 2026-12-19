@@ -100,6 +100,8 @@
 #if !defined(_XBOX) || defined(__clang__)
 #include "networking/simulation_campaign_state.h"
 #include "networking/simulation_netstats.h"
+#include "main/port_diagnostics.h"
+#include "main/port_world_diagnostics.h"
 extern "C" void port_write_error(const char *text);
 #endif
 class c_async_double_buffer;
@@ -947,6 +949,7 @@ void simulation_abort_immediate(e_simulation_abort_reason reason)
         c_simulation_world *world = (c_simulation_world *)g_simulation_globals.world;
 #if !defined(_XBOX) || defined(__clang__)
         const game_globals_storage *game = tls_game_globals();
+        PD_EVENT(PD_FAILURE, 1, reason, world->m_world_type, world->m_world_state);
         if (game && game->options.game_mode == 1 &&
             (world->m_world_type == _simulation_world_type_synchronous_authority ||
                 world->m_world_type == _simulation_world_type_synchronous_client)) {
@@ -1391,6 +1394,10 @@ void simulation_update(void)
 // @address 0xb6610 ?simulation_apply_before_game@@YAXPBUsimulation_update@@@Z
 void simulation_apply_before_game(const struct simulation_update *update)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (port_diag_enabled() && ((update->update_number % 30) == 0 || update->machine_update_exists))
+        PD_EVENT(PD_PREDICTION, update->update_number, update->player_valid_mask, update->prediction_mask, update->simulation.count);
+#endif
     const long *unit_indices = update->actor_unit_indices;
     long actor_index = 0;
     for (; actor_index < 16; actor_index++) {
@@ -1652,6 +1659,38 @@ extern "C" void simulation_build_game_update(bool in_progress, struct simulation
                     determinism_failure = true;
             }
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (port_diag_enabled() && (determinism_failure || update->update_number % 60 == 0)) {
+            const unsigned long verify[] = { (unsigned long)update->update_number,
+                (unsigned long)update->verify_game_time, (unsigned long)update->verify_random };
+            const unsigned long local[] = { (unsigned long)simulation_build_update_get_world()->next_update_number,
+                (unsigned long)((const game_time_globals_definition *)game_time_globals)->time,
+                *(const unsigned long *)tls_random_seed() };
+            const int mismatch = (verify[0] != local[0] ? 1 : 0) | (verify[1] != local[1] ? 2 : 0) |
+                                 (verify[2] != local[2] ? 4 : 0);
+            PD_ADD(PM_VERIFICATIONS, 1);
+            PD_EVENT(PD_CHECKSUM, update->update_number, update->verify_game_time,
+                     fast_checksum_buffer(-1, verify, sizeof(verify)), determinism_failure ? 1 : 0);
+            const int role = simulation_build_update_get_world()->is_authority() ? 8 : 0;
+            PD_EVENT(PD_VERIFY, update->update_number, local[1], fast_checksum_buffer(-1, local, sizeof(local)),
+                     mismatch | role);
+            // A distributed client sees only a subset. Compare the same pre-update phase on
+            // synchronous peers only, and never consider this diagnostic a determinism failure.
+            if (in_progress && (world_type == _simulation_world_type_synchronous_authority ||
+                                world_type == _simulation_world_type_synchronous_client)) {
+                s_port_diag_world state;
+                c_object_iterator<object_datum> objects;
+                objects.begin(_object_mask_unit | _object_mask_item | _object_mask_projectile |
+                              _object_mask_crate | _object_mask_device, 0);
+                while (objects.next()) {
+                    const object_datum *obj = objects.get_datum();
+                    if (obj) state.observe(*obj);
+                }
+                PD_EVENT(PD_VERIFY, update->update_number, state.count, state.motion, role | 16);
+                PD_EVENT(PD_VERIFY, update->update_number, state.count, state.vitality, role | 32);
+            }
+        }
+#endif
         if (determinism_failure)
             simulation_world_set_out_of_sync(simulation_build_update_get_world(), true);
     }

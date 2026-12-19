@@ -4,6 +4,7 @@
 // fetch, memexport, pipelines from the shader pack, presentation) and owns the frontend caches. The GPU seam selects
 // Vulkan or Direct3D 12. Vulkan supplies the native graphics bind and cropped depth resolve paths.
 #include "vulkan_device.h"
+#include "../runtime/diagnostics.h"
 #include "frame_pacing.h"
 #include "geometry_cache.h"
 #include "renderer_exit.h"
@@ -2087,15 +2088,28 @@ void record_stop(s_record_command terminal)
 // Pipeline creation or a replay wait on the draw thread: counter from _begin (0 when stats are off) to _end.
 long long pipeline_stats_begin()
 {
-    return g_frame_stats_window != 0 ? frame_stats_now() : 0;
+    if (g_frame_stats_window != 0) return frame_stats_now();
+    return port_diag_enabled() ? -(long long)port_diag_timer() : 0;
 }
 
 void pipeline_stats_end(long long started)
 {
+    PD_ADD(PM_SHADER_BUILDS, 1);
+    if (started < 0) {
+        const unsigned us = port_diag_timer() - (unsigned)(-started);
+        if (port_diag_enabled()) {
+            PD_MAX(PM_PIPELINE_MAX_US, us);
+            PD_EVENT(PD_PIPELINE, -1, us, us > 2000, 0);
+        }
+        (void)us;
+        return;
+    }
     if (started == 0)
         return;
     const double ms = frame_stats_ms(started, frame_stats_now());
     s_pipeline_stats &p = g_pipeline_stats;
+    if (ms > 0 && ms < 1000000) PD_MAX(PM_PIPELINE_MAX_US, (unsigned)(ms*1000));
+    PD_EVENT(PD_PIPELINE, p.count + 1, (int)(ms * 1000), p.over_2ms, 0);
     p.count++;
     p.over_2ms += ms > 2.0 ? 1u : 0u;
     p.total_ms += ms;
@@ -2405,9 +2419,16 @@ void clear_pass_attachments()
     clear_pass_depth();
 }
 
+// Once every 120 frames measure CPU recording time for up to 12 passes. No GPU wait or readback.
+static unsigned g_diag_pass_start, g_diag_pass_flags, g_diag_pass_index, g_diag_pass_frame;
 void end_pass()
 {
     gpu_cmd_end_rendering(g_gpu);
+    if (g_diag_pass_start) {
+        PD_EVENT(PD_PASS, g_diag_pass_frame, g_diag_pass_index, g_diag_pass_flags,
+                 port_diag_timer() - g_diag_pass_start);
+        g_diag_pass_start = 0;
+    }
     clear_pass_attachments();
 }
 
@@ -2415,6 +2436,17 @@ bool begin_pass(s_gpu_image *const *colors, uint32_t count, const s_target_entry
                 const s_gpu_clear *clear)
 {
     s_gpu_image *depth = depth_target != 0 ? depth_target->image : 0;
+    g_diag_pass_start = 0;
+    if (port_diag_enabled() && g_presented % 120 == 0) {
+        if (g_diag_pass_frame != g_presented) {
+            g_diag_pass_frame = g_presented;
+            g_diag_pass_index = 0;
+        }
+        if (++g_diag_pass_index <= 12) {
+            g_diag_pass_flags = count | (depth ? 256u : 0) | (clear ? 512u : 0);
+            g_diag_pass_start = port_diag_timer();
+        }
+    }
     gpu_cmd_begin_rendering(g_gpu, colors, count, depth, clear);
     pass_format_changed();
     clear_pass_attachments();
@@ -10454,6 +10486,8 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     // Only the producer can drain and join the recording worker. Use the normal
     // shutdown path on its next present, even if frame begin can no longer succeed.
     if (gpu_fp_device_lost(g_vk)) {
+        PD_ADD(PM_GPU_ERRORS, 1);
+        PD_EVENT(PD_GPU_ERROR, 0, k_gpu_device_lost, g_presented, 0);
         if (!g_record_worker && g_window)
             window_close_and_exit("Graphics device lost, closing the game.\n", H3_EXIT_DEVICE_LOST);
         return;
@@ -10566,6 +10600,10 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
             result = g_window ? gpu_swapchain_acquire(g_gpu, 0) : result;
         }
         acquired = result == k_gpu_ok || result == k_gpu_suboptimal;
+        if (!acquired) {
+            PD_ADD(PM_GPU_ERRORS, 1);
+            PD_EVENT(PD_GPU_ERROR, 1, result, g_presented, 0);
+        }
 #ifdef _WIN32
         if (!acquired)
             __atomic_store_n(&g_display_pacing, 0u, __ATOMIC_RELEASE);
@@ -10573,6 +10611,8 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
         if (acquired) {
             const uint32_t w = display ? scanout_desc.width : g_back_buffer_width * g_res_scale;
             const uint32_t h = display ? scanout_desc.height : g_back_buffer_height * g_res_scale;
+            if (port_diag_enabled() && __atomic_load_n(&g_presented_extent, __ATOMIC_RELAXED) != ((h << 16) | w))
+                PD_EVENT(PD_DISPLAY, w, h, g_res_scale, g_swapchain_fifo);
             __atomic_store_n(&g_presented_extent, (h << 16) | w, __ATOMIC_RELAXED);
             gpu_cmd_blit_to_swapchain(g_gpu, display != 0 ? display : g_back_buffer);
         }
@@ -10581,9 +10621,15 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
 #ifdef HALO3_64BIT
     xe_readback_prefetch();
 #endif
+    if (port_diag_enabled() && (g_presented % 300u) == 0) {
+        PD_EVENT(PD_RENDERER, g_gpu->caps.kind, g_back_buffer_width, g_back_buffer_height, g_res_scale);
+        PD_EVENT(PD_GRAPHICS, port_config_antialiasing(), g_swapchain_fifo, g_xenos, g_frame_stats_window);
+    }
     const gpu_result submitted = submit_present_frame(capture || g_resolve_dump_count != 0);
     g_frame_open = 0;
     if (submitted != k_gpu_ok) {
+        PD_ADD(PM_GPU_ERRORS, 1);
+        PD_EVENT(PD_GPU_ERROR, 2, submitted, g_presented, 0);
 #ifdef HALO3_64BIT
         xe_readback_prefetch_failed();
 #endif
@@ -10591,6 +10637,11 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     }
     if (acquired) {
         gpu_result result = gpu_swapchain_present(g_gpu);
+        if (result != k_gpu_ok) {
+            if (result != k_gpu_suboptimal && result != k_gpu_out_of_date)
+                PD_ADD(PM_GPU_ERRORS, 1);
+            PD_EVENT(PD_GPU_ERROR, 3, result, g_presented, g_swapchain_fifo);
+        }
 #ifdef _WIN32
         __atomic_store_n(&g_display_pacing, result == k_gpu_ok && g_swapchain_fifo, __ATOMIC_RELEASE);
 #endif
@@ -10598,6 +10649,17 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
             return;
         if (result == k_gpu_out_of_date || result == k_gpu_suboptimal)
             create_swapchain();
+    }
+    if (port_diag_enabled() && g_presented % 30u == 0) {
+        s_gpu_stats diag = {};
+        gpu_get_stats(g_gpu, &diag);
+        int us = diag.gpu_frame_ms >= 0 && diag.gpu_frame_ms < 1000000 ? (int)(diag.gpu_frame_ms * 1000.0f) : -1;
+        if (us >= 0) PD_MAX(PM_GPU_WORST_US, us);
+        PD_MAX(PM_GPU_ALLOC_FAILURES, diag.memory_failures);
+        PD_EVENT(PD_GPU_TIME, us, diag.memory_allocations, diag.buffers_reused, diag.memory_failures);
+        PD_EVENT(PD_PRESENT, g_presented, acquired, g_swapchain_fifo, diag.immediate_submits);
+        if (!g_frame_stats_window)
+            PD_EVENT(PD_PIPELINE, -1, -1, diag.pipelines, diag.pipelines_skipped);
     }
     if (g_frame_stats_window != 0)
         g_frame_stats.submit_ms += frame_stats_ms(submit_start, frame_stats_now());

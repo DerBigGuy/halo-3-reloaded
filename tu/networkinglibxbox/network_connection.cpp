@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // networkinglibxbox/network_connection.obj: from the records 0x416c68 0x416d38 0x416d80 0x416e20 0x417098 0x417318 0x417468 0x417568 0x4175e0 0x417658 0x4177b0 0x4178a8 0x417a88 0x417c10 0x417d08
 // @flags /TP /O2 /Oc
 // @address 0x90608 GetTickCount
@@ -100,6 +103,10 @@ e_network_read_result c_network_connection::handle_sequence_number(
     if (sequence_delta > sequence_range / 2) sequence_delta -= sequence_range;
     else if (sequence_delta <= -sequence_range / 2) sequence_delta += sequence_range;
     long sequence_number = m_incoming_window.newest_sequence_number() + sequence_delta;
+#if !defined(_XBOX) || defined(__clang__)
+    if (new_packet && sequence_delta < 0) PD_ADD(PM_PACKET_REORDERS, 1);
+    PD_EVENT(PD_PACKET, sequence_delta, acknowledgement_range, new_packet, sequence_bits);
+#endif
     if (new_packet) *incoming_sequence_number = sequence_number;
     else *incoming_sequence_number = -1;
     m_incoming_window_closed = acknowledgement_range == 0;

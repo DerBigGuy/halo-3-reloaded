@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/input_abstraction.obj: from the records 0x808c8 0x20e2b8 0x20e2c8 0x20e378 0x20e390 0x20e3e8
 // @compiler xdk6130
 // @flags /TP /O2 /Oc
@@ -552,6 +555,8 @@ void input_abstraction_update(void)
             // Legacy layouts split it over two and keep the game's own reading.
             point2d raw_sticks[2];
             const long joystick_preset = settings->preferences.joystick_preset;
+            if (!port_input_modern_aiming() || joystick_preset == 2 || joystick_preset == 3)
+                PD_EVENT(PD_PAD, 0, joystick_preset, stick_looking, pd_scaled(input->look.i*input->look.i+input->look.j*input->look.j, 1000));
             if (port_input_modern_aiming() && joystick_preset != 2 && joystick_preset != 3 &&
                 input_get_gamepad_raw_sticks((short)controller_index, raw_sticks))
             {
@@ -560,6 +565,7 @@ void input_abstraction_update(void)
                 stick_looking = port_modern_stick(look_stick->x, look_stick->y, &look_right, &look_up) != 0;
                 modern_look->valid = true;
                 modern_look->yaw = -look_right;
+                PD_EVENT(PD_PAD, 1, joystick_preset, stick_looking, pd_scaled(look_right*look_right + look_up*look_up, 1000));
                 modern_look->pitch = settings->preferences.look_inverted ? -look_up : look_up;
                 modern_look->aircraft_pitch = !settings->preferences.look_inverted && settings->preferences.flight_stick
                     ? -modern_look->pitch : modern_look->pitch;
@@ -569,6 +575,7 @@ void input_abstraction_update(void)
             if (keyboard && keys.look && !stick_looking)
             {
                 modern_look->valid = false; // the mouse is this frame's right stick
+                PD_EVENT(PD_MOUSE, 0, 0, -1, pd_scaled(keys.look_x*keys.look_x + keys.look_y*keys.look_y, 1000));
                 input->look.i = -keys.look_x;
                 input->look.j = keys.look_y;
                 input->vehicle_pitch = keys.look_y;

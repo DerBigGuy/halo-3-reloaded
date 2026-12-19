@@ -23,6 +23,7 @@
 #ifdef _WIN32
 
 #include "gpu_backend.h"
+#include "../runtime/diagnostics.h"
 #include "gpu_crt.h"
 #include "d3d12_mini.h"
 #include "../../shaders/shader_pack.h"
@@ -2537,6 +2538,8 @@ gpu_result frame_begin(s_d3d12 *d)
         const uint64_t *stamps = (const uint64_t *)frame.timestamp_readback->mapped;
         if (stamps[1] >= stamps[0])
             d->stats.gpu_frame_ms = (float)((double)(stamps[1] - stamps[0]) * 1000.0 / (double)d->timestamp_frequency);
+        if (port_diag_enabled() && d->stats.gpu_frame_ms >= 0 && d->stats.gpu_frame_ms < 1000000.0f)
+            PD_MAX(PM_GPU_WORST_US, (unsigned)(d->stats.gpu_frame_ms * 1000.0f));
     }
     frame.timestamps_written = 0;
     for (uint32_t i = 0; i < frame.groups.count; i++)
@@ -5261,6 +5264,8 @@ gpu_result create_device(s_d3d12 *d, const s_gpu_backend_create_info *info)
         if (SUCCEEDED(result)) {
             d->adapter = adapter;
             adapter_name(desc, d->base.caps.device_name, sizeof(d->base.caps.device_name));
+            PD_EVENT(PD_GPU, desc.VendorId, desc.DeviceId, 0, 12);
+            PD_EVENT(PD_DEVICE_MEMORY, -1, desc.DedicatedVideoMemory >> 20, -1, -1);
         } else {
             char name[256];
             adapter_name(desc, name, sizeof(name));
@@ -5279,6 +5284,8 @@ gpu_result create_device(s_d3d12 *d, const s_gpu_backend_create_info *info)
                                            (void **)&d->device))) {
                 d->adapter = adapter;
                 adapter_name(desc, d->base.caps.device_name, sizeof(d->base.caps.device_name));
+                PD_EVENT(PD_GPU, desc.VendorId, desc.DeviceId, 0, 12);
+                PD_EVENT(PD_DEVICE_MEMORY, -1, desc.DedicatedVideoMemory >> 20, -1, -1);
             } else {
                 d->device = 0;
                 release(adapter);

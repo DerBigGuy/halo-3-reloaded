@@ -2,6 +2,7 @@
 #define ITEMS_HIT_REGISTRATION_TRACE_H
 
 #include "items/hit_registration.h"
+#include "items/hit_evidence.h"
 #include "cseries/cseries.h"
 
 extern "C" char *__cdecl getenv(const char *name);

@@ -3,6 +3,9 @@
 #if !defined(_XBOX) || defined(__clang__)
 #include <string.h>
 #include "networking/simulation_netstats.h"
+#include "items/hit_evidence.h"
+#include "main/port_diagnostics.h"
+extern "C" unsigned __cdecl port_audio_underruns(void);
 #include "networking/network_trace.h"
 #include "cseries/crt_xdk.h"
 #include "networking/delivery/network_observer_globals.h"
@@ -114,6 +117,103 @@ struct s_game
 };
 
 s_game g_netstats;
+
+// Multiplayer only. Independent of the campaign log and never exports peer names.
+// Sample cumulative counters on the simulation thread. Frame gaps here are CPU
+// simulation update intervals, not GPU presentation times.
+struct s_record_window {
+    int epoch, mode, map;
+    bool active;
+    unsigned long start, previous, poll;
+    unsigned audio;
+    bool pending;
+    hit_evidence::runtime sample;
+};
+s_record_window g_window;
+
+void record_runtime()
+{
+    auto &w = g_window;
+    const int recording = hit_evidence::port_diagnostic_epoch();
+    const auto *world = (const c_simulation_world *)g_simulation_globals.world;
+    if ((!recording && !port_diag_enabled()) || !g_simulation_globals.initialized || !world ||
+        g_simulation_globals.aborted || !world->is_active() || !tls_game_globals() || !game_time_globals) {
+        w.active = false;
+        return;
+    }
+    const auto &options = tls_game_globals()->options;
+    const int epoch = options.game_mode == 2 ? recording : 0;
+    if (!epoch && !port_diag_enabled()) {
+        w.active = false;
+        return;
+    }
+    if (port_diag_enabled()) port_diag_tick(game_time_get(), options.game_mode, options.map_id);
+    const unsigned long now = GetTickCount();
+    if (!w.active || epoch != w.epoch || w.mode != options.game_mode || w.map != options.map_id) {
+        w = {};
+        w.epoch = epoch;
+        w.mode = options.game_mode;
+        w.map = options.map_id;
+        w.active = true;
+        PD_EVENT(PD_SESSION, 0, world->m_world_type, world->is_authority(), world->is_local());
+        w.previous = w.start = now;
+        w.audio = port_audio_underruns();
+        return;
+    }
+    auto &r = w.sample;
+    const int gap = (int)(now - w.previous);
+    w.previous = now;
+    ++r.frames;
+    if (gap > 0) PD_MAX(PM_SIM_MAX_MS, gap);
+    if (gap > 250) {
+        PD_ADD(PM_STALLS, 1);
+        PD_EVENT(PD_TICK, gap, -1, (int)world->m_world_type, (int)world->m_world_state);
+    }
+    if (gap > r.worst_ms) r.worst_ms = gap;
+    r.over50 += gap > 50;
+    r.over100 += gap > 100;
+    r.over250 += gap > 250;
+    if (now - w.start < 5000) return;
+    r.elapsed_ms = now - w.start;
+    const unsigned audio = port_audio_underruns();
+    r.audio_underruns = audio >= w.audio ? (int)(audio - w.audio) : -1;
+    w.audio = audio;
+    r.ping_ms = r.jitter_ms = r.loss_permille = -1;
+    if (world->is_active() && !world->is_local() && g_network_observer) {
+        s_simulation_world_view_iterator it;
+        world->iterator_begin(&it, 0xffffffffUL);
+        c_simulation_view *view = 0;
+        while (world->iterator_next(&it, &view)) {
+            long i = view->get_observer_channel();
+            if (i < 0 || i >= 32) continue;
+            auto *ch = g_network_observer->get_observer((e_network_observer_owner)0, i);
+            if (!ch || !ch->is_established()) continue;
+            ++r.peers;
+            if (r.ping_ms < ch->latency_average) r.ping_ms = ch->latency_average;
+            if (r.jitter_ms < ch->latency_deviation) r.jitter_ms = ch->latency_deviation;
+            if (ch->receive_window.window_size()) {
+                int loss = (int)(ch->receive_window.average_values_in_window() * 1000.0f + 0.5f);
+                if (loss > r.loss_permille) r.loss_permille = loss;
+            }
+            r.saturated += ch->stream_saturated ? 1 : 0;
+            if (ch->backoff_level > r.backoff) r.backoff = ch->backoff_level;
+            r.throttles += ch->throttle_count;
+        }
+    }
+    if (r.peers) {
+        PD_ADD(PM_NETWORK_SAMPLES, 1);
+        if (r.ping_ms >= 0) PD_MAX(PM_PING_MAX, r.ping_ms);
+        if (r.jitter_ms >= 0) PD_MAX(PM_JITTER_MAX, r.jitter_ms);
+        if (r.loss_permille >= 0) PD_MAX(PM_LOSS_MAX, r.loss_permille);
+        PD_EVENT(PD_PEER, r.peers, r.ping_ms, r.jitter_ms, r.loss_permille);
+        PD_EVENT(PD_SYNC, r.saturated, r.backoff, r.throttles, r.warps);
+    }
+    PD_EVENT(PD_TICK, r.worst_ms, r.frames, r.over50, r.elapsed_ms);
+    PD_EVENT(PD_CLOCK, game_time_get(), world->next_update_number, w.mode, w.map);
+    if (epoch) hit_evidence::record(11, game_time_get(), -1, -1, r);
+    w.start = now;
+    r = {};
+}
 
 float point_distance(const real_point3d *a, const real_point3d *b)
 {
@@ -258,6 +358,7 @@ void netstats_start(const c_simulation_world *world, unsigned long now)
     g_netstats.active = true;
     g_netstats.predicted = world->is_distributed();
     g_netstats.authority = world->is_authority();
+    PD_EVENT(PD_COOP, 1, g_netstats.predicted, g_netstats.authority, options.map_id);
     g_netstats.start_msec = now;
     g_netstats.start_ticks = game_time_get();
     g_netstats.tick_length = game_time_globals->tick_length;
@@ -392,6 +493,7 @@ void netstats_end(const char *why)
 {
     if (!g_netstats.active)
         return;
+    PD_EVENT(PD_COOP, 2, g_netstats.severe_hitches, g_netstats.stalled_hitches, g_netstats.worst_hitch_msec);
     // Include the partial interval's counters, never rate teardown time as a ten-second gameplay window.
     accumulate_period();
     char clock[16];
@@ -444,6 +546,7 @@ void netstats_end(const char *why)
 
 void record_hitch(long elapsed, long ticks, bool stalled, unsigned long now)
 {
+    PD_EVENT(PD_COOP, 3, elapsed, ticks, stalled);
     ++g_netstats.period.hitches;
     g_netstats.hitch_msec += elapsed;
     if (elapsed >= 250) ++g_netstats.severe_hitches;
@@ -487,6 +590,12 @@ void simulation_netstats_phase(e_netstats_phase next)
 
 void simulation_netstats_input_poll()
 {
+    PD_ADD(PM_INPUT_POLLS, 1);
+    port_diag_input(0);
+    if (g_window.active) {
+        g_window.pending = true;
+        g_window.poll = GetTickCount();
+    }
     if (g_netstats.active) {
         g_netstats.input_start = GetTickCount();
         g_netstats.input_pending = true;
@@ -495,6 +604,16 @@ void simulation_netstats_input_poll()
 
 void simulation_netstats_input_submit()
 {
+    PD_ADD(PM_INPUT_SUBMITS, 1);
+    port_diag_input(1);
+    if (g_window.active && g_window.pending) {
+        g_window.pending = false;
+        int elapsed = (int)(GetTickCount() - g_window.poll);
+        ++g_window.sample.poll_count;
+        if (elapsed >= 0) PD_MAX(PM_INPUT_MAX_MS, elapsed);
+        if (elapsed > g_window.sample.poll_max_ms) g_window.sample.poll_max_ms = elapsed;
+        PD_EVENT(PD_INPUT, elapsed, g_window.sample.poll_count, g_window.sample.poll_max_ms, 0);
+    }
     if (!g_netstats.active || !g_netstats.input_pending) return;
     g_netstats.input_pending = false;
     const long elapsed = (long)(GetTickCount() - g_netstats.input_start);
@@ -506,6 +625,7 @@ void simulation_netstats_input_submit()
 
 void simulation_netstats_update()
 {
+    record_runtime();
     const c_simulation_world *world = netstats_world();
     if (!world) {
         // A game that stops without its map being disposed of (the connection was lost) still gets its summary.
@@ -574,6 +694,17 @@ void simulation_netstats_game_over()
 void simulation_netstats_position_update(long object_index, long context, long result, const real_point3d *position,
     bool attached)
 {
+    if (g_window.active && !attached) {
+        ++g_window.sample.corrections;
+        if (result == _simulation_game_position_update_result_warp ||
+            result == _simulation_game_position_update_result_warp_position) ++g_window.sample.warps;
+    }
+    if (port_diag_enabled() && !attached) {
+        PD_ADD(PM_POSITION_UPDATES, 1);
+        if (result == _simulation_game_position_update_result_warp ||
+            result == _simulation_game_position_update_result_warp_position) PD_ADD(PM_WARPS, 1);
+        PD_EVENT(PD_CORRECTION, context, result, position != 0, g_netstats.predicted);
+    }
     if (!g_netstats.active || !g_netstats.predicted || attached)
         return;
     float distance = 0.0f;

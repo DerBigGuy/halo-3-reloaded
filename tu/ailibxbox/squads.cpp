@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // ailibxbox/squads.obj: from the records 0xa9858 0xa9a98 0xb4980 0xb57f0 0xcb800 0xcba08 0xcbdb0 0xcc120 0x11ab20 0x11ab80 0x302fc0 0x509868 0x54a078 0x54a0a8 0x54a2f0 0x54a408 0x54a6e8 0x54a780 0x54a8f8 0x54aa10 0x54aae8 0x54ac70 0x54ad28 0x54ada8 0x54ae80 0x54aff0 0x54b578 0x54bc78 0x54bd20 0x54bdd0 0x54c4e0 0x54c5d8 0x54c840 0x54ca40 0x54cf10 0x54d098 0x54d148 0x54d1c8 0x54d328 0x54d410 0x54d6a8 0x54d740 0x54d880 0x54d910 0x54da78 0x54dc60 0x54dcc0 0x54dd40 0x54e000 0x54e4f8 0x54e638 0x54e810 0x54e888 0x54e998 0x54ea08 0x54eaa8 0x54eac8 0x54eb68
 // @address 0x1201e84 squad_data
 // @address 0x1201f44 g_ai_squad_group_data
@@ -1341,6 +1344,10 @@ bool squad_activate(long squad_index)
    squad->flags&=~0x80;
   unsigned short objective_index=squad->objective;
   short objective=(short)objective_index;
+#if !defined(_XBOX) || defined(__clang__)
+  PD_ADD(PM_ENCOUNTERS, 1);
+  PD_EVENT(PD_ENCOUNTER, squad_index, objective, any_active, 1);
+#endif
   if(objective>=0 && objective<((scenario *)global_scenario_get())->objectives.count)
    ((s_objective_record *)g_objectives_data->data)[objective_index].changed=1;
  }
@@ -1351,6 +1358,9 @@ bool squad_activate(long squad_index)
 void squad_deactivate(long squad_index)
 {
     squad_datum *squad = DATUM_GET_ABSOLUTE(squad_data, squad_datum, squad_index);
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_ENCOUNTER, squad_index, squad->objective, 0, 0);
+#endif
     squad->flags &= ~0x80;
     squad_actor_iterator iterator;
     squad_actor_iterator_new(&iterator, squad_index, true);

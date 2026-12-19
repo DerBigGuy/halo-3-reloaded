@@ -27,6 +27,7 @@
 //        grenades, equipment use, reloads, weapon swaps, weapon pickups, teammate support, and full objective play
 //        (CTF, Oddball, KOTH, Territories, Assault, Infection, VIP, Juggernaut, Slayer).
 #include "mp_bots.h"
+#include "../../../include/main/port_diagnostics.h"
 #include "networking/logic/port_matchmaking_search.h"
 #include "networking/logic/logic_matchmaking_composition_types.h"
 #include "networking/logic/logic_matchmaking_composition_data_types.h"
@@ -65,6 +66,8 @@
 #include "game/game_engine_variant.h"
 #include "game/game_engine_area_set_types.h"
 #include "game/game_engine_ctf_variant.h"
+#include "game/game_engine_spawn_influencer.h"
+#include "game/multiplayer_constants.h"
 #include "game/game_engine_assault_variant.h"
 #include "game/game_engine_assault_globals.h"
 #include "game/game_engine_territories_variant.h"
@@ -125,6 +128,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 }
 #include "ai/weapon_datum_types.h"
 #include "items/weapons.h"
+#include "items/hit_evidence.h"
 #include "physics/collision_test_vector.h"
 #include "physics/collision_sphere_queries.h"
 #include "physics/collision_types.h"
@@ -164,6 +168,7 @@ extern __declspec(thread) chud_scripting_globals_tls *g_chud_scripting_globals;
 extern "C" {
 int port_config_bot_backfill(void);
 int port_config_custom_bots(void);
+PORT_MS_ABI unsigned port_config_bot_telemetry_epoch(void);
 PORT_MS_ABI int port_config_bot_telemetry(void);
 PORT_MS_ABI int port_config_bot_voice(void);
 PORT_MS_ABI int port_config_bot_voice_feedback(void);
@@ -175,7 +180,7 @@ PORT_MS_ABI int port_live_players_other_port(const unsigned long long *xuids, un
 PORT_MS_ABI void port_live_session_bots(const unsigned char xnkid[8], unsigned int count);
 PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len);
 PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
-    int chunk_count, int duration_sec, int delete_after);
+    int chunk_count, int duration_sec, int delete_after, int evidence);
 }
 
 char *csnzprintf(char *buffer, unsigned int size, const char *format, ...);
@@ -1203,32 +1208,8 @@ static s_bot_action_spot g_action_spots[BOT_MAX_ACTION_SPOTS];
 static long g_action_scan_tick = -1;
 static float g_action_last_vitality[16]; // shield + health of each player at the last scan, to tell who is being hit
 
-// What the game type asks of a bot right now (see "The objective").
-enum e_bot_task {
-    _bot_task_none = 0,
-    _bot_task_take,   // go and pick something up, or touch it: a flag, the bomb, the ball
-    _bot_task_carry,  // carrying it: run it to where it scores
-    _bot_task_stand,  // be inside an area: a hill, a territory, the place the bomb is armed or disarmed, a dropped flag
-    _bot_task_guard,  // stay around a place and hold the ground there
-    _bot_task_escort, // stay around a teammate
-    _bot_task_hunt,   // go after an enemy the game marks for everyone: whoever has the flag, the ball, the VIP
-    _bot_task_board,  // walk to a vehicle's seat and get in (see mp_bots_vehicles.inl)
-};
 #define BOT_VEH_ROUTE 32
-struct s_bot_task {
-    int kind;
-    int weight;         // 1: between fights. 2: before a fight (the bot keeps going, shooting as it goes)
-    real_point3d pos;
-    float radius;       // stand: near enough, when there is no area. guard, escort: how far from it to range
-    const c_area *area; // stand: the area to be inside
-    long object_index;  // take: the thing. escort, hunt: the unit
-    long player_abs;    // hunt: who (shot first when in view)
-    int key;            // which of several it is about (a territory), for teammates to share them out
-    bool shy;           // keeps away from the enemy rather than going to find them (it carries the ball, it is the VIP)
-    bool directed;      // the team's projected post, already updated on the shared tick
-    bool has_dest;      // hunt: where the one hunted is making for (the flag or bomb carrier's goal), to cut them off
-    real_point3d dest;
-};
+#include "mp_bots_task.inl"
 
 // Per-player (0..15) runtime AI brain state.
 // A button prompt the bot has seen (mp_bots_reflex.inl): what it is, when it was last in reach, when the bot can
@@ -1865,6 +1846,7 @@ static int g_record_epoch;
 static void journey_reset_match();
 #include "mp_bots_reliability.inl"
 
+static void diag_graph_update(int node, int dest, int added);
 static void nav_add_edge(int a, int b)
 {
     if (a == b || a < 0 || b < 0 || a >= g_nav.count || b >= g_nav.count)
@@ -1877,6 +1859,7 @@ static void nav_add_edge(int a, int b)
     g_train_use_valid = false;
     if (na.neighbor_count < BOT_MAX_NEIGHBORS) {
         na.neighbors[na.neighbor_count++] = (short)b;
+        diag_graph_update(a, b, 1);
         return;
     }
     // Full: the new link takes the place of the longest one if it is shorter (the far end of a long link can
@@ -1890,8 +1873,10 @@ static void nav_add_edge(int a, int b)
             longest = i;
         }
     }
-    if (longest >= 0)
+    if (longest >= 0) {
         na.neighbors[longest] = (short)b;
+        diag_graph_update(a, b, 2);
+    }
 }
 
 // The highest step a player gets up with a jump, crouching in the air to clear the edge (as the bots do: see
@@ -2133,6 +2118,7 @@ static void nav_remove_edge(int a, int b)
             g_train_use_valid = false;
             na.neighbors[i] = na.neighbors[na.neighbor_count - 1];
             na.neighbor_count--;
+            diag_graph_update(a, b, 0);
             return;
         }
     }
@@ -5202,7 +5188,7 @@ struct s_obj_player {
     bool present, alive, bot, public_waypoint;
     int team; // the game's team number
     int side; // who is with whom (obj_side_of)
-    long handle, unit;
+    long handle, unit, respawn_ticks;
     real_point3d pos;
     float positional;
 };
@@ -5285,6 +5271,7 @@ static void obj_update_roster(long now_tick, s_data_array *players)
         o.bot = port_is_virtual_bot_player_id(&pl->player_identifier) || bot_sim_enabled();
         o.positional = bot_style_positional(pl, abs);
         o.unit = pl->unit_index;
+        o.respawn_ticks = pl->respawn_timer;
         // Same enemy permission as c_game_engine::should_draw_nav_point.
         o.public_waypoint = pl->traits.get_appearance_traits()->get_waypoint_setting() == _waypoint_everyone;
         o.alive = false;
@@ -5294,6 +5281,11 @@ static void obj_update_roster(long now_tick, s_data_array *players)
         }
     }
 }
+
+static bool team_area_ready(int self);
+static bool team_area_claim(int self, int kind, const real_point3d &target, const c_area *area,
+    int subject, bool contested, bool fallback, bool *covered = nullptr);
+static void team_watch_sector(s_bot_task *t, int self, const real_point3d &centre, real_point3d front);
 
 // Dynamic, human-aware attacker/defender role split:
 //   - Counts ALL teammates on `me.side` (humans + bots) when sizing the defensive line.
@@ -5391,17 +5383,6 @@ static bool obj_friends_middle(int abs, real_point3d *out)
     out->y = y / (float)n;
     out->z = z / (float)n;
     return true;
-}
-
-static void obj_task(s_bot_task *t, int kind, int weight, const real_point3d &pos)
-{
-    memset(t, 0, sizeof(*t));
-    t->kind = kind;
-    t->weight = weight;
-    t->pos = pos;
-    t->object_index = NONE;
-    t->player_abs = NONE;
-    t->key = -1;
 }
 
 // Where a flag, bomb or ball is: with whoever carries it, or where it lies.
@@ -5883,10 +5864,18 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
             real_point3d threat = best_pos;
             if (plan_side_threat_near(me.side, best_pos, 32.0f, now_tick, 210, &threat))
                 screen = bot_obj_lead_point(abs, best_pos, threat, 7.5f);
+            if (!team_area_claim(abs, _team_protect, best_pos, nullptr, c, false, true)) {
+                team_watch_sector(t, abs, best_pos, threat);
+                return;
+            }
             obj_task(t, _bot_task_escort, 1, screen);
             t->object_index = best->carrier_unit_index;
             t->radius = 7.5f;
         } else {
+            if (best_d > 7.0f && !team_area_claim(abs, _team_hunter, best_pos, nullptr, c, false, true)) {
+                team_watch_sector(t, abs, best_pos, best_pos);
+                return;
+            }
             obj_task(t, _bot_task_hunt, best_d < 12.0f ? 2 : 1, best_pos);
             t->object_index = best->carrier_unit_index;
             t->player_abs = c;
@@ -5898,6 +5887,10 @@ static void obj_choose_oddball(int abs, long my_handle, const real_point3d &my_p
         {
             obj_task(t, _bot_task_guard, 1, best_pos);
             t->radius = 7.0f;
+            return;
+        }
+        if (!team_area_claim(abs, _team_loose, best_pos, nullptr, -1, false, true)) {
+            team_watch_sector(t, abs, best_pos, best_pos);
             return;
         }
         obj_task(t, _bot_task_take, (best_d < 12.0f || obj_nearer_friends(abs, best_pos) < 2) ? 2 : 1, best_pos);
@@ -5936,10 +5929,16 @@ static void obj_choose_king(int abs, const real_point3d &my_pos, long now_tick, 
         g_brains[abs].task.kind == _bot_task_stand && g_brains[abs].task.area == hill && allies_in_hill < 3)
         guard_role = false;
 
+    // Keep live scorers on the point. With no scorer, keep a designated
+    // entrant until the switch is closer than their likely arrival.
+    guard_role = !team_area_claim(abs, _team_hill, centre, hill, -1, !ours_only, !guard_role);
+
     // Fair legal pre-rotation on ordered hills (~9s before move):
     if (next_hill && ticks_left > 0 && ticks_left <= 270) {
-        bool peel_early = guard_role || (d_hill > 14.0f && !inside_now) ||
-            (ticks_left <= 150 && allies_in_hill >= 2 && (abs & 1) == 0);
+        bool peel_early = team_area_ready(abs)
+            ? guard_role || (!inside_now && d_hill*10.0f > ticks_left)
+            : guard_role || (d_hill > 14.0f && !inside_now) ||
+                (ticks_left <= 150 && allies_in_hill >= 2 && (abs & 1) == 0);
         if (peel_early) {
             real_point3d next_c;
             next_hill->get_center(&next_c);
@@ -5996,7 +5995,8 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
         real_point3d c;
         a.get_center(&c);
         float d = vec_dist(my_pos, c);
-        if (d < save_d && (d < 15.0f || obj_nearer_friends(abs, c) < 2)) {
+        if (d < save_d && team_area_claim(abs, _team_territory, c, &a, -1, true,
+                d < 15.0f || obj_nearer_friends(abs, c) < 2)) {
             save_d = d;
             save = (int)i;
         }
@@ -6011,6 +6011,7 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
     }
     // 2. One to take: the nearest, the ones teammates are already going for counting as further off.
     int take = -1;
+    bool guard_capture = false;
     float take_score = 1e30f, take_d = 0.0f;
     for (long i = 0; i < n; i++) {
         const s_territory_data &a = tg.areas[i];
@@ -6027,13 +6028,17 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
                 going++;
             }
         }
+        bool covered = false;
+        bool entrant = team_area_claim(abs, _team_territory, c, &a, -1, a.flags == 3, true, &covered);
         float score = d + 9.0f * (float)going;
+        if (!entrant) score += covered ? 22.0f : 7.0f;
         if (des >= 0 && des < 8 && a.capture_progress[des] > 0)
             score *= 0.7f;
         if (score < take_score) {
             take_score = score;
             take = (int)i;
             take_d = d;
+            guard_capture = covered;
         }
     }
     real_point3d terr_def_pos = my_pos;
@@ -6052,6 +6057,11 @@ static void obj_choose_territories(int abs, const real_point3d &my_pos, s_bot_ta
     if (take >= 0 && !back) {
         real_point3d c;
         tg.areas[take].get_center(&c);
+        if (guard_capture) {
+            team_watch_sector(t, abs, c, c);
+            t->key = take;
+            return;
+        }
         obj_task(t, _bot_task_stand, take_d < 10.0f ? 2 : 1, c);
         t->area = &tg.areas[take];
         t->key = take;
@@ -6129,13 +6139,27 @@ static void obj_choose_vip(int abs, long my_handle, const real_point3d &my_pos, 
     int own = (my_vip != NONE) ? (int)(my_vip & 0xFFFF) : -1;
     bool own_alive = (own >= 0 && own < 16 && g_obj_players[own].present && g_obj_players[own].alive);
     // (Dynamic human-aware VIP escort: screen outward toward the nearest threat rather than trailing passively.)
-    if (own_alive && (quarry < 0 || obj_stays_back(abs, 0.34f, 1, &g_obj_players[own].pos))) {
+    bool escort = own_alive && team_area_claim(abs, _team_protect, g_obj_players[own].pos, nullptr,
+        own, false, quarry < 0 || obj_stays_back(abs, 0.34f, 1, &g_obj_players[own].pos));
+    if (own_alive && quarry < 0 && !escort) {
+        real_point3d front = g_obj_players[own].pos;
+        const auto *next = zones ? obj_selected_area(vg.destination_zones) : nullptr;
+        if (next && !next->has_team_visited((e_multiplayer_team_designator)des))
+            next->get_center(&front);
+        team_watch_sector(t, abs, g_obj_players[own].pos, front);
+        return;
+    }
+    if (escort) {
         real_point3d screen = g_obj_players[own].pos;
         if (quarry >= 0)
             screen = bot_obj_lead_point(abs, g_obj_players[own].pos, quarry_pos, 6.5f);
         obj_task(t, _bot_task_escort, 1, screen);
         t->object_index = g_obj_players[own].unit;
         t->radius = 6.0f;
+        if (quarry >= 0 && team_area_ready(abs)) {
+            t->has_dest = true;
+            t->dest = quarry_pos;
+        }
         return;
     }
     if (quarry >= 0) {
@@ -6893,6 +6917,7 @@ enum {
     _bot_ab_reflex = 4194304, // reaction times that differ by bot and each time, a ping, prompts answered late (mp_bots_reflex.inl)
     _bot_ab_places = 2097152, // the map as places and a picture of where the enemy is (mp_bots_places.inl, mp_bots_picture.inl; off: as before)
     _bot_ab_patterns = 8388608, // match history, tactical openings and concealed approaches
+    _bot_ab_team = 16777216,  // full simulation control match, since teammates share one set of jobs
 };
 
 static int bot_sim_ab_mask(void)
@@ -6918,6 +6943,18 @@ static bool bot_ab_off(long player_abs, int feature)
 static void bot_research_event(const char *what, long a, long b);
 static void tele_event(long tick, long player_abs, const char *what, long a, long b)
 {
+    extern void rec_incident(long, long, const char *, long, long);
+    rec_incident(tick, player_abs, what, a, b);
+    if (port_diag_enabled() && what[0] == 'c') {
+        const int outcome = !strcmp(what, "crossstart") ? 1 : !strcmp(what, "crossland") ? 2 :
+                            !strcmp(what, "crossfail") ? 3 : 0;
+        if (outcome) {
+            if (outcome == 1) PD_ADD(PM_CROSSINGS, 1);
+            if (outcome == 2) PD_ADD(PM_CROSS_LANDED, 1);
+            if (outcome == 3) PD_ADD(PM_CROSS_FAILED, 1);
+            PD_EVENT(PD_TRAVERSAL, outcome, player_abs, a, b);
+        }
+    }
     bot_research_event(what, a, b);
     if (!bot_tele_on())
         return;
@@ -8008,6 +8045,7 @@ static void nav_check_spawn_floor(long now)
     }
 }
 
+#include "mp_bots_spawn_runtime.inl"
 #include "mp_bots_spatial.inl"
 #include "mp_bots_tactical.inl"
 #include "mp_bots_director.inl"
@@ -8050,6 +8088,7 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     bot_portals_tick(now_tick);
     bot_train_tick(now_tick);
     spatial_tick(now_tick);
+    spawn_audit_tick(now_tick,restarted);
     update_live_action_spots(now_tick);
     update_hazards(now_tick);
     danger_tick(now_tick);
@@ -8057,8 +8096,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
     picture_shared_tick(now_tick);
     game_sense_tick(now_tick);
     game_world_tick(now_tick);
-    director_tick(now_tick);
     bot_orders_tick(now_tick);
+    director_tick(now_tick);
     bot_control_tick(now_tick);
     game_world_log(now_tick);
     nav_objects_log(now_tick);
@@ -8141,8 +8180,8 @@ static void bots_shared_tick(long now_tick, s_data_array *players)
 // Everything the watched player does in a multiplayer match, and what was around them while they did it: their
 // input every tick (where they look, move, fire, jump, crouch, melee, throw, reload, zoom, swap), their state (place,
 // speed, shields, weapon, ammunition, grenades, vehicle), and ten times a second every other player (place, facing,
-// shields, weapon, firing, in sight or not). Only on the trainer's machine (bot_trainer_enabled), whether it hosts
-// the match or not. Written to bot_training/ in the data folder, a file a minute; read by
+// shields, weapon, firing, in sight or not). Enabled by local training or Full recording permission.
+// Written to bot_training/ in the data folder, at least one chunk a minute, read by
 // port/tools/botsim/playrec.py. Nothing here changes how a bot plays: it is the material the bots' fighting is
 // measured against and set from.
 
@@ -8163,7 +8202,7 @@ struct s_rec_header {
     unsigned char self_abs;
     unsigned char sizes[5];       // bytes of a self, world, other, event and weapon record
     unsigned char shot_size;      // bytes of a shot record (type 5, mp_bots_shots.inl); 0 in files from before it
-    unsigned char pad;
+    unsigned char evidence_version; // writer capability, even when the tail is absent
 };
 struct s_rec_self {               // type 1: every tick the player is alive
     unsigned char type;
@@ -8234,6 +8273,10 @@ static const unsigned short k_rec_version = 1;
 
 struct s_bot_recorder {
     bool active;                  // a match is being recorded
+    bool can_share;               // Full permission held continuously since recording began
+    unsigned consent_epoch;
+    unsigned record_key[2];
+    long next_marker_tick;
     long last_tick;
     long chunk_tick;              // when this chunk began
     s_rec_header header;
@@ -8251,9 +8294,15 @@ static unsigned char g_rec_buffer[sizeof(s_rec_header) + BOT_REC_BUFFER];
 
 static void rec_put(const void *record, unsigned int size)
 {
-    if (g_rec.used + size <= BOT_REC_BUFFER) {
+    if (g_rec.failed) return;
+    if (size <= BOT_REC_BUFFER - g_rec.used) {
         memcpy(g_rec_buffer + sizeof(s_rec_header) + g_rec.used, record, size);
         g_rec.used += size;
+    } else {
+        // Some records have a variable tail. Losing even one write can make the rest ambiguous.
+        g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 9, g_rec.used, size, BOT_REC_BUFFER);
     }
 }
 
@@ -8261,6 +8310,17 @@ static void rec_flush(void)
 {
     if (!g_rec.active || g_rec.used == 0)
         return;
+    // A broken base chain can never be uploaded. Keep the explicit trainer's local
+    // recording limit independent of the maximum accepted by the Live worker.
+    if (!g_rec.failed && g_rec.files >= 64 && !bot_trainer_enabled()) {
+        g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 10, g_rec.files, g_rec.used, 64);
+    }
+    if (g_rec.failed) {
+        g_rec.used = 0;
+        return;
+    }
     g_rec.header.bytes = g_rec.used;
     memcpy(g_rec_buffer, &g_rec.header, sizeof(g_rec.header));
     char name[96];
@@ -8270,15 +8330,41 @@ static void rec_flush(void)
     if (status == 0) {
         g_rec.files++;
         g_rec.bytes_written += (long)g_rec.used;
-    } else if (!g_rec.failed) {
+        ++g_rec.header.chunk;
+    } else {
         g_rec.failed = true;
+        PD_ADD(PM_RECORD_DROPS, 1);
+        PD_EVENT(PD_CAPTURE, 11, g_rec.header.chunk, status, g_rec.used);
         char line[160];
         csnzprintf(line, sizeof(line), "mp-bots: play recorder: could not write %s (error %u)\n", name, status);
         port_write_error(line);
     }
-    g_rec.header.chunk++;
     g_rec.used = 0;
     g_rec.weapon_count = 0;
+}
+
+#include "mp_bots_evidence.inl"
+#include "mp_bots_diagnostic.inl"
+
+void rec_incident(long tick, long slot, const char *event, long a, long b)
+{
+    const bool capture = slot >= 0 && slot < 16 && g_rec.active && g_rec.header.authority &&
+                         tick >= g_evidence.incident_tick[slot];
+    if (!capture && !port_diag_enabled()) return;
+    static const char *const labels[] = {"crossfail", "navstall", "crossfalse", "stuck", "intdrop",
+        "planend", "legavoid", "coachpass", "pursuit", "press", "crossblock", "noroute"};
+    for (int i = 0; i < (int)(sizeof(labels) / sizeof(labels[0])); ++i) {
+        if (strcmp(event, labels[i]) != 0) continue;
+        if (i <= 3 || i == 11) {
+            PD_ADD(PM_BOT_FAILURES, 1);
+            if (capture) diag_graph_snapshot(tick, slot, i);
+            PD_EVENT(PD_FAILURE, 2 + i, slot, a, b);
+        }
+        if (!capture) return;
+        g_evidence.incident_tick[slot] = tick + 30;
+        hit_evidence::record(13, tick, -1, -1, hit_evidence::incident{(int)slot, i, (int)a, (int)b});
+        break;
+    }
 }
 
 static void rec_end(void)
@@ -8287,19 +8373,34 @@ static void rec_end(void)
         return;
     bot_shots_close_all(); // shots still out when the round ended go in its last file
     rec_flush();
+    // Snapshot before optional tails. A failed tail leaves an intact baseline.
+    const bool complete = g_rec.files > 0 && !g_rec.failed;
+    const bool evidence = rec_evidence_flush();
+    const bool graph = diag_graph_flush();
+    if (graph) PD_EVENT(PD_CAPTURE, 6, g_bot_diag.meta.nodes, g_bot_diag.meta.choices, g_bot_diag.meta.discarded);
+    if (complete) PD_ADD(PM_RECORD_COMPLETE, 1);
+    if (g_rec.failed && complete) PD_EVENT(PD_CAPTURE, 12, g_rec.files, evidence, graph);
+    PD_EVENT(PD_CAPTURE, 2, g_rec.failed, g_rec.files, evidence);
+    PD_EVENT(PD_QUALITY, g_evidence.counts.written, g_evidence.counts.dropped,
+             g_evidence.used, g_evidence.timeline_used);
+    if (!evidence && (g_evidence.used || g_evidence.timeline_used)) PD_ADD(PM_RECORD_OMISSIONS, 1);
     if (bot_log_enabled()) {
         char line[160];
-        csnzprintf(line, sizeof(line), "mp-bots: play recorder: match on map %ld kept, %ld files, %ld KB\n",
-            g_rec.header.map_id, g_rec.files, g_rec.bytes_written / 1024);
+        csnzprintf(line, sizeof(line), "mp-bots: play recorder: map %ld baseline %s, %ld files, %ld KB\n",
+            g_rec.header.map_id, complete ? "complete" : "incomplete", g_rec.files, g_rec.bytes_written / 1024);
         bot_log(line);
     }
     if (g_rec.files > 0) {
         bool is_trainer = bot_trainer_enabled();
         int duration_sec = (int)((g_rec.last_tick - g_rec.header.first_tick) / 30);
-        if (port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
+        PD_EVENT(PD_CAPTURE, 3, port_config_bot_telemetry(), duration_sec, bot_telemetry_min_seconds());
+        if (complete && g_rec.files <= 64 && g_rec.can_share &&
+            g_rec.consent_epoch == port_config_bot_telemetry_epoch() &&
+            port_config_bot_telemetry() >= 2 && duration_sec >= bot_telemetry_min_seconds()) {
             port_live_bot_recording_upload(g_rec.header.map_id, g_rec.header.layout, g_rec.header.engine,
-                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1);
+                g_rec.header.started, (int)g_rec.files, duration_sec, is_trainer ? 0 : 1, (evidence ? 1 : 0) | (graph ? 2 : 0));
         } else if (!is_trainer) {
+            if (g_rec.can_share) PD_ADD(PM_RECORD_OMISSIONS, 1);
             for (long i = 0; i < g_rec.files && i < 64; i++) {
                 char name[96];
                 csnzprintf(name, sizeof(name), "bot_training/m%ld_%08lx_%03d.rec", g_rec.header.map_id,
@@ -8378,7 +8479,9 @@ static void rec_shot_write(const s_rec_shot &rec)
 static void rec_tick(const player_action *actions, unsigned long valid_mask, bool authority)
 {
     // (Not a saved film being watched: that is not the player playing.)
-    bool want_rec = bot_trainer_enabled() || port_config_bot_telemetry() >= 2;
+    const bool sharing = port_config_bot_telemetry() >= 2;
+    if (g_rec.active && (!sharing || g_rec.consent_epoch != port_config_bot_telemetry_epoch())) g_rec.can_share = false;
+    bool want_rec = bot_trainer_enabled() || sharing;
     bool playing = want_rec && !game_is_ui_shell() && tls_game_globals()->options.game_playback == 0 &&
         game_engine_running() && game_engine_in_round() &&
         game_engine_globals && player_mapping_globals;
@@ -8406,7 +8509,12 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
     if (!g_rec.active) {
         memset(&g_rec, 0, sizeof(g_rec));
         const c_map_variant *variant = &game_engine_globals->map_info;
+        ++g_diagnostic_epoch;
+        memset(&g_evidence, 0, sizeof(g_evidence));
         g_rec.active = true;
+        g_rec.can_share = sharing;
+        g_rec.consent_epoch = port_config_bot_telemetry_epoch();
+        diag_graph_begin(authority);
         g_rec.header.magic = k_rec_magic;
         g_rec.header.version = k_rec_version;
         g_rec.header.header_size = (unsigned short)sizeof(s_rec_header);
@@ -8424,10 +8532,24 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
         g_rec.header.sizes[3] = (unsigned char)sizeof(s_rec_event);
         g_rec.header.sizes[4] = (unsigned char)sizeof(s_rec_weapon);
         g_rec.header.shot_size = (unsigned char)sizeof(s_rec_shot);
+        g_rec.header.evidence_version = 1;
+        if (port_diag_recording(g_rec.record_key, sharing, bot_trainer_enabled()))
+            hit_evidence::record(19, now_tick, -1, -1, hit_evidence::recording_key{g_rec.record_key[0], g_rec.record_key[1]});
+        g_rec.next_marker_tick = now_tick + 120;
+        PD_ADD(PM_RECORD_ATTEMPTS, 1);
+        PD_EVENT(PD_CAPTURE, 1, g_rec.header.map_id, g_rec.header.engine, authority);
         g_rec.chunk_tick = now_tick;
         g_rec.self_unit = NONE;
         if (bot_log_enabled())
             bot_log("mp-bots: play recorder: recording this match\n");
+    }
+    // A subsequent page must be able to prove which recording its rows belong to
+    // even after the original start marker has rolled out of the bounded history.
+    if (now_tick >= g_rec.next_marker_tick && !g_rec.failed &&
+        (g_rec.record_key[0] || g_rec.record_key[1]) && port_diag_enabled() &&
+        g_rec.consent_epoch == port_config_bot_telemetry_epoch()) {
+        PD_EVENT(PD_CAPTURE, 8, g_rec.record_key[0], g_rec.record_key[1], 1);
+        g_rec.next_marker_tick = now_tick + 120;
     }
     g_rec.last_tick = now_tick;
 
@@ -8569,6 +8691,16 @@ static void rec_tick(const player_action *actions, unsigned long valid_mask, boo
                     (bot_has_los(my_eye, eye, me->unit_index, pl->unit_index) ? 2 : 0) | (riding ? 4 : 0) |
                     (unit->unit.crouch_amount > 0.5f && !riding ? 8 : 0) | (unit->unit.primary_trigger > 0.1f ? 16 : 0) |
                     (unit->unit.zoom_level >= 0 ? 32 : 0) | (port_is_virtual_bot_player_id(&pl->player_identifier) ? 64 : 0));
+                if (authority && (o.state & 64) && now_tick % 150 == (abs_index % 16) * 3) {
+                    const auto &brain = g_brains[abs_index];
+                    const auto &task = brain.task;
+                    const auto &v = unit->object.translational_velocity;
+                    hit_evidence::record(12, now_tick, -1, -1, hit_evidence::decision{
+                        (short)abs_index, (short)brain.mode, (short)task.kind, (short)task.weight,
+                        (short)brain.target_player_index, (short)brain.route_goal_node, (short)brain.route_from_node,
+                        (short)brain.route_step_node, (short)brain.route_idx, (short)brain.route_len,
+                        (short)brain.skill_tier, (short)riding, {task.pos.x, task.pos.y, task.pos.z}, {v.i, v.j, v.k}});
+                }
                 o.pos[0] = (short)clampf(pos.x * 50.0f, -32767.0f, 32767.0f);
                 o.pos[1] = (short)clampf(pos.y * 50.0f, -32767.0f, 32767.0f);
                 o.pos[2] = (short)clampf(pos.z * 50.0f, -32767.0f, 32767.0f);
@@ -9676,9 +9808,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         task.shy = false;
     } else if (now_tick >= brain.task_tick || (carried != 0) != brain.task_carrying) {
         s_bot_task chosen;
-        bot_choose_task((int)player_absolute_index, my_player_index, my_pos, now_tick, &chosen);
-        if (!carried)
-            director_task((int)player_absolute_index, chosen);
+        if (carried || !director_team_task((int)player_absolute_index, chosen)) {
+            bot_choose_task((int)player_absolute_index, my_player_index, my_pos, now_tick, &chosen);
+            if (!carried)
+                director_task((int)player_absolute_index, chosen);
+        }
         if (chosen.kind != task.kind || chosen.key != task.key || chosen.player_abs != task.player_abs) {
             tele_event(now_tick, player_absolute_index, "task", (long)(chosen.kind * 10 + chosen.weight),
                 chosen.kind == _bot_task_hunt ? chosen.player_abs : (long)chosen.key);
@@ -9805,25 +9939,44 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         return bot_vehicle_act(vc);
     }
     real_point3d board_look = my_pos;
-    // Prevent a live delivery or a committed screen from being silently
-    // replaced by a boarding task, particularly at a vehicle-mounted spawn.
-    if (!in_vehicle && vehicles_on && !carried && !task.directed &&
+    const int squad_slot = (int)player_absolute_index & 15;
+    const bool team_sense = team_game && !test_journey && !in_vehicle &&
+        !(bot_sim_ab_mask() & _bot_ab_team) && g_director.units[squad_slot] == me->unit_index;
+    const auto &order = g_director.order[squad_slot];
+    const int directive = team_sense && task.directed && task.key == team_task_key(order) ? order.role : _dir_free;
+    // Permit a long wing move by vehicle. A nearby vehicle cannot replace a
+    // returner, escort or other time-sensitive assignment.
+    const bool transport = (directive == _dir_advance || directive == _dir_flank) &&
+        vec_dist_sq(my_pos, task.pos) > 18.0f*18.0f;
+    if (!in_vehicle && vehicles_on && !carried && (!task.directed || transport) &&
         !(task.kind == _bot_task_take && g_director.order[player_absolute_index & 15].role == _dir_recover)) {
         float trip = (task.kind == _bot_task_take || task.kind == _bot_task_carry || task.kind == _bot_task_hunt ||
-            task.kind == _bot_task_stand) ? vec_dist(my_pos, task.pos)
+            task.kind == _bot_task_stand || transport) ? vec_dist(my_pos, task.pos)
             : (has_enemy_area ? enemy_area_dist : 0.0f);
         bool enemy_near = (best_enemy_unit != 0 && best_enemy_dist < 20.0f) || recently_hit;
-        bool posted = (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
+        bool posted = !transport && (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
         veh_on_foot(now_tick, (int)player_absolute_index, my_pos, carried != 0, enemy_near, trip, posted, &task, &board_look);
     }
     // Only the real target or its scoring area can satisfy the task.
     const float task_dist = vec_dist(my_pos, task.pos);
+    const int duty = task.directed ? directive : _dir_free;
+    const bool interaction = duty == _dir_defuse || duty == _dir_return;
+    const int team_side = g_director.sides[squad_slot];
+    const auto *duties = duty && team_side >= 0 && team_side < 16 ? &g_director.strategy[team_side].plan : nullptr;
+    const bool close_clock = interaction && duties && duties->deadline >= 0 &&
+        duties->deadline - duties->work < duties->jobs[squad_slot].eta + 60;
     const bool task_inside = (task.kind == _bot_task_stand) &&
-        (task.area ? obj_in_area(task.area, my_pos)
+        (task.area ? obj_in_area(task.area, my_pos) : duty == _dir_return ? task_dist < task.radius
                    : (vec_dist_2d(my_pos, task.pos) < task.radius && fabsf(my_pos.z - task.pos.z) < 1.2f));
     const bool task_goto = (task.kind == _bot_task_take || task.kind == _bot_task_carry || task.kind == _bot_task_hunt ||
         task.kind == _bot_task_board || (task.kind == _bot_task_stand && !task_inside));
     const bool task_roam = (task.kind == _bot_task_guard || task.kind == _bot_task_escort);
+    const float fight_odds = !team_sense || !best_enemy_unit ? 0.5f :
+        team_fight_odds(g_director.view[squad_slot], g_director.players, squad_slot, my_pos, enemy_pos, now_tick,
+            enemies_visible_count, can_recharge ? cur_shield : cur_body, best_enemy_unit->object.shield_vitality,
+            threat_sense ? brain.target_danger : 1.0f, wep_reach, best_enemy_dist, primary_empty, temper.bold);
+    const bool unsupported = fight_odds < k_team_underdog && !holding_melee_only && best_enemy_dist > 5.0f &&
+        !carried && !task_inside && !team_primary(duty);
 
     // ---- 1c. Focus: the objective or the fight, for the next while (mp_bots_game.inl) ----
     int focus = _focus_free;
@@ -9898,7 +10051,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         // Ahead in a one-on-one (their shield is the lower): see it through.
         // (Someone hitting it from where it cannot see is a second enemy all the same.)
         const bool unseen_hitter = (hitter_abs != NONE && !hitter_in_view && best_enemy_unit != 0);
-        bool winning = (best_enemy_unit != 0 && enemies_visible_count <= 1 && !unseen_hitter &&
+        bool winning = (!unsupported && best_enemy_unit != 0 && enemies_visible_count <= 1 && !unseen_hitter &&
             enemy_shield < cur_shield - 0.05f + 0.08f * temper.bold);
         bool keep_away = (task.shy && best_enemy_unit != 0 && best_enemy_dist > 4.0f);
         // Without regeneration, use short breaks only for actual pressure.
@@ -9924,6 +10077,8 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 }
             }
         }
+        if (team_sense && answer_sense && !objective_push)
+            trade_bias += clampf((fight_odds - 0.5f)*2.0f, -0.5f, 0.4f);
         bool wants_cover = keep_away || break_contact || (can_recharge && threatened && !finish_it && !winning &&
             bot_should_disengage_for_cover(cur_shield, best_enemy_unit != 0, enemy_shield,
                 best_enemy_dist, holding_melee_only, holding_objective, objective_push, recently_hit,
@@ -10184,7 +10339,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             real_point3d spot = my_pos;
             float value = 0.0f;
             // On the way somewhere with a plan: only what is near the way, unless there is nothing left to fire.
-            bool on_plan = (!primary_empty && (brain.plan_kind != 0 ||
+            bool on_plan = (!primary_empty && (brain.plan_kind != 0 || duty == _dir_search ||
                 (game_objective_first() && task.kind != _bot_task_none && task.kind != _bot_task_guard &&
                  task.kind != _bot_task_escort)));
             float reach = on_plan ? 14.0f : 34.0f;
@@ -10351,6 +10506,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         pc.task = &task;
         pc.task_roam = task_roam;
         pc.objective_first = (carried != 0) || (task_goto && task.weight >= 2) || task.kind == _bot_task_board ||
+            (duty && task_roam && task_dist > task.radius + 1.0f) ||
             task_inside || (task_goto && game_objective_first()) || objective_focus;
         pc.fighting = (best_enemy_unit != 0);
         pc.retreating = retreating;
@@ -10517,9 +10673,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             bool keeping_height = (dz > 0.7f && best_enemy_dist < reach);
             bool keeping_spot = (now_tick < brain.hold_until_tick && brain.hold_node >= 0 && best_enemy_dist < reach);
             float ideal = stand_ideal;
-            bool wants_closer = holding_melee_only ||
+            bool wants_closer = holding_melee_only || (!unsupported && (
                 (enemy_weak && cur_shield > 0.35f && best_enemy_dist < 14.0f) ||
-                (best_enemy_dist > ideal + 1.8f && !keeping_height && !keeping_spot);
+                (best_enemy_dist > ideal + 1.8f && !keeping_height && !keeping_spot)));
             if (wants_closer && (now_tick - brain.approach_check_tick >= 45 || now_tick < brain.approach_check_tick)) {
                 if (now_tick - brain.approach_check_tick < 60 && best_enemy_dist > 5.0f &&
                     best_enemy_dist > brain.approach_check_dist - 0.6f)
@@ -10577,20 +10733,33 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         } else if (!alert) {
             brain.guard_alert = false;
         }
-        const float alert_out = alert ? 8.0f : 0.0f;
+        const float alert_out = alert ? (team_post(duty) ? 2.0f : 8.0f) : 0.0f;
         if (task_roam) {
             const float post_to_threat = alert ? vec_dist_2d(task.pos, alert_pos) : 0.0f;
             for (int i = 0; i < g_nav.count && roam_pool_count < 768; i++) {
                 const s_bot_waypoint &wp = g_nav.nodes[i];
-                if (wp.kind == 5 || wp.neighbor_count == 0 || fabsf(wp.pos.z - task.pos.z) >= 4.0f)
+                if (wp.kind == 5 || wp.neighbor_count == 0 || fabsf(wp.pos.z - task.pos.z) >= (duty ? 1.8f : 4.0f))
                     continue;
                 float d = vec_dist_2d(wp.pos, task.pos);
                 bool in_post = (d <= task.radius);
                 bool out_toward = (alert && d <= task.radius + alert_out && vec_dist_2d(wp.pos, alert_pos) < post_to_threat);
-                if (in_post || out_toward)
-                    roam_pool[roam_pool_count++] = (short)i;
+                if (!in_post && !out_toward) continue;
+                if (duties && d > 0.5f) {
+                    // A patrol should not walk back onto a teammate's exact
+                    // interaction or take a neighbouring bot's firing angle.
+                    bool claimed = false;
+                    for (int j = 0; j < 16 && !claimed; ++j) {
+                        if (j == squad_slot) continue;
+                        const auto &other = duties->jobs[j].order;
+                        if (!other.role || other.role == _dir_carry) continue;
+                        const float dd = vec_dist_sq(wp.pos, other.target);
+                        claimed = dd < (team_primary(other.role) ? 4.0f : 2.25f) && dd < d*d;
+                    }
+                    if (claimed) continue;
+                }
+                roam_pool[roam_pool_count++] = (short)i;
             }
-            float leash = task.radius * 1.5f + 2.0f + alert_out;
+            float leash = duty ? task.radius + 1.0f + alert_out : task.radius * 1.5f + 2.0f + alert_out;
             if (brain.hold_node >= 0 && brain.hold_node < g_nav.count && now_tick < brain.hold_until_tick &&
                 vec_dist_2d(g_nav.nodes[brain.hold_node].pos, task.pos) > leash)
                 brain.hold_until_tick = 0;
@@ -10865,6 +11034,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         if (recently_hit) escore += 0.7f;
         if (not_worth_it) escore -= 2.0f;
         if (want_task_through) escore -= 1.8f;
+        if (team_sense && !carried && !task_inside && best_enemy_dist > 5.0f) {
+            if (unsupported) escore -= 1.1f;
+            if (duty == _dir_help && task_dist < 8.0f) escore += 0.8f;
+            if (team_post(duty) && !game_post_allows(task, enemy_pos) && !recently_hit)
+                escore -= 1.5f;
+        }
         bool emg = (best_enemy_dist < 5.5f || (recently_hit && best_enemy_dist < 11.0f));
         push_cand(_intent_engage, escore, engage_target, retreating ? _bot_mode_retreat : _bot_mode_engage,
             false, engage_approach_route, engage_to_fight_spot, false, emg, (int)(best_enemy_handle & 0xFFFF));
@@ -10895,9 +11070,10 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         push_cand(_intent_coach, score, job.target, _bot_mode_roam, false, false, false,
             false, false, job.slot);
     }
-    if (task_goto && task_dist > 0.4f && !split_hunt && !post) {
+    if (task_goto && (task_dist > 0.4f || interaction) && !split_hunt && !post) {
         int my_ws = g_obj_players[player_absolute_index & 15].side;
         float oscore = 4.6f + (float)task.weight * 1.35f + world_urgency(my_ws) * 0.7f;
+        if (close_clock) oscore += 1.6f;
         if (carried) oscore += 2.2f;
         if (objective_focus || want_task_through) oscore += 1.6f;
         // A settled ball holder outbids side trips. Cover, boarding, an empty gun and a close fight still come first.
@@ -10917,7 +11093,9 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             false, false, false, want_task_through, obj_emg, task.kind);
     } else if (task.kind == _bot_task_stand && task_inside) {
         float sscore = 6.6f + (carried ? 2.2f : 0.0f) + (objective_focus ? 1.4f : 0.0f);
-        push_cand(_intent_objective, sscore, brain.task_spot, _bot_mode_hold, true, false, false, false, carried != 0, _bot_task_stand);
+        if (interaction) sscore += 2.0f;
+        push_cand(_intent_objective, sscore, brain.task_spot, _bot_mode_hold, true, false, false, false,
+            carried != 0 || interaction, _bot_task_stand);
     }
     if (!post && task.kind == _bot_task_escort && task.has_dest && !in_vehicle && !running_to_cover &&
         task_dist > (task.directed ? 2.0f : 3.0f) && (!best_enemy_unit || best_enemy_dist > 6.0f)) {
@@ -10927,10 +11105,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         push_cand(_intent_objective, (task.weight >= 2 ? 7.0f : 5.4f) + urgency, task.pos, _bot_mode_roam,
             false, false, false, best_enemy_unit != 0, false, task.kind);
     }
-    if (task.kind == _bot_task_guard && task.key == k_order_task_key && !in_vehicle && !running_to_cover &&
+    if (task.kind == _bot_task_guard && (task.key == k_order_task_key || team_post(duty)) && !in_vehicle && !running_to_cover &&
         task_dist > task.radius + 1.0f && (!best_enemy_unit || best_enemy_dist > 6.0f)) {
         // Told to hold a place, and drawn away from it (a chase, a gun to pick up): back to it.
-        push_cand(_intent_objective, task_dist > 8.0f ? 7.6f : 6.4f, task.pos, _bot_mode_roam,
+        float return_score = task_dist > 8.0f ? 7.6f : 6.4f;
+        if (duty == _dir_help || duty == _dir_cutoff || duty == _dir_cover || duty == _dir_search) return_score += 0.8f;
+        push_cand(_intent_objective, return_score, task.pos, _bot_mode_roam,
             false, false, false, best_enemy_unit != 0, false, task.kind);
     }
     if (want_pickup) {
@@ -11077,7 +11257,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         task.kind != _bot_task_board;
     const bool delivery = advancing && carried && !task.shy && intent_kind == _intent_objective &&
         (task.kind == _bot_task_stand || task.kind == _bot_task_carry);
-    const bool hurry = (task.weight >= 2 && world_time_left_ticks() >= 0 && world_time_left_ticks() < 360);
+    const bool hurry = close_clock || (task.weight >= 2 && world_time_left_ticks() >= 0 && world_time_left_ticks() < 360);
     if (!on_runway && advancing && best_enemy_unit && best_enemy_dist < 32.0f) {
         const auto &aim = best_enemy_unit->unit.aiming_vector;
         float facing = (my_pos.x - enemy_pos.x) * aim.i + (my_pos.y - enemy_pos.y) * aim.j;
@@ -11104,7 +11284,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         brain.regroup_until_tick = 0;
     } else if (!best_enemy_unit && !retreating && !holding && !in_vehicle && !carried && has_nav_target && game_engine_has_teams()) {
         int my_side_t = g_obj_players[player_absolute_index & 15].side;
-        bool urgent_push = (task.kind == _bot_task_escort && task.has_dest) ||
+        bool urgent_push = duty != _dir_free || (task.kind == _bot_task_escort && task.has_dest) ||
             (intent_kind == _intent_objective && task.weight >= 2 && task_dist < 16.0f) ||
             (task.kind == _bot_task_board) || (intent_kind == _intent_pickup) ||
             (intent_kind == _intent_plan && brain.plan_kind == _plan_control);
@@ -11211,11 +11391,25 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         (brain.launched || now_tick < brain.leap_until_tick) && my_pos.z > brain.leap_takeoff.z + 0.4f &&
         my_pos.z < brain.leap_land.z + (brain.launched ? 1.5f : 0.25f) &&
         vec_dist_2d(my_pos, brain.leap_takeoff) < 4.0f;
-    const bool direct_entry = !riding_lift && !tx_committed && route_active && !in_vehicle && !task_inside &&
+    // Resolve only the missing connector at the beginning of a life. A
+    // verified landing hands the original objective back to normal routing.
+    s_spawn_input spawn_input = {};
+    real_vector3d spawn_velocity = {(my_pos.x-brain.last_pos.x)/dt,(my_pos.y-brain.last_pos.y)/dt,0.0f};
+    bool spawn_exit = spawn_drive_tick(bot_slot,me->unit_index,brain.spawn_tick,now_tick,my_pos,
+        spawn_velocity,tx_phys,on_ground,!in_vehicle && !riding_lift && !tx_committed && !brain.launched,
+        route_active && !task_inside && !running_to_cover &&
+        (vec_dist_sq(my_pos,travel_destination) > 4.0f || fabsf(my_pos.z-travel_destination.z) > 0.85f),
+        spawn_input,nav_target);
+    const bool direct_entry = !spawn_exit && !riding_lift && !tx_committed && route_active && !in_vehicle && !task_inside &&
         intent_kind == _intent_objective && task.kind == _bot_task_stand &&
         vec_dist_sq(nav_target, task.pos) < 0.25f && now_tick >= brain.no_cut_until_tick &&
         travel_enter_area(my_pos, me->unit_index, task, &nav_target);
-    if (direct_entry) {
+    if (direct_entry || spawn_exit) {
+        if (spawn_exit) {
+            brain.route_tick = 0;
+            brain.leap_until_tick = 0;
+            brain.stuck_escape_ticks = 0;
+        }
         brain.route_step_node = brain.route_from_node = -1;
         brain.leap_kind = 0;
         brain.leap_go = false;
@@ -11394,6 +11588,15 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 }
                 prefs.place_weight = clampf(0.45f - 0.45f * temper.bold + (temper.flank > 0.0f ? 1.3f : 0.6f) * temper.flank,
                     0.0f, 1.8f);
+                if (intent_kind == _intent_objective && !running_to_cover && !hurry) {
+                    if (duty == _dir_flank || duty == _dir_cutoff || (duty == _dir_search && order.slot != 0)) {
+                        prefs.crowd_weight += 0.28f;
+                        prefs.place_weight += 0.38f + 0.12f*temper.flank;
+                    } else if (duty == _dir_support || duty == _dir_help) {
+                        prefs.crowd_weight *= 0.35f;
+                        prefs.taste *= 0.5f;
+                    }
+                }
                 if (under_pressure || delivery) {
                     prefs.place_weight += prefs.cautious ? 1.35f : 0.6f;
                     prefs.danger_weight += prefs.cautious ? 0.8f : 0.25f;
@@ -12743,7 +12946,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     const bool active_phys_cross = (has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.backing_up || tx_exec.committed)) ||
         (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
          motion_tx_get(bot_slot)->kind <= _motion_tx_gap);
-    if (waiting_screen) {
+    // Dodge a live grenade before committing to an exit. Once airborne,
+    // finish steering to the tested landing rather than changing direction.
+    if (spawn_exit && dodging && on_ground && !g_spawn_audit.lives[bot_slot].drive.airborne) {
+        g_spawn_audit.lives[bot_slot].drive = {};
+        spawn_exit = false;
+    }
+    if (spawn_exit) {
+        move_fwd = spawn_input.x*cosf(brain.yaw) + spawn_input.y*sinf(brain.yaw);
+        move_left = spawn_input.y*cosf(brain.yaw) - spawn_input.x*sinf(brain.yaw);
+        if (spawn_input.jump) do_jump(_bot_jump_ledge,16,true);
+    } else if (waiting_screen) {
         move_fwd = move_left = 0.0f;
     } else if (sidestepping || diverting) {
         float rel = angle_diff(brain.yaw, sidestepping ? response.sidestep_yaw : diversion_yaw);
@@ -12894,16 +13107,17 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
                 brain.hold_node < g_nav.count && best_enemy_dist < reach);
             if ((above || holding_here) && move_fwd > 0.0f)
                 move_fwd = 0.0f;
-            if (task_inside && task.area) {
+            if (task_inside && (task.area || duty == _dir_return)) {
                 // In the hill (the territory, the goal): the fight stays in it. A step that would take the bot out
                 // is turned back toward the middle.
                 float cy = cosf(brain.yaw), sy = sinf(brain.yaw);
                 float wx = move_fwd * cy - move_left * sy, wy = move_fwd * sy + move_left * cy;
                 real_point3d next = { my_pos.x + wx * 0.8f, my_pos.y + wy * 0.8f, my_pos.z };
-                if (!obj_in_area(task.area, next)) {
+                if (task.area ? !obj_in_area(task.area, next) : vec_dist_sq(next, task.pos) >= task.radius*task.radius) {
                     float rel = angle_diff(brain.yaw, atan2f(task.pos.y - my_pos.y, task.pos.x - my_pos.x));
-                    move_fwd = cosf(rel) * 0.8f;
-                    move_left = clampf(sinf(rel) * 0.8f + (float)brain.strafe_dir * 0.3f, -1.0f, 1.0f);
+                    float speed = duty == _dir_return ? clampf(task_dist,0.0f,0.7f) : 0.8f;
+                    move_fwd = cosf(rel) * speed;
+                    move_left = clampf(sinf(rel) * speed + (duty == _dir_return ? 0.0f : (float)brain.strafe_dir*0.3f), -1.0f, 1.0f);
                 }
             }
             if (holding_here) {
@@ -13147,7 +13361,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         (!on_ground || (active_move.jump_tick > 0 && active_move.jump_tick == now_tick));
     if (crossing_flight)
         brain.stuck_travel_ticks = 0;
-    bool walking_route = route_active && !crossing_flight && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
+    bool walking_route = route_active && !spawn_exit && !crossing_flight && !holding && !waiting_screen && on_ground && !in_vehicle && !on_portal_ride &&
         !dodging && brain.stuck_escape_ticks <= 0 && brain.leap_kind == 0 && now_tick >= brain.leap_until_tick;
     const bool entering = intent_kind == _intent_objective && task.kind == _bot_task_stand && !task_inside;
     bool pacing = motion_loop(brain.motion.foot, now_tick, walking_route &&
@@ -13155,7 +13369,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Independent detection for repeated false success / lack of displacement during active travel,
     // without depending on the ordinary stuck gate and without penalizing intentional holds or combat.
     {
-        const bool nav_travel_expected = route_active && !crossing_flight && !holding && !waiting_screen && !sidestepping &&
+        const bool nav_travel_expected = route_active && !spawn_exit && !crossing_flight && !holding && !waiting_screen && !sidestepping &&
             !dodging && !diverting && !in_vehicle && !on_portal_ride && !riding_lift &&
             !best_enemy_unit && !retreating && brain.mode != _bot_mode_hold &&
             now_tick - brain.last_damage_tick > 20 && brain.stuck_escape_ticks <= 0 &&
@@ -13222,7 +13436,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
             }
         }
     }
-    if (trying_to_travel && !crossing_flight && !dodging && !waiting_screen && !on_portal_ride)
+    if (trying_to_travel && !spawn_exit && !crossing_flight && !dodging && !waiting_screen && !on_portal_ride)
         brain.stuck_travel_ticks++;
     if (bot_tele_on() || (g_bt.active && g_bt.authority))
         travel_observe(brain, now_tick, player_absolute_index, my_pos, intent_kind, on_ground, in_vehicle);
@@ -13452,11 +13666,11 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Obstacle steering while travelling (sees BSP + ALL Forge crates, containers, ramps & scenery!).
     // Suppress obstacle whiskers/crate repulsion while lining up for or executing a surveyed physical crossing,
     // so a climbable ledge or crate face never steers the bot sideways off takeoff.
-    const bool crossing_exec = !in_vehicle && !dodging &&
+    const bool crossing_exec = spawn_exit || (!in_vehicle && !dodging &&
         ((has_tx_exec && (tx_exec.in_takeoff_zone || tx_exec.want_jump || tx_exec.committed || tx_exec.backing_up)) ||
          brain.leap_tick == now_tick ||
          (tx_committed && motion_tx_get(bot_slot)->kind >= _motion_tx_hop &&
-          motion_tx_get(bot_slot)->kind <= _motion_tx_gap));
+          motion_tx_get(bot_slot)->kind <= _motion_tx_gap)));
     bool steering = (!in_vehicle && !dodging && !crossing_exec &&
         (!best_enemy_unit || route_active) &&
         (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f));
@@ -13895,9 +14109,12 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
         move_fwd *= speed;
         move_left *= speed;
     }
-    // Last of all: whatever it is doing, a bot on its feet does not walk off the map. Nothing but a long fall the
-    // way it is about to go, and it stops and thinks again.
-    if (!in_vehicle && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
+    // An audited spawn path has its own end-to-end clearance, velocity
+    // and drop checks. The nearest waypoint can be directly underneath it.
+    if (spawn_exit) {
+        move_fwd = spawn_input.x*cosf(brain.yaw) + spawn_input.y*sinf(brain.yaw);
+        move_left = spawn_input.y*cosf(brain.yaw) - spawn_input.x*sinf(brain.yaw);
+    } else if (!in_vehicle && (fabsf(move_fwd) > 0.1f || fabsf(move_left) > 0.1f)) {
         float going = brain.yaw + atan2f(move_left, move_fwd);
         float lethal = brain.stuck_escape_ticks > 0 ? motion_escape_drop(brain.stuck_streak)
             : (brain.cliff_held_ticks >= 12 && now_tick - brain.cliff_held_tick <= 45) ? 6.6f : 3.6f;
@@ -14898,7 +15115,7 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     // Objective Craft intentionally triggers a CTF Flag Juggle or an Oddball Drop-to-Fight!
     if (carried) {
         bool want_drop_carried = false;
-        if (!in_vehicle && g_game.engine == _game_engine_ctf && task.kind == _bot_task_carry) {
+        if (!spawn_exit && !in_vehicle && g_game.engine == _game_engine_ctf && task.kind == _bot_task_carry) {
             bool juggle_jump = false, juggle_drop = false;
             bool enemy_close_j = (best_enemy_unit != 0 && best_enemy_dist < 14.0f);
             bot_ctf_juggle_tick(brain, player_absolute_index, now_tick, me->unit_index, my_pos, task.pos,
@@ -15021,6 +15238,21 @@ extern "C" bool port_bot_ai_generate_action(long player_absolute_index, void *ou
     action->facing.pitch = brain.pitch;
     action->move.x = clampf(move_fwd, -1.0f, 1.0f);
     action->move.y = clampf(move_left, -1.0f, 1.0f);
+    if (port_diag_enabled()) {
+        PD_ADD(PM_BOT_ACTIONS, 1);
+        // Rotate the sampled slot and keep related decisions on the very same tick.
+        if (now_tick % 150 == bot_slot * 9) {
+            PD_EVENT(PD_BOT, bot_slot, brain.skill_tier, brain.mode, intent_kind);
+            PD_EVENT(PD_ROUTE, bot_slot, brain.route_from_node, brain.route_step_node, brain.route_goal_node);
+            if (brain.route_idx >= 0 && brain.route_idx < brain.route_len)
+                PD_EVENT(PD_PATH, bot_slot, brain.route_idx, brain.route_len, brain.route_nodes[brain.route_idx]);
+            const auto role = carried && g_director.order[bot_slot].role == _dir_carry ? _dir_carry : duty;
+            PD_EVENT(PD_TEAM, bot_slot, role ? role : job.role, role != _dir_free || advice.shared, can_coach);
+            PD_EVENT(PD_TEMPER, bot_slot, temper.bold * 100, temper.flank * 100, temper.team * 100);
+            PD_EVENT(PD_COMBAT, bot_slot, brain.focus_why, best_enemy_unit != 0, primary_trigger > 0.0f);
+            PD_EVENT(PD_OBJECTIVE, 3, bot_slot, task.kind, task.weight);
+        }
+    }
     if (bot_tele_on()) {
         auto &trace = brain.travel_trace;
         int layers = (g_surf.ready ? 1 : 0) | (places_ready() ? 2 : 0);

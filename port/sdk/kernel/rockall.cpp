@@ -2,6 +2,7 @@
 // ROCKALL_BACK_END), routing page requests through RockallBackEnd->NewArea / DeleteArea so c_fixed_memory_rockall_backend
 // keeps allocations inside the game's fixed-address arenas and maintains free-page counts.
 #include <xtl.h>
+#include "../runtime/diagnostics.h"
 #include "memory/rockall_front_end.h"
 
 class ROCKALL_BACK_END
@@ -245,13 +246,19 @@ void *ROCKALL_BACK_END::NewArea(int alignment_mask, int size, bool commit)
     if (size <= 0)
         return 0;
     DWORD type = MEM_RESERVE | (commit ? MEM_COMMIT : 0);
-    return VirtualAlloc(0, (SIZE_T)size, type, PAGE_READWRITE);
+    void *area = VirtualAlloc(0, (SIZE_T)size, type, PAGE_READWRITE);
+    if (!area) PD_ADD(PM_MEMORY_FAILURES, 1);
+    else PD_ADD(PM_GAME_ALLOC_KIB, (unsigned)size >> 10);
+    PD_EVENT(PD_ALLOCATION, 1, area != 0, size, commit);
+    return area;
 }
 
 void ROCKALL_BACK_END::DeleteArea(void *area, int size, bool release)
 {
     if (!area)
         return;
+    if (size > 0) PD_ADD(PM_GAME_FREE_KIB, (unsigned)size >> 10);
+    PD_EVENT(PD_ALLOCATION, 0, 1, size, release);
     if (release)
         VirtualFree(area, 0, MEM_RELEASE);
     else if (size > 0)

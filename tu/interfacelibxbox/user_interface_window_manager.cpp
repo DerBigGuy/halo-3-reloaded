@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // interfacelibxbox/user_interface_window_manager.obj: from the records 0x8b958 0x8c860 0x8c9a8 0x8ca78 0x8cce8 0x8d8e8 0x8dbd0 0xa0198 0x18e918 0x18ec50 0x1913a0 0x2119c0 0x46f610 0x47a4e8 0x47ec30 0x47f008 0x47f168 0x47f500 0x47f640 0x47f6d8 0x47fb10 0x4818d0 0x481e40 0x482078 0x4820f8 0x482250 0x482418 0x482480 0x4825a8 0x482628 0x482698 0x4827b8 0x4829c0 0x482a40 0x499c08 0x4ae088 0x70a550 0x70cc60
 // @address 0x75a248 ?render_globals@c_rasterizer@@2Us_rasterizer_render_globals@@A
 // @address 0x119cb88 g_controller_globals
@@ -879,6 +882,9 @@ void c_window_manager::dispose_screen(c_gui_screen_widget *screen)
     if (!screen_stacks->m_active_screens)
         return;
     long screen_index = screen->get_screen_index();
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_UI, 0, screen->m_name, -1, 1);
+#endif
     s_screen_handle *screen_handle = static_cast<s_screen_handle *>(datum_try_and_get(screen_stacks->m_active_screens, screen_index));
     if (screen_handle) {
         screen_handle->screen = 0;
@@ -1971,6 +1977,10 @@ c_gui_screen_widget *c_window_manager::load_screen(
                 screen->start_animation_at_time((e_animation_state)animation_state, -1, true);
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (screen) PD_ADD(PM_UI_CHANGES, 1);
+    PD_EVENT(PD_UI, 1, message ? message->get_screen_name() : -1, window_index, screen != 0);
+#endif
     return screen;
 }
 

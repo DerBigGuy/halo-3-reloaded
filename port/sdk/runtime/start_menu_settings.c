@@ -163,8 +163,11 @@ static const port_setting_descriptor k_kbm_rows[] = {
 };
 static const port_setting_descriptor k_privacy_rows[] = {
     { PORT_SETTING_BOT_TELEMETRY, "Bot Training Telemetry",
-      "Match Summary (default) shares gameplay and bot stats linked by player hash for bot research. Off sends nothing. Full Recording adds match playback.",
+      "Match Summary (default) shares gameplay and bot stats linked by player hash for bot research. Off sends nothing. Full Recording adds playback, route graphs, bot decisions, shot, input, timing, audio underrun and connection diagnostics.",
       { "off", "summary", "full" }, { "Off", "Match Summary", "Full Recording" } },
+    { PORT_SETTING_DIAGNOSTICS, "Game Diagnostics",
+      "Numeric crashes, hardware, timing, network and gameplay events. Local stays on this PC. Share sends reports online and can match a shared Full Recording. Restart to enable.",
+      { "off", "local", "share" }, { "Off", "Local", "Share" } },
 };
 
 #define ROW_COUNT(rows) (int)(sizeof(rows) / sizeof((rows)[0]))
@@ -174,7 +177,7 @@ static const port_settings_category k_categories[] = {
     { "Gameplay / HUD", "Field of view, crosshair position, extended colors and split-screen HUD margins.", k_gameplay_rows, ROW_COUNT(k_gameplay_rows), 0 },
     { "Audio", "Stereo or 5.1 speakers, the volume of music, dialogue, sound effects, menus and voice chat, the microphone and bot voice commands.", k_audio_rows, ROW_COUNT(k_audio_rows), 0 },
     { "Network", "System Link, port forwarding, lobby friends, campaign netcode and modded maps.", k_network_rows, ROW_COUNT(k_network_rows), 0 },
-    { "Privacy", "Choose whether to share gameplay data for bot training.", k_privacy_rows, ROW_COUNT(k_privacy_rows), 0 },
+    { "Privacy", "Choose what to record or share for bot training and game diagnostics.", k_privacy_rows, ROW_COUNT(k_privacy_rows), 0 },
     // Not in the Settings list: Game Controls' Keyboard & Mouse view (LB / RB, or Q / E, switch the views).
     { "Game Controls", "Mouse look, crouch behavior and key bindings.", k_kbm_rows, ROW_COUNT(k_kbm_rows), 1 },
 };
@@ -722,6 +725,8 @@ PORT_MS_ABI void port_settings_reset_defaults(void)
         for (int i = 0; i < k_categories[c].row_count; ++i) {
             const int setting = k_categories[c].rows[i].setting;
             if (setting < 0) continue; // game preferences have their own defaults
+            if (setting == PORT_SETTING_DIAGNOSTICS)
+                continue;
             if (setting == PORT_SETTING_BOT_TELEMETRY && !port_config_bot_telemetry())
                 continue; // Resetting gameplay preferences must preserve a privacy opt-out.
             if (!port_config_locked(setting) && port_config_set(setting, port_config_default(setting)) > 0) {

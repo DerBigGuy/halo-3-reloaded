@@ -1,3 +1,6 @@
+#if !defined(_XBOX) || defined(__clang__)
+#include "main/port_diagnostics.h"
+#endif
 // blamlibxbox/game_state.obj: from the records 0x848a8 0x19a838 0x19a840 0x19a8e0 0x19a8f0 0x19a948 0x19a960 0x19a978 0x19aa48 0x19afb8 0x19b110 0x19b2a0 0x19b310 0x19b440 0x19b518 0x19b760 0x19b970 0x19bbc0 0x19bcb0 0x19bda0 0x19be58 0x19c018 0x19c0d0 0x19c210 0x19c240 0x19c310 0x19c470 0x19c4f0 0x19c5d0 0x19c7c0 0x1d5ed8 0x1d5fd0 0x1d6028 0x1d6030 0x1d6038 0x1d60b8 0x1d6118 0x1d62a0 0x1d6468 0x1d65f0 0x1d6948 0x1e23c8 0x1ebee8 0x3c4898 0x7079c0 0x70b628
 // @address 0x8e62f8 ?g_camera_globals@@3Us_camera_globals@@A
 // @address 0x119f700 g_window_manager
@@ -985,6 +988,9 @@ void game_state_update_async_save(void *)
             &g_game_state_async_file_state.hash_done, true);
         g_game_state_async_file_state.async_task_id = result;
         if (result == -1) {
+#if !defined(_XBOX) || defined(__clang__)
+            PD_EVENT(PD_SAVE, 1, -1, 0, 0);
+#endif
             saved_game_files_cancel_async_autosave();
             finished = 1;
         }
@@ -1020,6 +1026,12 @@ void game_state_update_async_save(void *)
             __lwsync();
             g_game_state_async_file_state.slot_valid[g_game_state_async_file_state.save_slot] =
                 (g_game_state_async_file_state.save_buffer_size - written == 0);
+#if !defined(_XBOX) || defined(__clang__)
+            if (written == g_game_state_async_file_state.save_buffer_size) PD_ADD(PM_SAVES, 1);
+            else PD_ADD(PM_STORAGE_ERRORS, 1);
+            PD_EVENT(PD_SAVE, 2, g_game_state_async_file_state.save_slot, written,
+                     g_game_state_async_file_state.save_buffer_size);
+#endif
             if (g_game_state_async_file_state.slot_valid[g_game_state_async_file_state.save_slot]
                 && saved_game_files_has_prepared_async_autosave())
             {
@@ -1201,6 +1213,9 @@ extern "C" bool game_state_load_from_slot(long index, unsigned long flags)
             main_set_idle_recursion(0);
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_SAVE, 3, index, success, flags);
+#endif
     return success;
 }
 
@@ -1379,6 +1394,9 @@ static __forceinline unsigned char game_state_saved_file_valid(long index)
 // @address 0x1ab488 ?game_state_revert@@YAXK@Z
 void game_state_revert(unsigned long flags)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_CHECKPOINT, 3, game_state_globals.index, flags, game_state_globals.active);
+#endif
     bool reverted = false;
     if (game_state_globals.active && game_state_saved_file_valid(game_state_globals.index)) {
         s_game_state_header header;
@@ -1415,6 +1433,10 @@ void game_state_revert(unsigned long flags)
             }
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    PD_EVENT(PD_RESTORE, game_state_globals.index, reverted, flags, g_game_state_async_file_state.storage_mode);
+    if (!reverted) PD_EVENT(PD_BLOCK, 1, game_state_globals.index, flags, 0);
+#endif
     if (!reverted) {
         main_globals.reset_map = true;
         main_globals.reset_map_parameter = false;

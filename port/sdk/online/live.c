@@ -8,6 +8,7 @@
 #include "../kernel/storage.h"
 #include "../kernel/storage_host.h"
 #include "../runtime/port_config.h"
+#include "../runtime/diagnostics.h"
 #include "../xam/guide_ingame.h"
 #include "../xam/xam_ui.h"
 #include "../xam/xam_profile.h"
@@ -1492,7 +1493,13 @@ static int live_http_request_auth(const char *method, const char *path, const ch
     char *resp_body, unsigned int resp_cap)
 {
     const unsigned int body_len = body != 0 ? str_len(body) : 0;
-    return live_http_request_raw(method, path, body, body_len, "application/json", 0, 0, token, resp_body, resp_cap);
+    const u64 start = port_diag_enabled() ? lan_host_microseconds() : 0;
+    int status = live_http_request_raw(method, path, body, body_len, "application/json", 0, 0, token, resp_body, resp_cap);
+    if (status < 200 || status >= 400) PD_ADD(PM_HTTP_ERRORS, 1);
+    PD_EVENT(PD_LIVE, method[0] == 'G' ? 1 : method[0] == 'P' ? 2 : 3, status,
+             (lan_host_microseconds() - start) / 1000, 0);
+    (void)start;
+    return status;
 }
 
 static int live_http_request(const char *method, const char *path, const char *body, char *resp_body,
@@ -2513,6 +2520,10 @@ static void retry_achievement_uploads(u64 now);
 // The heartbeat thread: the player's heartbeat (register_player) every LIVE_HEARTBEAT_MS, and the game invites poll
 // every LIVE_INVITE_POLL_MS (twice as long after each failure to reach the server, up to LIVE_INVITE_POLL_MAX_MS; never
 // again once the server has said it keeps no invites).
+#if defined(PORT_GAME_DIAGNOSTICS)
+static void diagnostic_poll(u64 now);
+static void telemetry_retry_poll(u64 now);
+#endif
 static void heartbeat_thread(void *arg)
 {
     (void)arg;
@@ -2556,6 +2567,11 @@ static void heartbeat_thread(void *arg)
                 register_player(u, 0);
             register_local_guests(0);
             retry_achievement_uploads(now);
+#if defined(PORT_GAME_DIAGNOSTICS)
+            port_diag_watch();
+            telemetry_retry_poll(now);
+            if (u0 && port_diag_enabled()) diagnostic_poll(now);
+#endif
         }
         if (u0 && now >= next_poll && port_live_invites_supported()) {
             const int result = poll_invites();
@@ -3109,11 +3125,83 @@ static int live_gzip_compress(const u8 *src, u32 src_len, u8 *dst, u32 dst_cap, 
 
 typedef struct {
     u32 generation;
+    u32 permission;
     u32 len;
     u32 alloc_size;
     char *buf;
 } live_bot_telemetry_job;
 typedef char live_bot_telemetry_job_size[sizeof(live_bot_telemetry_job) <= PORT_LIVE_POST_MAX ? 1 : -1];
+
+#if defined(PORT_GAME_DIAGNOSTICS)
+// One transfer at a time on the existing Live worker. Crash handlers never do I/O.
+static int diagnostics_queued;
+static int diagnostics_unavailable;
+static void diagnostic_delivery(int category, int status, unsigned bytes, unsigned attempt)
+{
+    PD_ADD(PM_UPLOAD_ATTEMPTS, 1);
+    if (status >= 200 && status < 300) PD_ADD(PM_UPLOAD_SUCCESS, 1);
+    else PD_ADD(PM_UPLOAD_FAILED, 1);
+    PD_EVENT(PD_UPLOAD, category, attempt, status, bytes);
+}
+
+static PORT_MS_ABI void diagnostic_upload_job(const void *data)
+{
+    const u32 generation = *(const u32 *)data;
+    live_account account;
+    live_host_lock();
+    const int current = g_live.use_tls && g_live.users[0].generation == generation &&
+        !g_live.stop_heartbeat && snapshot_account_locked(0, &account);
+    live_host_unlock();
+    static pd_store packet;
+    static u8 gz[PD_GZIP_LIMIT];
+    int slot = -1;
+    if (current && account.token[0] && port_diag_prepare(&packet.page, (u32)(lan_host_microseconds()/1000), &slot)) {
+        u32 len = 0;
+        int status = 0;
+        const u32 bytes = PD_BYTES + port_diag_history(&packet.page, slot, packet.history) * sizeof(pd_event);
+        if (live_gzip_compress((const u8 *)&packet, bytes, gz, sizeof(gz), &len) &&
+            port_diag_enabled() && port_config_diagnostics() == 2) {
+            char response[256] = {0};
+            status = live_http_request_raw("POST", "/xlive/v1/diagnostics", gz, len,
+                "application/octet-stream", "gzip", 0, account.token, response, sizeof(response));
+            if (status == 200) {
+                const char *key = json_find_key(response, "received");
+                u32 crc = 0;
+                if (!key || !json_read_uint(key, &crc) || crc != live_crc32((const u8 *)&packet, bytes))
+                    status = 0;
+            }
+            if (status == 404) __atomic_store_n(&diagnostics_unavailable, 1, __ATOMIC_RELEASE);
+        }
+        // One worker, four immutable prior reports and one active snapshot. A retry
+        // of a rejected pending report must not be counted as a new launch.
+        static unsigned attempts[PD_PENDING + 1];
+        unsigned *counter = &attempts[slot < 0 ? PD_PENDING : (unsigned)slot];
+        if (slot >= 0 && *counter) PD_ADD(PM_UPLOAD_RETRIED, 1);
+        diagnostic_delivery(3, status, len, ++*counter);
+        if (status == 200) *counter = 0;
+        port_diag_result(slot, status);
+    }
+    __atomic_store_n(&diagnostics_queued, 0, __ATOMIC_RELEASE);
+}
+
+static void diagnostic_poll(u64 now)
+{
+    static u64 next;
+    if (now < next || __atomic_load_n(&diagnostics_unavailable, __ATOMIC_ACQUIRE) ||
+        port_config_diagnostics() != 2) return;
+    next = now + 65000000ull;
+    live_host_lock();
+    const u32 generation = g_live.users[0].generation;
+    const int ok = g_live.use_tls && g_live.users[0].signed_in;
+    live_host_unlock();
+    if (ok && !__atomic_exchange_n(&diagnostics_queued, 1, __ATOMIC_ACQ_REL))
+        port_live_post(diagnostic_upload_job, &generation, sizeof(generation));
+}
+
+#include "telemetry_retry.inl"
+#else
+#define telemetry_skip(category,reason,length) ((void)0)
+#endif
 
 static PORT_MS_ABI void bot_telemetry_upload_job(const void *data)
 {
@@ -3124,35 +3212,49 @@ static PORT_MS_ABI void bot_telemetry_upload_job(const void *data)
     const int current = !unsupported && g_live.users[0].generation == job->generation &&
         snapshot_account_locked(0, &account);
     live_host_unlock();
-    if (current && account.token[0] != 0 && job->buf != 0 && job->len > 0 && port_config_bot_telemetry() >= 1) {
+    if (current && account.token[0] != 0 && job->buf != 0 && job->len > 0 &&
+        job->permission == port_config_bot_telemetry_epoch() && port_config_bot_telemetry() >= 1) {
         char response[256];
         const int status = live_http_request_raw("POST", "/xlive/v1/bots/telemetry", job->buf, job->len,
             "application/json", 0, 0, account.token, response, sizeof(response));
+#if defined(PORT_GAME_DIAGNOSTICS)
+        diagnostic_delivery(1, status, job->len, 1);
+        if (telemetry_defer((live_retry){(u8 *)job->buf, job->len, job->alloc_size, job->generation,
+                             job->permission, 1, 0, 0, 0}, status)) return;
+        if (status < 200 || status >= 300) telemetry_skip(1, 6, job->len);
+#endif
         if (status == 404) {
             live_host_lock();
             g_live.bot_telemetry_unsupported = 1;
             live_host_unlock();
         }
-    }
+    } else telemetry_skip(1, 5, job->len);
     if (job->buf != 0 && job->alloc_size > 0)
         lan_host_pages_free(job->buf, job->alloc_size);
 }
 
 PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int len)
 {
-    if (json == 0 || len == 0 || len > LIVE_BOT_TELEMETRY_MAX_JSON || !port_live_enabled())
+    if (json == 0 || len == 0 || len > LIVE_BOT_TELEMETRY_MAX_JSON || !port_live_enabled()) {
+        telemetry_skip(1, 1, len);
         return;
+    }
     live_bot_telemetry_job job;
+    job.permission = port_config_bot_telemetry_epoch();
     live_host_lock();
     const int ok = g_live.users[0].signed_in && !g_live.bot_telemetry_unsupported;
     job.generation = g_live.users[0].generation;
     live_host_unlock();
-    if (!ok)
+    if (!ok) {
+        telemetry_skip(1, 2, len);
         return;
+    }
     const u32 alloc_size = len + 1u;
     char *copy = (char *)lan_host_pages_alloc(alloc_size);
-    if (copy == 0)
+    if (copy == 0) {
+        telemetry_skip(1, 3, len);
         return;
+    }
     __builtin_memcpy(copy, json, len);
     copy[len] = 0;
     job.len = len;
@@ -3163,11 +3265,13 @@ PORT_MS_ABI void port_live_bot_telemetry_upload(const char *json, unsigned int l
 
 typedef struct {
     u32 generation;
+    u32 permission;
     long map_id;
     u32 layout_hash;
     long engine;
     long started;
     int chunk_count;
+    int evidence;
     int duration_sec;
     int delete_after;
 } live_bot_recording_job;
@@ -3191,6 +3295,51 @@ static void format_rec_chunk_name(char *out, unsigned int cap, long map_id, long
     sb_str(&s, ".rec");
 }
 
+// The last diagnostics chunk is optional. Never sacrifice the baseline recording for it.
+static int live_pack_recording(const u8 *raw, u32 total, u32 base, u8 *gz, u32 cap, u32 *length)
+{
+    if (total < 44u)
+        return 0;
+    if (live_gzip_compress(raw, total, gz, cap, length))
+        return 1;
+#if defined(PORT_GAME_DIAGNOSTICS)
+    if (base >= 44u && base < total) PD_ADD(PM_RECORD_OMISSIONS, 1);
+    PD_EVENT(PD_CAPTURE, 4, total, base, cap);
+#endif
+    return base >= 44u && base < total && live_gzip_compress(raw, base, gz, cap, length);
+}
+
+// The graph is always last. Prefer a complete recording, then preserve the precision
+// evidence even if the graph is too large, and only then fall back to baseline playback.
+static int live_pack_with_graph(const u8 *raw, u32 total, u32 base, u32 graph_start, u8 *gz, u32 cap, u32 *length)
+{
+    if (graph_start >= 44u && graph_start < total) {
+        if (live_gzip_compress(raw, total, gz, cap, length)) return 1;
+#if defined(PORT_GAME_DIAGNOSTICS)
+        PD_EVENT(PD_CAPTURE, 7, total, graph_start, cap);
+        PD_ADD(PM_RECORD_OMISSIONS, 1);
+#endif
+        total = graph_start;
+    }
+    return live_pack_recording(raw, total, base, gz, cap, length);
+}
+
+// Atomic file writes protect each chunk independently. Confirm continuity before
+// packing the chain, including when talking to an older service.
+static int live_brec_chunk(const u8 *first, const u8 *chunk, u32 length, u32 ordinal)
+{
+    if (length < 44 || ordinal >= 64 || chunk[0] != 'B' || chunk[1] != 'R' ||
+        chunk[2] != 'E' || chunk[3] != 'C' || chunk[4] != 1 || chunk[5] ||
+        chunk[24] != ordinal || chunk[25]) return 0;
+    const u32 header = chunk[6] | ((u32)chunk[7] << 8);
+    const u32 payload = chunk[32] | ((u32)chunk[33] << 8) |
+                        ((u32)chunk[34] << 16) | ((u32)chunk[35] << 24);
+    if (header < 44 || header >= length || payload != length - header) return 0;
+    for (u32 i = 0; i < 44; ++i)
+        if ((i < 24 || (i >= 26 && i < 32) || i >= 36) && chunk[i] != first[i]) return 0;
+    return 1;
+}
+
 static PORT_MS_ABI void bot_recording_upload_job(const void *data)
 {
     const live_bot_recording_job *job = (const live_bot_recording_job *)data;
@@ -3202,27 +3351,45 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
     live_host_unlock();
 
     if (current && account.token[0] != 0 && job->chunk_count > 0 && job->chunk_count <= 64 &&
-        port_config_bot_telemetry() == 2) {
+        job->permission == port_config_bot_telemetry_epoch() && port_config_bot_telemetry() == 2) {
         u8 *raw = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_RAW);
         u8 *gz = (u8 *)lan_host_pages_alloc(LIVE_BOT_REC_MAX_GZ);
+        if (!raw || !gz) {
+            PD_ADD(PM_MEMORY_FAILURES, 1);
+            PD_EVENT(PD_ALLOCATION, 3, 0, LIVE_BOT_REC_MAX_RAW, LIVE_BOT_REC_MAX_GZ);
+        }
         if (raw != 0 && gz != 0) {
             u32 total = 0;
             int read_ok = 1;
+            u32 base_bytes = 0, graph_start = 0;
+            const int tails = !!(job->evidence & 1) + !!(job->evidence & 2);
             for (int i = 0; i < job->chunk_count; i++) {
+                if (tails && i == job->chunk_count - tails) base_bytes = total;
+                if ((job->evidence & 2) && i == job->chunk_count - 1) graph_start = total;
                 char name[96];
                 format_rec_chunk_name(name, sizeof(name), job->map_id, job->started, i);
                 unsigned int got = 0;
                 if (total >= LIVE_BOT_REC_MAX_RAW ||
                     port_storage_data_read(name, raw + total, LIVE_BOT_REC_MAX_RAW - total, &got) != 0)
                 {
-                    read_ok = 0;
+                    read_ok = base_bytes != 0;
+                    PD_EVENT(PD_CAPTURE, 5, i, job->chunk_count, read_ok);
+                    PD_ADD(PM_RECORD_OMISSIONS, 1);
+                    break;
+                }
+                if (!live_brec_chunk(raw, raw + total, got, (u32)i)) {
+                    // A malformed optional tail may be omitted. Never acknowledge an
+                    // incomplete baseline, or append a graph after a broken tail.
+                    read_ok = base_bytes != 0;
+                    PD_EVENT(PD_CAPTURE, 13, i, job->chunk_count, read_ok);
+                    PD_ADD(PM_RECORD_OMISSIONS, 1);
                     break;
                 }
                 total += got;
             }
             u32 gz_len = 0;
-            if (read_ok && total >= 44u && live_gzip_compress(raw, total, gz, LIVE_BOT_REC_MAX_GZ, &gz_len) &&
-                port_config_bot_telemetry() == 2) {
+            if (read_ok && live_pack_with_graph(raw, total, base_bytes, graph_start, gz, LIVE_BOT_REC_MAX_GZ, &gz_len) &&
+                job->permission == port_config_bot_telemetry_epoch() && port_config_bot_telemetry() == 2) {
                 char extra[64];
                 sbuf eh;
                 sb_init(&eh, extra, sizeof(extra));
@@ -3232,18 +3399,25 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
                 char response[256];
                 const int status = live_http_request_raw("POST", "/xlive/v1/bots/recordings", gz, gz_len,
                     "application/octet-stream", "gzip", extra, account.token, response, sizeof(response));
+#if defined(PORT_GAME_DIAGNOSTICS)
+                diagnostic_delivery(2, status, gz_len, 1);
+                if (telemetry_defer((live_retry){gz, gz_len, LIVE_BOT_REC_MAX_GZ, job->generation,
+                                     job->permission, 2, job->duration_sec, 0, 0}, status))
+                    gz = 0;
+                else if (status < 200 || status >= 300) telemetry_skip(2, 6, gz_len);
+#endif
                 if (status == 404) {
                     live_host_lock();
                     g_live.bot_recording_unsupported = 1;
                     live_host_unlock();
                 }
-            }
-        }
+            } else telemetry_skip(2, 4, total);
+        } else telemetry_skip(2, 3, 0);
         if (raw != 0)
             lan_host_pages_free(raw, LIVE_BOT_REC_MAX_RAW);
         if (gz != 0)
             lan_host_pages_free(gz, LIVE_BOT_REC_MAX_GZ);
-    }
+    } else telemetry_skip(2, 5, 0);
 
     if (job->delete_after) {
         for (int i = 0; i < job->chunk_count && i < 64; i++) {
@@ -3255,11 +3429,14 @@ static PORT_MS_ABI void bot_recording_upload_job(const void *data)
 }
 
 PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layout_hash, long engine, long started,
-    int chunk_count, int duration_sec, int delete_after)
+    int chunk_count, int duration_sec, int delete_after, int evidence)
 {
-    if (chunk_count <= 0 || chunk_count > 64)
+    if (chunk_count <= 0 || chunk_count > 64) {
+        telemetry_skip(2, 1, 0);
         return;
+    }
     if (!port_live_enabled()) {
+        telemetry_skip(2, 1, 0);
         if (delete_after) {
             for (int i = 0; i < chunk_count; i++) {
                 char name[96];
@@ -3270,11 +3447,13 @@ PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layou
         return;
     }
     live_bot_recording_job job;
+    job.permission = port_config_bot_telemetry_epoch();
     live_host_lock();
     const int ok = g_live.users[0].signed_in && !g_live.bot_recording_unsupported;
     job.generation = g_live.users[0].generation;
     live_host_unlock();
     if (!ok) {
+        telemetry_skip(2, 2, 0);
         if (delete_after) {
             for (int i = 0; i < chunk_count; i++) {
                 char name[96];
@@ -3289,6 +3468,7 @@ PORT_MS_ABI void port_live_bot_recording_upload(long map_id, unsigned long layou
     job.engine = engine;
     job.started = started;
     job.chunk_count = chunk_count;
+    job.evidence = evidence;
     job.duration_sec = duration_sec;
     job.delete_after = delete_after;
     port_live_post(bot_recording_upload_job, &job, sizeof(job));
@@ -4477,6 +4657,7 @@ PORT_MS_ABI int port_live_session_create(const u8 xnkid[8], u32 flags, u32 user_
     sb_char(&b, '}');
 
     int status = live_http_request("POST", "/xlive/v1/titles/" LIVE_TITLE_ID "/sessions", body, 0, 0);
+    PD_EVENT(PD_SESSION, 1, status, flags, 0);
     if (status >= 200 && status < 300) {
         if ((flags & 0x08u) != 0) {
             track_hosted_session(xnkid, 1);
@@ -4678,6 +4859,7 @@ static int session_request_with_retry(const char *method, const char *path, cons
 {
     int status = live_http_request(method, path, body, response, capacity);
     if (session_http_transient(status) && port_live_signed_in()) {
+        PD_EVENT(PD_LIVE, 4, status, 250, 1);
         live_host_sleep_ms(250);
         status = live_http_request(method, path, body, response, capacity);
     }
@@ -4717,6 +4899,8 @@ PORT_MS_ABI int port_live_session_join(const u8 xnkid[8], const u64 *xuids, cons
     sb_str(&b, "]}");
 
     int status = session_request_with_retry("POST", path, body, 0, 0);
+    PD_ADD(PM_JOINS, 1);
+    PD_EVENT(PD_JOIN, 1, status, count, status == 409);
     return (status >= 200 && status < 300) ? 0 : (status == 409 ? 1 : -1);
 }
 
@@ -4757,6 +4941,7 @@ PORT_MS_ABI int port_live_session_start(const u8 xnkid[8])
     sb_hex_bytes(&p, xnkid, 8);
     sb_str(&p, "/start");
     int status = live_http_request("POST", path, "{}", 0, 0);
+    PD_EVENT(PD_SESSION, 2, status, 0, 0);
     return (status >= 200 && status < 300) ? 0 : -1;
 }
 
@@ -4771,6 +4956,7 @@ PORT_MS_ABI int port_live_session_end(const u8 xnkid[8])
     sb_hex_bytes(&p, xnkid, 8);
     sb_str(&p, "/end");
     int status = live_http_request("POST", path, "{}", 0, 0);
+    PD_EVENT(PD_SESSION, 3, status, 0, 0);
     return (status >= 200 && status < 300) ? 0 : -1;
 }
 
@@ -4791,6 +4977,7 @@ PORT_MS_ABI int port_live_session_delete(const u8 xnkid[8])
     sb_str(&p, "/xlive/v1/titles/" LIVE_TITLE_ID "/sessions/");
     sb_hex_bytes(&p, xnkid, 8);
     int status = live_http_request("DELETE", path, 0, 0, 0);
+    PD_EVENT(PD_SESSION, 4, status, 0, 0);
     return (status >= 200 && status < 300) || status == 404 ? 0 : -1;
 }
 
@@ -4856,6 +5043,8 @@ PORT_MS_ABI int port_live_session_migrate(const u8 xnkid[8], u32 user_index, u64
         if (__builtin_memcmp(current.xnkey, previous_key, 16) != 0)
             break;
     }
+    PD_ADD(PM_MIGRATIONS, 1);
+    PD_EVENT(PD_MIGRATE, status, 0, 0, 0);
     if (status >= 200 && status < 300) {
         track_hosted_session(xnkid, 1);
         qos_listen_report(xnkid, 1);
@@ -5234,9 +5423,11 @@ PORT_MS_ABI int port_live_session_search(u32 proc_index, u32 max_results, u32 nu
     char *resp = (char *)lan_host_pages_alloc(LIVE_RESP_BUF_SIZE);
     if (!resp)
         return -1;
+    PD_ADD(PM_SEARCHES, 1);
     int status = session_request_with_retry("POST", "/xlive/v1/titles/" LIVE_TITLE_ID "/sessions/search", body, resp,
         LIVE_RESP_BUF_SIZE);
     if (status != 200) {
+        PD_EVENT(PD_SEARCH, status, proc_index, num_users, -1);
         lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
         return -1;
     }
@@ -5259,6 +5450,7 @@ PORT_MS_ABI int port_live_session_search(u32 proc_index, u32 max_results, u32 nu
         }
     }
     lan_host_pages_free(resp, LIVE_RESP_BUF_SIZE);
+    PD_EVENT(PD_SEARCH, status, proc_index, num_users, count);
     if (g_live.log_enabled) {
         char line[96];
         sbuf l;
@@ -5289,6 +5481,7 @@ static int session_lookup(const u8 xnkid[8], port_live_search_result *result_out
     if (!resp)
         return -1;
     int status = session_request_with_retry("GET", path, 0, resp, LIVE_RESP_BUF_SIZE);
+    PD_EVENT(PD_JOIN, 0, status, 0, 0);
     if (status == 200 && parse_session_object(resp, result_out)) {
         char xuid[17];
         *found_out = !owner || (account_json_string(resp, "hostXuid", xuid, sizeof(xuid)) &&
@@ -5761,6 +5954,7 @@ PORT_MS_ABI int port_live_invite_send(unsigned long long to_xuid, const unsigned
     sb_char(&b, '}');
     char resp[256];
     const int status = live_http_request("POST", "/xlive/v1/invites/send", body, resp, sizeof(resp));
+    PD_EVENT(PD_INVITE, 1, status, 0, 0);
     if (status == 404) {
         live_unsupported(&g_live.invites_unsupported, "game invites");
         return PORT_LIVE_UNSUPPORTED;
@@ -5780,6 +5974,7 @@ int port_live_invite_ack(const char *id, int accepted)
     sb_str(&b, accepted ? ",\"accepted\":true}" : ",\"accepted\":false}");
     char resp[256];
     const int status = live_http_request("POST", "/xlive/v1/invites/ack", body, resp, sizeof(resp));
+    PD_EVENT(PD_INVITE, 2, status, accepted, 0);
     if (status == 404) {
         live_unsupported(&g_live.invites_unsupported, "game invites");
         return PORT_LIVE_UNSUPPORTED;

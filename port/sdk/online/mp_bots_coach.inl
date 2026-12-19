@@ -8,30 +8,34 @@ static void director_broadcast(long now, const s_director_member *members)
     bool changed = false;
     auto *ge = game_engine_globals;
     int count = 0;
-    if (ge && ge->game_engine_index == _game_engine_oddball) {
+    const bool ball_mode = ge && ge->game_engine_index == _game_engine_oddball;
+    const bool public_delivery = ge && !(bot_sim_ab_mask() & _bot_ab_team) &&
+        (ge->game_engine_index == _game_engine_ctf || ge->game_engine_index == _game_engine_assault);
+    if (ball_mode || public_delivery) {
         // Read the current tracker, not the slower world summary. Never
         // refresh a loose position after pickup or a marker after a drop.
         for (long j = 0; j < ge->multiplayer_weapon_count && j < WORLD_ITEMS; ++j) {
             const auto &ball = ge->multiplayer_weapons[j];
             if (ball.weapon_index == NONE)
                 continue;
-            int i = count++;
-            if (d.loose_object[i] != ball.weapon_index) {
-                d.loose_object[i] = ball.weapon_index;
-                d.loose[i] = {};
-                changed = true;
-            }
             int c = ball.carrier_player_index == NONE ? -1 : (int)(ball.carrier_player_index & 0xffff);
-            changed |= d.holders[i] != c;
-            d.holders[i] = c;
-            if (c < 0) {
-                // Public loose-ball waypoint. On pickup this freezes in place.
-                real_point3d pos;
-                if (ball.carrier_unit_index == NONE && obj_tracker_pos(ball, &pos))
-                    d.loose[i] = {pos, now, _dir_drop};
-                continue;
+            if (ball_mode) {
+                int i = count++;
+                if (d.loose_object[i] != ball.weapon_index) {
+                    d.loose_object[i] = ball.weapon_index;
+                    d.loose[i] = {};
+                    changed = true;
+                }
+                changed |= d.holders[i] != c;
+                d.holders[i] = c;
+                if (c < 0) {
+                    // Public loose-ball waypoint. On pickup this freezes in place.
+                    real_point3d pos;
+                    if (ball.carrier_unit_index == NONE && obj_tracker_pos(ball, &pos))
+                        d.loose[i] = {pos, now, _dir_drop};
+                }
             }
-            if (c >= 16 || !members[c].live || !g_obj_players[c].public_waypoint ||
+            if (c < 0 || c >= 16 || !members[c].live || !g_obj_players[c].public_waypoint ||
                 g_obj_players[c].handle != ball.carrier_player_index || members[c].unit != ball.carrier_unit_index)
                 continue;
             const auto *u = (const unit_datum *)object_try_and_get_unsafe_and_verify_type(
@@ -300,6 +304,17 @@ static int director_answer(const s_director_view &v, int caller, int role, int s
             // The intent arbiter handles willingness. Rank responders by
             // availability here, without giving team preference a second vote.
             const auto &b = g_brains[p];
+            if (role == _dir_help && caller >= 0 && !(bot_sim_ab_mask() & _bot_ab_team)) {
+                const auto &mate = v.allies[caller];
+                float distance = vec_dist(v.allies[p].pos, mate.pos);
+                // A long detour will arrive after this fight. A guard can
+                // cover a nearby crossfire without abandoning its sector.
+                float reach = 7.5f + 8.0f*g_director.players[caller].fitness;
+                if (distance > reach || walk[p] > reach*1.5f ||
+                    (b.task.kind == _bot_task_guard && vec_dist_sq(b.task.pos, mate.pos) > 144.0f))
+                    walk[p] = 1e30f;
+                else walk[p] += distance*0.35f - g_director.players[p].team*1.3f;
+            }
             if (b.last_unit_index == v.allies[p].unit && b.last_shield < 0.35f && now - b.last_damage_tick <= 120)
                 walk[p] += 12.0f;
         }
@@ -355,6 +370,14 @@ static void director_coach(long now, const s_director_member *members)
                 if (d.checked[p][j] > board.checked[j])
                     board.checked[j] = d.checked[p][j];
         }
+        // The delivery board has already assigned any responder, using
+        // the same limited pool as defence and attack. Do not double book.
+        if (shared && d.strategy[side].plan.active) {
+            for (int p = 0; p < 16; ++p)
+                if (v.allies[p].live) d.advice[p] = {};
+            continue;
+        }
+        const bool tactics = shared && !(bot_sim_ab_mask() & _bot_ab_team);
         const bool slayer = g_game.engine == _game_engine_slayer;
         const bool hill = g_game.engine == _game_engine_king && g_world.hill;
         const bool ball = g_game.engine == _game_engine_oddball;
@@ -385,7 +408,7 @@ static void director_coach(long now, const s_director_member *members)
 
         // Keep scorers, carriers, returners and existing delivery formations
         // on their own jobs. The coach only uses the available teammates.
-        bool available[16] = {};
+        bool available[16] = {}, responder[16] = {};
         for (int p = 0; p < 16; ++p) {
             if (!v.allies[p].live || (!shared && p != self))
                 continue;
@@ -399,14 +422,22 @@ static void director_coach(long now, const s_director_member *members)
             bool formation = d.order[p].role && (t.directed || !(guard || t.kind == _bot_task_hunt));
             available[p] = eligible && !fighting && v.allies[p].bot && !v.allies[p].riding && !formation &&
                 p != carrier && !g_brains[p].task_carrying && !bot_order_holds(p);
-            board.busy[p] = !available[p];
-            if (!available[p])
+            responder[p] = tactics && v.allies[p].bot && !v.allies[p].riding &&
+                !d.players[p].reserved && !d.players[p].fighting && !d.players[p].recovering &&
+                d.players[p].fitness >= 0.45f &&
+                p != carrier && !g_brains[p].task_carrying && !d.order[p].role &&
+                (guard || t.kind == _bot_task_none);
+            board.busy[p] = tactics ? !responder[p] : !available[p];
+            if (!available[p] && !responder[p])
                 d.advice[p] = {};
         }
 
-        if (shared && slayer) {
+        if (shared && (slayer || tactics)) {
             // A teammate (including a human) already in a fight is the caller.
             // Assign at most one helper per reported opponent.
+            s_director_view reports = v;
+            if (tactics) for (int j = 0; j < 16; ++j)
+                reports.reports[j] = d.sides[j] == side ? s_director_report{} : director_contact(self, j, now, true);
             bool helped[16] = {};
             for (int p = 0; p < 16; ++p) {
                 if (!v.allies[p].live)
@@ -415,11 +446,19 @@ static void director_coach(long now, const s_director_member *members)
                 if (f.enemy < 0 || f.enemy >= 16 || helped[f.enemy] ||
                     f.tick < d.life[p] || f.tick < d.life[f.enemy] || !director_fresh(now, f.tick, 60))
                     continue;
+                if (tactics && (!d.players[p].fighting || team_help_value(reports, d.players, p, now, p == carrier) < 0.07f))
+                    continue;
                 s_director_trace call = {{f.enemy_pos, f.tick, _pic_told}, {}};
-                director_answer(v, p, _dir_help, f.enemy, call, board, now);
-                helped[f.enemy] = true;
+                if (director_answer(reports, p, _dir_help, f.enemy, call, board, now) >= 0)
+                    helped[f.enemy] = true;
             }
-            for (int j = 0; j < 16; ++j) {
+            if (tactics) for (int p = 0; p < 16; ++p) {
+                if (!v.allies[p].live) continue;
+                bool sent = responder[p] && board.busy[p];
+                board.busy[p] = !available[p] || sent;
+                if (!available[p] && !sent) d.advice[p] = {};
+            }
+            for (int j = 0; slayer && j < 16; ++j) {
                 const auto &t = d.radio[side][j];
                 if (!director_fresh(now, t.last.tick, 210))
                     continue;

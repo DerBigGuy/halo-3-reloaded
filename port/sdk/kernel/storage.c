@@ -10,6 +10,7 @@
 //   cache1:               utility partition 1 (autosaves, saved film snippets), mounted under .../cache1 when
 //                         utility_drive_get_mount_flags selects the dual-partition table (flag 0x10).
 #include "storage.h"
+#include "../runtime/diagnostics.h"
 #include "storage_host.h"
 #include "../runtime/port_runtime.h"
 #include "../runtime/port_config.h"
@@ -546,12 +547,26 @@ static port_dword port_storage_write_path(const char *xbox_path, const void *dat
 
 port_dword PORT_MS_ABI port_storage_write_file_durable(const char *xbox_path, const void *data, port_dword size)
 {
-    return port_storage_write_path(xbox_path, data, size, 0);
+    unsigned started = port_diag_timer();
+    port_dword status = port_storage_write_path(xbox_path, data, size, 0);
+    unsigned elapsed_us = started ? port_diag_timer() - started : 0;
+    if (started) PD_MAX(PM_STORAGE_MAX_US, elapsed_us);
+    (void)elapsed_us;
+    if (status) PD_ADD(PM_STORAGE_ERRORS, 1);
+    PD_EVENT(PD_STORAGE, 0, status, size, elapsed_us);
+    return status;
 }
 
 port_dword PORT_MS_ABI port_storage_write_file_atomic(const char *xbox_path, const void *data, port_dword size)
 {
-    return port_storage_write_path(xbox_path, data, size, 1);
+    unsigned started = port_diag_timer();
+    port_dword status = port_storage_write_path(xbox_path, data, size, 1);
+    unsigned elapsed_us = started ? port_diag_timer() - started : 0;
+    if (started) PD_MAX(PM_STORAGE_MAX_US, elapsed_us);
+    (void)elapsed_us;
+    if (status) PD_ADD(PM_STORAGE_ERRORS, 1);
+    PD_EVENT(PD_STORAGE, 1, status, size, elapsed_us);
+    return status;
 }
 
 port_dword PORT_MS_ABI port_storage_rename_replace(const char *xbox_from, const char *xbox_to)

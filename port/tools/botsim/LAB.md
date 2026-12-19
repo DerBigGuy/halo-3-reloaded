@@ -1,5 +1,7 @@
 # Offline route lab
 
+For objective roles, team snapshots and decision replay, see [Team decisions](TEAM.md).
+
 ## Run a movement scenario
 
 Use Python 3 and clang++ from the repository root. The runner compiles one temporary controller at a time. It never launches the game. This example uses a local Blackout KOTH survey.

@@ -105,7 +105,7 @@ class Cache:
         checked(all(abs(x)<1e5 for row in starts for x in row),"invalid player start")
         return starts
 
-    def markers(self):
+    def markers(self, *, spawn_only=False):
         """Static multiplayer markers, without players, pickups or a saved survey.
 
         scenario_tag.h and scenario_map_variant_types.h describe the two
@@ -134,7 +134,7 @@ class Cache:
                 index,=self.unpack(base,"h")
                 kind=kinds.get(index,-1)
                 # spawn point through juggernaut destination, as in sv_begin.
-                if 12<=kind<=23:
+                if 12<=kind<=23 and (not spawn_only or kind == 12):
                     p=self.unpack(base+8,"3f")
                     checked(all(abs(v)<1e5 for v in p),"invalid marker coordinates")
                     placed.append(p)

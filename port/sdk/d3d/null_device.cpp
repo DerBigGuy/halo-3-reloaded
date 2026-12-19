@@ -35,6 +35,7 @@
 // backed by real host allocations with populated Xenon headers (xgraphics.cpp) so the rasterizer's initialization,
 // surface-alias calculations, and CPU-side buffer locks succeed without a GPU.
 #include <xtl.h>
+#include "../runtime/diagnostics.h"
 #include <xgraphics.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3578,6 +3579,7 @@ void WINAPI D3DDevice_SynchronizeToPresentationInterval(D3DDevice *pDevice)
 
 void WINAPI D3DDevice_Present(D3DDevice *pDevice)
 {
+    port_diag_present();
     (void)pDevice;
     InterlockedIncrement(&g_vblank.swaps);
     g_vblank.swap_count = g_vblank.count;
@@ -3588,6 +3590,7 @@ void WINAPI D3DDevice_Present(D3DDevice *pDevice)
 void WINAPI D3DDevice_Swap(D3DDevice *pDevice, D3DBaseTexture *pFrontBuffer, CONST D3DVIDEO_SCALER_PARAMETERS *pParameters)
 {
     (void)pDevice; (void)pParameters;
+    port_diag_present();
     // A blocking present can straddle a blank. Count the interval from submission.
     const DWORD submitted = g_vblank.count;
     const unsigned fps = port_vk_frame_rate();
