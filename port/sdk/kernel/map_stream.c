@@ -168,6 +168,7 @@ static int advance(stream_request *r, unsigned *error, unsigned *bytes)
     }
     if (port_diag_enabled()) {
         unsigned elapsed = (unsigned)GetTickCount() - r->enqueued;
+        (void)elapsed; // unused where diagnostics are compiled out (macOS)
         PD_ADD(PM_STREAM_READS, 1);
         PD_MAX(PM_STREAM_MAX_MS, elapsed);
         PD_EVENT(PD_LOAD, elapsed, r->delivered, r->length, *error);

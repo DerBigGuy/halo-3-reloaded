@@ -14,6 +14,7 @@ extern "C" {
 #endif
 int strcmp(const char *a, const char *b);
 size_t strlen(const char *text);
+unsigned long strtoul(const char *text, char **end, int base);
 size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file);
 int _vsnprintf(char *buffer, size_t size, const char *format, __builtin_va_list arguments);
 #ifdef __cplusplus

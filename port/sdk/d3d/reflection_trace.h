@@ -4,10 +4,9 @@
 // Adds reflection_trace.glsl to a translated pixel shader (the Reflections setting): every lookup in the environment
 // maps at fetch constants 1 and 2 (environment_mapping.fx) takes the direction reflection_trace gives for it. The
 // shader pack itself stays as it is. The level of the picture it asks for goes through reflection_blur.
+#include "gpu_crt.h"
 #include "reflection_trace_spirv.h"
 #include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
 // The new code (malloc'd, *out_size bytes), or NULL when the module has no such lookup (it is then used as it is).
 static inline uint32_t *vulkan_spirv_patch_reflections(const uint32_t *code, size_t size_bytes, size_t *out_size)
