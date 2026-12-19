@@ -3264,7 +3264,9 @@ static __forceinline long tag_resource_cache_paging_lruv_new_block(
 // told by its hash, which covers the bytes as on disc. The hash alone is not enough: the 8 MB first page of 005_intro
 // matches it in both orders.
 // Reject an ambiguous failed conversion before it can enter host-order history.
-static bool tag_resource_page_relocated_to_disc_order(c_tag_resource_page_datum *page)
+enum e_relocated_page_result { _relocated_page_ready, _relocated_page_reload, _relocated_page_invalid };
+
+static e_relocated_page_result tag_resource_page_relocated_to_disc_order(c_tag_resource_page_datum *page)
 {
     const s_cache_file_header *header = &g_cache_file_globals.header;
     const void *tag_buffer = g_cache_file_globals.tag_cache_base_address;
@@ -3275,16 +3277,19 @@ static bool tag_resource_page_relocated_to_disc_order(c_tag_resource_page_datum 
         tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected)))
     {
         trace_resource_page("restore:disc", page);
-        return true;
+        return _relocated_page_ready;
     }
     trace_resource_page(known_host ? "restore:history" : "restore:probe", page);
     unsigned failed;
     if (!cache_file_resource_page_to_big_endian(header, tag_buffer, page, &failed))
     {
+        if (failed == PORT_PAGE_LAYOUT_MISMATCH)
+            return _relocated_page_reload;
         trace_resource_page("animation:reject:to_disc", page, failed);
-        return false;
+        return _relocated_page_invalid;
     }
-    return known_host || tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected);
+    return (known_host || tag_resource_cache_paging_verify_hash(page->m_page->buffer, size, expected))
+        ? _relocated_page_ready : _relocated_page_invalid;
 }
 #endif
 
@@ -3335,7 +3340,17 @@ extern "C" void tag_resource_page_table_new_page(c_tag_resource_page_table *tabl
             tag_resource_cache_paging_lruv_block(table->m_lruv_cache.m_cache, handle)->flags |= 2;
         table->set_page_state(handle, 2);
 #if !defined(_XBOX) || defined(__clang__)
-        if (!tag_resource_page_relocated_to_disc_order(&page))
+        const e_relocated_page_result result = tag_resource_page_relocated_to_disc_order(&page);
+        if (result == _relocated_page_reload)
+        {
+            // A different map can legitimately use different meshes on this
+            // page. Leave storage allocated for a fresh read without reporting
+            // a failed disc hash or publishing the partially reversed bytes.
+            trace_resource_page("restore:layout_changed", &page);
+            table->set_page_state(handle, 1);
+            return;
+        }
+        if (result == _relocated_page_invalid)
         {
             trace_resource_page("restore:failed", &page);
             reject_resource_page(table, &page);

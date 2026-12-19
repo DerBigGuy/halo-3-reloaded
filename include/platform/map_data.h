@@ -20,11 +20,13 @@ void *PORT_ENGINE_CALL port_havok_unpack_alloc_64(const void *tags, size_t bytes
 enum port_page_order { port_page_to_disc = 0, port_page_to_host = 1 };
 int PORT_ENGINE_CALL port_cache_convert_page(const void *header, const void *tags, unsigned index,
     void *data, unsigned bytes, enum port_page_order direction);
-// The first failed animation resource, or 0xffffffffu for no animation failure
-// (including maps without a conversion table). A failed page may be partially
-// converted. Discard its bytes instead of converting them again.
+// A relocated page with a different conversion layout must be read again.
+// The checked result reports this value, a failed animation resource index,
+// or 0xffffffffu for no rejection (including maps without a conversion table).
+// Rejected bytes may have been partially converted. Discard them.
+#define PORT_PAGE_LAYOUT_MISMATCH 0xfffffffeu
 int PORT_ENGINE_CALL port_cache_convert_page_checked(const void *header, const void *tags, unsigned index,
-    void *data, unsigned bytes, enum port_page_order direction, unsigned *failed_animation_resource);
+    void *data, unsigned bytes, enum port_page_order direction, unsigned *failed_resource);
 int PORT_ENGINE_CALL port_resource_trace_enabled(void);
 int PORT_ENGINE_CALL port_resource_page_is_host_order(const void *data, unsigned bytes);
 

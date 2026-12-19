@@ -249,14 +249,16 @@ static int shared_page(uint8_t *header, uint8_t *tags)
     return 0;
 }
 
-int main()
+// One zone, one resource and one primary page. All addresses are relative
+// to the same synthetic tag base in each map.
+template <size_t N>
+static void single_resource_zone(uint8_t *header, uint8_t *tags, const uint32_t (&type)[4],
+                                 unsigned control_size, const uint32_t (&fixups)[N])
 {
-    // One zone, one animation resource and one primary page. No game files.
-    constexpr unsigned base = 0x1000, frames = 38, stride = frames * 8, bytes = 32 + 4 * stride;
-    uint8_t header[0x3000] = {}, tags[0x400] = {};
+    constexpr unsigned base = 0x1000;
     put(header + 0x2e8, base);
     put(header + 0x10, base);
-    put(header + 0x18, sizeof(tags));
+    put(header + 0x18, 0x400);
     put(tags, 1);
     put(tags + 4, base + 0x20);
     put(tags + 8, 1);
@@ -266,22 +268,132 @@ int main()
     auto *zone = tags + 0x40;
     put(zone + 4, 1);
     put(zone + 8, base + 0x260);
-    const uint32_t animation_type[] = {0x09439be6, 0x3bda48b1, 0x9947ad2e, 0xa1280611};
-    memcpy(tags + 0x260, animation_type, sizeof(animation_type));
+    memcpy(tags + 0x260, type, sizeof(type));
     put(zone + 0x4c, 1);
     put(zone + 0x50, base + 0x280);
     put(tags + 0x280, 0xffff0001); // primary page 1, absent secondary
     put(zone + 0x58, 1);
     put(zone + 0x5c, base + 0x290);
     auto *entry = tags + 0x290;
-    put(entry + 0x18, 0x3c);
+    put(entry + 0x18, control_size);
     put(entry + 0x24, 0x20000000); // root at control offset 0
-    put(entry + 0x28, 2);
+    put(entry + 0x28, N / 2);
     put(entry + 0x2c, base + 0x2d0);
-    const uint32_t fixups[] = {4, 0x2000000c, 0x0c + 0x1c + 12, 0x40000000};
+    static_assert(N % 2 == 0 && sizeof(fixups) <= 0x30);
     memcpy(tags + 0x2d0, fixups, sizeof(fixups));
-    put(zone + 0x13c, 0x3c);
+    put(zone + 0x13c, control_size);
     put(zone + 0x148, base + 0x300);
+}
+
+// A lobby can keep a weapon page without having any resources on it. The
+// verifier samples the first and last KiB, missing all the geometry here.
+static int model_page()
+{
+    constexpr unsigned vertices = 1200, indices = 2048, stride = 24;
+    uint8_t header[0x3000] = {}, tags[0x400] = {};
+    uint8_t disc[4096] = {}, page[4096], moved[4096];
+    disc[vertices] = 0x12;
+    disc[vertices + 1] = 0x34;
+    disc[indices + 3] = 1;
+    disc[indices + 5] = 2;
+
+    // One vertex buffer, one index buffer and a single rigid triangle.
+    const uint32_t geometry_type[] = {0x8aeb8021, 0xf60a4164, 0x970c7091, 0x23365545};
+    constexpr unsigned vb = 0x48, ib = vb + 0x1c;
+    const uint32_t fixups[] = {
+        0x1c, 0x20000030, 0x28, 0x2000003c, 0x30, 0x20000000 + vb, 0x3c, 0x20000000 + ib,
+        vb + 20, 0x40000000 + vertices, ib + 16, 0x40000000 + indices,
+    };
+    single_resource_zone(header, tags, geometry_type, ib + 0x18, fixups);
+    auto *control = tags + 0x300;
+    put(control + 0x18, 1);
+    put(control + 0x24, 1);
+    put(control + vb, 3);
+    put(control + vb + 4, (stride << 16) | 2);
+    put(control + vb + 8, 3 * stride);
+    put(control + ib + 4, 6);
+
+    port_resource_dispose_page_history();
+    auto convert = [&](uint8_t *data, port_page_order order) {
+        return port_cache_convert_page(header, tags, 1, data, sizeof(page), order);
+    };
+    memcpy(page, disc, sizeof(page));
+    REQUIRE(convert(page, port_page_to_host));
+    REQUIRE(get(page + vertices) == 0x1234 && get(page + indices + 2) == 0x00020001);
+    REQUIRE(!memcmp(page, disc, 1024) && !memcmp(page + 3072, disc + 3072, 1024));
+    memcpy(moved, page, sizeof(page));
+
+    // The next map has no conversion entry for page 1. A fresh precache of
+    // the same page must stay in disc order, even at a recycled address.
+    put(tags + 0x280, 0xffff0002); // this map only references page 2
+    port_resource_begin_map();
+    REQUIRE(port_resource_page_is_host_order(moved, sizeof(moved)));
+    REQUIRE(convert(moved, port_page_to_disc) && convert(moved, port_page_to_host));
+    memcpy(page, disc, sizeof(page));
+    REQUIRE(convert(page, port_page_to_host));
+    port_resource_finish_relocation();
+    REQUIRE(!port_resource_page_is_host_order(page, sizeof(page)) && !memcmp(page, disc, sizeof(page)));
+
+    // Mirror the pager's decision on returning to gameplay. A lost record
+    // makes the second conversion succeed with indices 0, 256, 512.
+    put(tags + 0x280, 0xffff0001);
+    port_resource_begin_map();
+    if (port_resource_page_is_host_order(moved, sizeof(moved)))
+        REQUIRE(convert(moved, port_page_to_disc));
+    REQUIRE(convert(moved, port_page_to_host));
+    REQUIRE(convert(page, port_page_to_host));
+    port_resource_finish_relocation();
+    REQUIRE(get(moved + indices + 2) == 0x00020001 && !memcmp(moved, page, sizeof(page)));
+
+    // A snow vehicle can use fewer resources on a shared page than its
+    // standard variant. Model this with a vertex buffer but no index buffer.
+    // Both layouts pass the sampled hash and neither has an animation guard.
+    port_resource_dispose_page_history();
+    put(control + 0x24, 0);
+    memcpy(moved, disc, sizeof(moved));
+    REQUIRE(convert(moved, port_page_to_host));
+    REQUIRE(get(moved + vertices) == 0x1234 && get(moved + indices + 2) == 0x02000100);
+    put(tags + 0x280, 0xffff0002);
+    port_resource_begin_map();
+    REQUIRE(convert(moved, port_page_to_disc) && convert(moved, port_page_to_host));
+    port_resource_finish_relocation();
+    REQUIRE(port_resource_page_is_host_order(moved, sizeof(moved)));
+
+    // The incoming map needs both buffers. The pager must request a clean
+    // read instead of reversing the untouched indices and publishing them.
+    put(tags + 0x280, 0xffff0001);
+    put(control + 0x24, 1);
+    port_resource_begin_map();
+    unsigned failed;
+    REQUIRE(!port_cache_convert_page_checked(header, tags, 1, moved, sizeof(moved), port_page_to_disc, &failed));
+    REQUIRE(failed == PORT_PAGE_LAYOUT_MISMATCH);
+    port_resource_finish_relocation();
+    REQUIRE(!port_resource_page_is_host_order(moved, sizeof(moved)));
+    memcpy(moved, disc, sizeof(moved));
+    REQUIRE(convert(moved, port_page_to_host) && !memcmp(moved, page, sizeof(page)));
+
+    // Maps without a zone have no conversion table at all. Preserve known
+    // contents there too, and forget them when no subsequent map adopts them.
+    put(tags + 8, 0);
+    port_resource_begin_map();
+    REQUIRE(!convert(moved, port_page_to_host) && !convert(disc, port_page_to_host));
+    port_resource_finish_relocation();
+    REQUIRE(port_resource_page_is_host_order(moved, sizeof(moved)));
+    REQUIRE(!port_resource_page_is_host_order(disc, sizeof(disc)));
+    port_resource_begin_map();
+    port_resource_finish_relocation();
+    REQUIRE(!port_resource_page_is_host_order(moved, sizeof(moved)));
+    port_cache_release_tags(tags);
+    return 0;
+}
+
+int main()
+{
+    constexpr unsigned frames = 38, stride = frames * 8, bytes = 32 + 4 * stride;
+    uint8_t header[0x3000] = {}, tags[0x400] = {};
+    const uint32_t animation_type[] = {0x09439be6, 0x3bda48b1, 0x9947ad2e, 0xa1280611};
+    const uint32_t fixups[] = {4, 0x2000000c, 0x0c + 0x1c + 12, 0x40000000};
+    single_resource_zone(header, tags, animation_type, 0x3c, fixups);
     put(tags + 0x300, 1); // one group member
     auto *member = tags + 0x30c;
     member[8] = frames;
@@ -335,7 +447,8 @@ int main()
     REQUIRE(!other_codecs());
     REQUIRE(!shared_page(header, tags));
     port_cache_release_tags(tags);
+    REQUIRE(!model_page());
     port_resource_dispose_page_history();
-    puts("Animation rotations, static translations, relocation and page recovery passed");
+    puts("Animation data, weapon and vehicle geometry, relocation and page recovery passed");
     return 0;
 }

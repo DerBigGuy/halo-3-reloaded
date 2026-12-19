@@ -491,8 +491,10 @@ const uint8_t *resource_type_id(const s_port_resource_zone_view *view, const uin
         ? view_at(view, load_u32(view->zone + 0x08) + type * 0x1cu, 0x1c) : nullptr;
 }
 
+uint64_t page_content_hash(const void *data, uint32_t size);
+
 int swap_resource(const s_port_resource_zone_view *view, uint32_t resource_index, const s_paged_buffer paged[2],
-                  int from_be, s_port_resource_swap_stats *stats)
+                  int from_be, s_port_resource_swap_stats *stats, uint64_t *layout = nullptr)
 {
     initialize_known_structs();
     const uint8_t *entry = zone_resource(view, resource_index);
@@ -538,6 +540,20 @@ int swap_resource(const s_port_resource_zone_view *view, uint32_t resource_index
     }
     memcpy(fixups, fixup_data, fixup_count * sizeof(s_fixup));
     sort_fixups(fixups, fixup_count);
+
+    // Two maps can use different subsets of the same physical page. Identify
+    // each conversion by its control data and page-relative locations, without
+    // depending on tag indices, resource ordering or the address of the page.
+    if (layout) {
+        const uint64_t description[] = {
+            swap_type->struct_idx, root,
+            paged[0].data ? paged[0].visited_origin : UINT32_MAX,
+            paged[1].data ? paged[1].visited_origin : UINT32_MAX,
+            page_content_hash(fixup_information + data_offset, (uint32_t)data_size),
+            page_content_hash(fixups, (uint32_t)(fixup_count * sizeof(s_fixup))),
+        };
+        *layout += page_content_hash(description, sizeof(description));
+    }
 
     s_resource_walk w;
     w.t = &tables();
@@ -667,6 +683,14 @@ const s_page_index *page_index_for_view(const s_port_resource_zone_view *view)
     }
     return &g_fallback_index;
 }
+
+struct s_host_order_page {
+    uint64_t hash;
+    uint64_t layout;
+};
+
+void record_host_page(const void *data, uint32_t size, uint64_t layout);
+s_host_order_page previous_page(const void *data, uint32_t size, bool retain);
 
 } // namespace
 
@@ -807,7 +831,7 @@ extern "C" int port_resource_swap_paged_data(const s_port_resource_zone_view *vi
 }
 
 static int swap_page(const s_port_resource_zone_view *view, uint32_t page_index, void *page_data,
-                     uint32_t page_size, int from_be, s_port_resource_swap_stats *stats, unsigned *failed_animation_resource)
+                     uint32_t page_size, int from_be, s_port_resource_swap_stats *stats, unsigned *failed_resource)
 {
     g_pages_swapped = 1;
     const s_page_index *index = page_index_for_view(view);
@@ -819,7 +843,15 @@ static int swap_page(const s_port_resource_zone_view *view, uint32_t page_index,
         if (index->entries[mid].page < page_index) lo = mid + 1;
         else hi = mid;
     }
-    if (lo == index->count || index->entries[lo].page != page_index) return 1;
+    if (lo == index->count || index->entries[lo].page != page_index) {
+        // The lobby can adopt a shared weapon page without referencing any of
+        // its resources. Nothing is swapped, but its byte order must survive
+        // the lobby or the next match can swap the vertices and indices twice.
+        if (from_be) previous_page(page_data, page_size, true);
+        return 1;
+    }
+    const s_host_order_page prior = from_be ? s_host_order_page{} : previous_page(page_data, page_size, false);
+    uint64_t layout = 0;
     uint8_t *visited = (uint8_t *)calloc(((size_t)page_size + 8u) >> 3, 1);
     if (!visited) return 0;
     int ok = 1;
@@ -844,21 +876,27 @@ static int swap_page(const s_port_resource_zone_view *view, uint32_t page_index,
             paged[which].size = page_size - (uint32_t)offset;
             paged[which].visited_origin = (uint32_t)offset;
         }
-        if (!valid_segment || !swap_resource(view, resource, paged, from_be, stats)) {
+        if (!valid_segment || !swap_resource(view, resource, paged, from_be, stats, &layout)) {
             ok = 0;
             // A bad segment, control block or fixup can prevent the walk from
             // ever reaching the member. Reject those failures at the same boundary.
             const uint8_t *type = entry ? resource_type_id(view, entry) : nullptr;
             const auto *kind = type ? find_resource_type(type) : nullptr;
-            if (failed_animation_resource && kind && kind == find_type_by_name("model_animation_tag_resource")) {
-                *failed_animation_resource = resource;
+            if (failed_resource && kind && kind == find_type_by_name("model_animation_tag_resource")) {
+                *failed_resource = resource;
                 break;
             }
         }
     }
     free(visited);
-    // what a later map's page table takes over need not be converted again (port_resource_page_is_host_order)
-    if (from_be && ok) port_resource_page_mark_host_order(page_data, page_size);
+    // Reversing only the incoming map's resources cannot restore a page
+    // converted with a different layout. Discard it and read clean bytes.
+    if (prior.hash && (!ok || prior.layout != layout)) {
+        if (failed_resource && *failed_resource == UINT32_MAX)
+            *failed_resource = PORT_PAGE_LAYOUT_MISMATCH;
+        return 0;
+    }
+    if (from_be && ok) record_host_page(page_data, page_size, layout);
     return ok;
 }
 
@@ -869,13 +907,15 @@ extern "C" int PORT_MS_ABI port_resource_swap_page(const s_port_resource_zone_vi
 }
 
 extern "C" int PORT_MS_ABI port_cache_convert_page_checked(const void *header, const void *tags, unsigned index,
-    void *data, unsigned bytes, enum port_page_order direction, unsigned *failed_animation_resource)
+    void *data, unsigned bytes, enum port_page_order direction, unsigned *failed_resource)
 {
-    if (failed_animation_resource) *failed_animation_resource = 0xffffffffu;
+    if (failed_resource) *failed_resource = UINT32_MAX;
     s_port_resource_zone_view view;
-    if (!port_resource_zone_view_init(header, tags, &view))
+    if (!port_resource_zone_view_init(header, tags, &view)) {
+        if (direction == port_page_to_host) previous_page(data, bytes, true);
         return 0;
-    return swap_page(&view, index, data, bytes, direction == port_page_to_host, nullptr, failed_animation_resource);
+    }
+    return swap_page(&view, index, data, bytes, direction == port_page_to_host, nullptr, failed_resource);
 }
 
 extern "C" int PORT_MS_ABI port_cache_convert_page(const void *header, const void *tags, unsigned index,
@@ -894,14 +934,13 @@ extern "C" int PORT_MS_ABI port_resource_paged_data_is_host_order(void)
 // A page is converted once, when it becomes ready. One the loader keeps resident across a map change (precached
 // during the lobby countdown, or shared with the last map) is registered again by the next map's page table, and
 // its hash cannot always tell the two orders apart (the hash of the 8 MB first page of 005_intro matches it in
-// either order). So each conversion records the converted bytes by a 64-bit content hash, and a page whose bytes
-// hash to a recorded value is known to be in host order already. Content, not address: the page table moves pages
-// when it compacts its storage, and a recycled address may hold a fresh read.
+// either order). Record both the converted content and the layout used to convert it. The page table moves
+// pages when it compacts its storage, and a recycled address may hold a fresh read.
 
 namespace {
 
 struct s_host_order_pages {
-    uint64_t *slots; // open addressing; 0: empty
+    s_host_order_page *slots; // open addressing, zero hash means empty
     uint32_t capacity, count;
 };
 // Only the new map and the incoming relocation window can still own pages.
@@ -915,7 +954,7 @@ uint64_t page_content_hash(const void *data, uint32_t size)
     const uint8_t *p = (const uint8_t *)data;
     uint64_t hash = 0x9e3779b97f4a7c15ull ^ size;
     uint32_t i = 0;
-    for (; i + 8u <= size; i += 8u) {
+    for (; size - i >= 8u; i += 8u) {
         uint64_t word;
         memcpy(&word, p + i, 8);
         hash = (hash ^ word) * 0xff51afd7ed558ccdull;
@@ -938,19 +977,19 @@ void host_order_unlock()
     __atomic_store_n(&g_page_history_lock, 0, __ATOMIC_RELEASE);
 }
 
-bool host_order_contains(const s_host_order_pages &set, uint64_t hash)
+s_host_order_page find_host_page(const s_host_order_pages &set, uint64_t hash)
 {
-    if (!set.capacity) return false;
-    for (uint32_t i = (uint32_t)hash & (set.capacity - 1u); set.slots[i]; i = (i + 1u) & (set.capacity - 1u))
-        if (set.slots[i] == hash) return true;
-    return false;
+    if (!set.capacity) return {};
+    for (uint32_t i = (uint32_t)hash & (set.capacity - 1u); set.slots[i].hash; i = (i + 1u) & (set.capacity - 1u))
+        if (set.slots[i].hash == hash) return set.slots[i];
+    return {};
 }
 
-bool host_order_insert(uint64_t *slots, uint32_t capacity, uint64_t hash)
+bool host_order_insert(s_host_order_page *slots, uint32_t capacity, s_host_order_page page)
 {
-    for (uint32_t i = (uint32_t)hash & (capacity - 1u);; i = (i + 1u) & (capacity - 1u)) {
-        if (slots[i] == hash) return false;
-        if (slots[i] == 0) { slots[i] = hash; return true; }
+    for (uint32_t i = (uint32_t)page.hash & (capacity - 1u);; i = (i + 1u) & (capacity - 1u)) {
+        if (slots[i].hash == page.hash) return false;
+        if (!slots[i].hash) { slots[i] = page; return true; }
     }
 }
 
@@ -974,7 +1013,7 @@ extern "C" void PORT_MS_ABI port_resource_begin_map(void)
 #endif
     __atomic_store_n(&g_trace_pages, trace && trace[0] == '1' && !trace[1], __ATOMIC_RELAXED);
     host_order_lock();
-    uint64_t *expired = g_relocating_pages.slots;
+    s_host_order_page *expired = g_relocating_pages.slots;
     g_relocating_pages = g_host_order_pages;
     g_host_order_pages = {};
     host_order_unlock();
@@ -984,7 +1023,7 @@ extern "C" void PORT_MS_ABI port_resource_begin_map(void)
 extern "C" void PORT_MS_ABI port_resource_finish_relocation(void)
 {
     host_order_lock();
-    uint64_t *expired = g_relocating_pages.slots;
+    s_host_order_page *expired = g_relocating_pages.slots;
     g_relocating_pages = {};
     host_order_unlock();
     free(expired);
@@ -994,8 +1033,8 @@ extern "C" void PORT_MS_ABI port_resource_finish_relocation(void)
 extern "C" void PORT_MS_ABI port_resource_dispose_page_history(void)
 {
     host_order_lock();
-    uint64_t *current = g_host_order_pages.slots;
-    uint64_t *previous = g_relocating_pages.slots;
+    s_host_order_page *current = g_host_order_pages.slots;
+    s_host_order_page *previous = g_relocating_pages.slots;
     g_host_order_pages = {};
     g_relocating_pages = {};
     host_order_unlock();
@@ -1003,25 +1042,58 @@ extern "C" void PORT_MS_ABI port_resource_dispose_page_history(void)
     free(previous);
 }
 
-extern "C" void port_resource_page_mark_host_order(const void *page_data, uint32_t page_size)
+namespace {
+
+void record_host_order_locked(s_host_order_page page)
 {
-    if (!page_data || page_size == 0) return;
-    const uint64_t hash = page_content_hash(page_data, page_size);
-    host_order_lock();
     s_host_order_pages &set = g_host_order_pages;
     if ((set.count + 1u) * 2u > set.capacity) {
-        if (host_order_contains(set, hash)) { host_order_unlock(); return; }
+        if (find_host_page(set, page.hash).hash) return;
         const uint32_t capacity = set.capacity ? set.capacity * 2u : 4096u;
-        uint64_t *slots = (uint64_t *)calloc(capacity, sizeof(uint64_t));
-        if (!slots) { host_order_unlock(); return; }
+        s_host_order_page *slots = (s_host_order_page *)calloc(capacity, sizeof(s_host_order_page));
+        if (!slots) return;
         for (uint32_t i = 0; i < set.capacity; i++)
-            if (set.slots[i]) host_order_insert(slots, capacity, set.slots[i]);
+            if (set.slots[i].hash) host_order_insert(slots, capacity, set.slots[i]);
         free(set.slots);
         set.slots = slots;
         set.capacity = capacity;
     }
-    if (host_order_insert(set.slots, set.capacity, hash)) set.count++;
+    if (host_order_insert(set.slots, set.capacity, page)) set.count++;
+}
+
+s_host_order_page previous_page(const void *page_data, uint32_t page_size, bool retain)
+{
+    if (!page_data || !page_size) return {};
+    // Outside relocation, ordinary reads of unmapped pages need no hashing.
+    host_order_lock();
+    const bool relocating = g_relocating_pages.count != 0;
     host_order_unlock();
+    if (!relocating) return {};
+
+    // The same window may also contain fresh disc bytes. Carry forward only
+    // an exact match from the previous map, never an address or a page ID.
+    const uint64_t hash = page_content_hash(page_data, page_size);
+    host_order_lock();
+    const s_host_order_page page = find_host_page(g_relocating_pages, hash);
+    if (retain && page.hash) record_host_order_locked(page);
+    host_order_unlock();
+    return page;
+}
+
+void record_host_page(const void *page_data, uint32_t page_size, uint64_t layout)
+{
+    if (!page_data || page_size == 0) return;
+    const uint64_t hash = page_content_hash(page_data, page_size);
+    host_order_lock();
+    record_host_order_locked({hash, layout});
+    host_order_unlock();
+}
+
+} // namespace
+
+extern "C" void port_resource_page_mark_host_order(const void *page_data, uint32_t page_size)
+{
+    record_host_page(page_data, page_size, 0);
 }
 
 extern "C" int PORT_MS_ABI port_resource_page_is_host_order(const void *page_data, uint32_t page_size)
@@ -1029,7 +1101,7 @@ extern "C" int PORT_MS_ABI port_resource_page_is_host_order(const void *page_dat
     if (!page_data || page_size == 0) return 0;
     const uint64_t hash = page_content_hash(page_data, page_size);
     host_order_lock();
-    const bool found = host_order_contains(g_host_order_pages, hash) || host_order_contains(g_relocating_pages, hash);
+    const bool found = find_host_page(g_host_order_pages, hash).hash || find_host_page(g_relocating_pages, hash).hash;
     host_order_unlock();
     return found;
 }
