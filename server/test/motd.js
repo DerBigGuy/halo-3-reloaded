@@ -177,7 +177,8 @@ module.exports = async function testMotd({ call, rawStorageBytes, dir, storageDi
     assert.strictEqual(duringMaintenance.startupMotd.broadcastId, toast.id, 'maintenance remains a separate notification');
     await save({ ...message, action: 'schedule', startsAt: Date.now() + 60000 });
     const pending = (await register(startup)).startupMotd;
-    assert.ok(pending.validForMs > 0 && pending.validForMs <= 60000, 'a queued replacement limits the old popup');
+    // the server is another process: its clock may read a few milliseconds behind this one
+    assert.ok(pending.validForMs > 0 && pending.validForMs <= 60050, `a queued replacement limits the old popup (${pending.validForMs} ms)`);
     await save({ action: 'cancel' });
     await save({ action: 'stop' });
     assert.strictEqual(state.maintenance, true);

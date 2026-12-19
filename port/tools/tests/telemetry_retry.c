@@ -17,8 +17,8 @@ static struct { int use_tls, stop_heartbeat; struct { unsigned generation; } use
 static unsigned permission = 1;
 static int level = 2;
 static int lock, calls, status, frees, deliveries;
-static int PORT_MS_ABI port_config_bot_telemetry(void) { return level; }
-static unsigned PORT_MS_ABI port_config_bot_telemetry_epoch(void) { return permission; }
+int PORT_MS_ABI port_config_bot_telemetry(void) { return level; }
+unsigned PORT_MS_ABI port_config_bot_telemetry_epoch(void) { return permission; }
 static void live_host_lock(void) { assert(!lock); ++lock; }
 static void live_host_unlock(void) { assert(lock == 1); --lock; }
 static int snapshot_account_locked(int i, live_account *account)
@@ -45,7 +45,7 @@ static void diagnostic_delivery(int category, int code, unsigned n, unsigned att
     assert(n == 6 && (category == 1 || category == 2) && status == code);
     ++deliveries;
 }
-static void lan_host_pages_free(void *p, unsigned size) { assert(p && size == 8); ++frees; free(p); }
+void lan_host_pages_free(void *p, unsigned size) { assert(p && size == 8); ++frees; free(p); }
 static void port_live_post(void (PORT_MS_ABI *fn)(const void *), const void *value, unsigned size)
 {
     assert(!lock && size); fn(value);
