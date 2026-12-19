@@ -1,5 +1,6 @@
 // graphicslibxbox/render_texture_camera_view.obj: from the records 0x45db10 0x4664e8 0x466650 0x466760 0x466828 0x466870 0x466e58
 // @flags /TP /O2 /Oc
+#include "render/reflection_capture.h"
 #include "cseries/cseries.h"
 #define XVIDEO_MODE XDK_XVIDEO_MODE
 #include <xtl.h>
@@ -506,6 +507,11 @@ void c_texture_camera_view::setup_camera(const s_observer_result *observer, long
     camera->near_clip = camera_value;
     real_rectangle2d bounds;
     render_camera_build_viewport_frustum_bounds(camera, &bounds);
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_reflection_capturing) // the side of a cube is square, not 16:9
+        render_camera_build_projection(camera, &bounds, &rasterizer_projection, 1.0f);
+    else
+#endif
     render_camera_build_projection(camera, &bounds, &rasterizer_projection, tls_render_texture_camera_globals()->projection_depth);
     memcpy(&render_camera_state, camera, sizeof(render_camera));
     memcpy(&render_projection_state, &rasterizer_projection, sizeof(render_projection));

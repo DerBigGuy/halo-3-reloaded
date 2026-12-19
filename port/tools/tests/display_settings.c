@@ -175,6 +175,70 @@ static int check_context_settings(void)
     return 0;
 }
 
+static int check_graphics_quality_settings(void)
+{
+    int count = 0, graphics = -1;
+    const port_settings_category *categories = port_settings_categories(&count);
+    for (int c = 0; c < count; ++c)
+        if (!strcmp(categories[c].title, "Graphics"))
+            graphics = c;
+    CHECK(graphics >= 0);
+    int r_shadow = -1, r_ao = -1, r_cas = -1, r_material = -1, r_reflections = -1;
+    for (int r = 0; r < categories[graphics].row_count; ++r) {
+        int s = categories[graphics].rows[r].setting;
+        if (s == PORT_SETTING_SHADOW_QUALITY) r_shadow = r;
+        if (s == PORT_SETTING_AMBIENT_OCCLUSION) r_ao = r;
+        if (s == PORT_SETTING_MATERIAL_DETAIL) r_material = r;
+        if (s == PORT_SETTING_SHARPENING) r_cas = r;
+        if (s == PORT_SETTING_REFLECTIONS) r_reflections = r;
+    }
+    CHECK(r_shadow >= 0 && r_ao >= 0 && r_cas >= 0 && r_reflections >= 0);
+    // Halo 3's own behaviour is the default of each
+    CHECK(port_config_shadow_quality() == 0u);
+    CHECK(port_config_ambient_occlusion() == 0u);
+    CHECK(port_config_sharpening() == 0u);
+    CHECK(port_config_reflections() == 0u);
+    port_settings_row row;
+    CHECK(port_settings_read(graphics, r_reflections, 0, 0, 0, &row) && !strcmp(row.detail, "Original"));
+    CHECK(port_settings_change(graphics, r_reflections, 1) && port_config_reflections() == 512u);
+    CHECK(port_settings_read(graphics, r_reflections, 0, 0, 0, &row) && !strcmp(row.detail, "High (512)"));
+    CHECK(port_settings_change(graphics, r_reflections, 1) && port_config_reflections() == 1024u);
+    CHECK(port_settings_read(graphics, r_reflections, 0, 0, 0, &row) && !strcmp(row.detail, "Ultra (1024)"));
+    CHECK(port_settings_read(graphics, r_shadow, 0, 0, 0, &row) && !strcmp(row.detail, "Original"));
+    CHECK(port_settings_change(graphics, r_shadow, 1) && port_config_shadow_quality() == 1u);
+    CHECK(port_settings_read(graphics, r_shadow, 0, 0, 0, &row) && !strcmp(row.detail, "Soft"));
+    CHECK(port_settings_read(graphics, r_ao, 0, 0, 0, &row) && !strcmp(row.detail, "Off (Original)"));
+    CHECK(port_settings_change(graphics, r_ao, 1) && port_config_ambient_occlusion() == 1u);
+    CHECK(port_settings_read(graphics, r_ao, 0, 0, 0, &row) && !strcmp(row.detail, "Medium"));
+    CHECK(port_settings_change(graphics, r_ao, 1) && port_config_ambient_occlusion() == 2u);
+    CHECK(port_settings_read(graphics, r_ao, 0, 0, 0, &row) && !strcmp(row.detail, "High"));
+    CHECK(port_settings_read(graphics, r_cas, 0, 0, 0, &row) && !strcmp(row.detail, "Off (Original)"));
+    CHECK(port_settings_change(graphics, r_cas, 1) && port_config_sharpening() == 1u);
+    CHECK(port_settings_read(graphics, r_cas, 0, 0, 0, &row) && !strcmp(row.detail, "Low"));
+    CHECK(port_settings_change(graphics, r_cas, 1) && port_config_sharpening() == 2u);
+    CHECK(port_settings_read(graphics, r_cas, 0, 0, 0, &row) && !strcmp(row.detail, "Medium"));
+    CHECK(port_settings_change(graphics, r_cas, 1) && port_config_sharpening() == 3u);
+    CHECK(port_settings_read(graphics, r_cas, 0, 0, 0, &row) && !strcmp(row.detail, "High"));
+    CHECK(r_material >= 0 && port_config_material_detail() == 0u);
+    CHECK(port_settings_change(graphics, r_material, 1));
+    CHECK(port_config_material_detail() == 0u);
+    // read back from the saved halo3.ini
+    memset(&g_config, 0, sizeof(g_config));
+    port_config_init();
+    CHECK(port_config_shadow_quality() == 1u);
+    CHECK(port_config_ambient_occlusion() == 2u);
+    CHECK(port_config_sharpening() == 3u);
+    CHECK(port_config_reflections() == 1024u);
+    CHECK(port_config_material_detail() == 1u);
+    // Reset to Defaults is Halo 3's own behaviour again
+    port_settings_reset_defaults();
+    CHECK(port_config_shadow_quality() == 0u);
+    CHECK(port_config_ambient_occlusion() == 0u);
+    CHECK(port_config_sharpening() == 0u);
+    CHECK(port_config_reflections() == 0u);
+    return 0;
+}
+
 int main(void)
 {
     copy_string(ini, sizeof(ini), "[display]\nresolution = native\nres_scale = 2\n");
@@ -215,6 +279,7 @@ int main(void)
     CHECK(brightness == 3 && subtitles == 1);
     CHECK(!port_config_current_multiplayer_motion());
     CHECK(port_settings_read(display, scale, 0, 0, 0, &row) && !strcmp(row.detail, "1x (Original)"));
+    CHECK(!check_graphics_quality_settings());
     CHECK(!check_binding_edits());
     return check_context_settings();
 }

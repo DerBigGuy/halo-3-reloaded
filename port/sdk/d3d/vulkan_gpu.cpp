@@ -43,6 +43,7 @@ struct s_vulkan_gpu {
     uint32_t stats_frames, stats_dispatches, stats_by_spans, stats_by_buffers, stats_conflicts, stats_unranged;
 };
 
+static_assert(GPU_XENOS_REFLECTIONS == VULKAN_XENOS_REFLECTIONS, "the seam's xenos_features go to the backend as they are");
 static_assert(GPU_XENOS_MEMORY_VIEWS == VULKAN_XENOS_MEMORY_VIEWS, "the seam's xenos_features go to the backend as they are");
 
 s_vulkan_backend *vk(s_gpu_backend *gpu) { return ((s_vulkan_gpu *)gpu)->vk; }
@@ -1220,6 +1221,42 @@ uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_
     return vulkan_cmd_scale_image_rect(vk(gpu), vk_image(source), vk_image(destination), vulkan_gpu_native_buffer(parameters),
                                        parameters_offset, width, height);
 }
+uint32_t op_cmd_draw_pcss_shadow(s_gpu_backend *gpu, const s_gpu_graphics_state *state, s_gpu_image *scene_depth,
+                                 s_gpu_image *shadow_depth, s_gpu_image *scene_normal, s_gpu_buffer *parameters,
+                                 uint32_t parameters_offset)
+{
+    static_assert(GPU_PCSS_SHADOW_PARAMETERS_SIZE == k_vulkan_pcss_shadow_parameters_size, "pcss_shadow.hlsl's");
+    s_vulkan_graphics_state st;
+    vk_state(*state, &st);
+    return vulkan_cmd_draw_pcss_shadow(vk(gpu), &st, vk_image(scene_depth), vk_image(shadow_depth),
+                                       vk_image(scene_normal), vulkan_gpu_native_buffer(parameters), parameters_offset);
+}
+
+uint32_t op_cmd_draw_ao_shadow(s_gpu_backend *gpu, const s_gpu_graphics_state *state, s_gpu_image *scene_depth,
+                               s_gpu_image *scene_normal, s_gpu_buffer *parameters, uint32_t parameters_offset)
+{
+    static_assert(GPU_AO_SHADOW_PARAMETERS_SIZE == k_vulkan_ao_shadow_parameters_size, "deferred_ao_shadow.hlsl's");
+    s_vulkan_graphics_state st;
+    vk_state(*state, &st);
+    return vulkan_cmd_draw_ao_shadow(vk(gpu), &st, vk_image(scene_depth), vk_image(scene_normal),
+                                     vulkan_gpu_native_buffer(parameters), parameters_offset);
+}
+
+uint32_t op_cmd_dispatch_ao_raw(s_gpu_backend *gpu, s_gpu_image *scene_depth, s_gpu_image *destination,
+                                s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    static_assert(GPU_AO_SHADOW_PARAMETERS_SIZE == k_vulkan_ao_shadow_parameters_size, "deferred_ao_raw.hlsl's");
+    return vulkan_cmd_dispatch_ao_raw(vk(gpu), vk_image(scene_depth), vk_image(destination),
+                                      vulkan_gpu_native_buffer(parameters), parameters_offset, width, height);
+}
+
+uint32_t op_cmd_cas(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, s_gpu_buffer *parameters,
+                    uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    static_assert(GPU_CAS_PARAMETERS_SIZE == k_vulkan_cas_parameters_size, "cas_post.hlsl's");
+    return vulkan_cmd_cas(vk(gpu), vk_image(source), vk_image(destination), vulkan_gpu_native_buffer(parameters),
+                          parameters_offset, width, height);
+}
 
 // occlusion queries
 
@@ -1369,6 +1406,10 @@ const s_gpu_backend_ops k_ops = {
     op_cmd_pack_depth_stencil,
     op_cmd_apply_display_gamma,
     op_cmd_scale_image_rect,
+    op_cmd_draw_pcss_shadow,
+    op_cmd_draw_ao_shadow,
+    op_cmd_dispatch_ao_raw,
+    op_cmd_cas,
     op_occlusion_begin,
     op_occlusion_end,
     op_occlusion_result,

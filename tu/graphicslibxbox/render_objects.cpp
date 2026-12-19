@@ -53,6 +53,7 @@
 #include "scenario/scenario_structure_bsp_reference.h"
 #include "structures/structure_seams.h"
 #include "rasterizer/rasterizer_hdr_targets.h"
+#include "render/render_quality_settings.h"
 #include "game/game_engine_list.h"
 #include <ppcintrinsics.h>
 #include <stdlib.h>
@@ -2283,6 +2284,60 @@ static __forceinline D3DDevice *render_objects_get_device()
     return g_rasterizer_device;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// PC: the opt-in Ambient Occlusion setting. Shades the lighting already in the accumulation targets (static
+// lighting and the per-object shadows) where nearby geometry closes a surface in, before the dynamic lights and
+// everything transparent are drawn over it.
+static void render_objects_apply_ambient_occlusion(c_player_view *view)
+{
+    const unsigned int ao_mode = render_quality_ambient_occlusion();
+    if (ao_mode == 0u || render_objects_tiling_enabled())
+        return;
+    const render_projection *proj = view->get_rasterizer_projection();
+    const render_camera *cam = view->get_rasterizer_camera();
+    if (!proj || !cam)
+        return;
+    const rectangle2d *vp = &cam->window_pixel_bounds;
+    const float vw = (float)(vp->x1 - vp->x0);
+    const float vh = (float)(vp->y1 - vp->y0);
+    if (vw <= 1.0f || vh <= 1.0f || fabsf(proj->projection_matrix[3][2]) <= 1e-7f)
+        return;
+
+    // the targets the lightmap shadows before this were drawn into
+    rasterizer_main_setup_hdr_render_targets(true, true);
+    c_rasterizer::set_viewport(*vp, 0.0f, 1.0f);
+    c_rasterizer::set_scissor_rect(vp);
+    c_rasterizer::set_aliased_surface_as_texture(0, (c_rasterizer::e_surface)3);
+
+    float params[32];
+    memset(params, 0, sizeof(params));
+    // the player's window, guest pixels
+    params[0] = (float)vp->x0;
+    params[1] = (float)vp->y0;
+    params[2] = (float)vp->x1;
+    params[3] = (float)vp->y1;
+    // projection X/Y and Z/depth reconstruction
+    params[12] = proj->projection_matrix[0][0];
+    params[13] = proj->projection_matrix[1][1];
+    params[14] = proj->projection_matrix[2][0];
+    params[15] = proj->projection_matrix[2][1];
+    const float depth_i = -1.0f / proj->projection_matrix[3][2];
+    params[16] = proj->projection_matrix[2][2];
+    params[17] = proj->projection_matrix[3][2];
+    params[18] = depth_i;
+    params[19] = proj->projection_matrix[2][2] * depth_i;
+    // guest pixel -> NDC
+    params[20] = 2.0f / vw;
+    params[21] = -2.0f / vh;
+    params[22] = (float)vp->x0 * -2.0f / vw - 1.0f;
+    params[23] = (float)vp->y0 * 2.0f / vh + 1.0f;
+    params[28] = (float)ao_mode;
+    params[30] = vw;
+    params[31] = vh;
+    port_renderer_draw_ao_shadow(params, 32u);
+}
+#endif
+
 // @address 0x1745b0 ?render@c_player_view@@UAAXXZ
 void c_player_view::render()
 {
@@ -2349,6 +2404,10 @@ void c_player_view::render()
         }
         render_static_lighting();
         player_view_render_lightmap_shadows(this);
+#if !defined(_XBOX) || defined(__clang__)
+        if (g_depth_render_mode == 0)
+            render_objects_apply_ambient_occlusion(this);
+#endif
         D3DSurface *surface0 = render_objects_get_hdr_surface();
         D3DSurface *surface1 = render_objects_get_hdr_surface();
         D3DSurface *surface2 = g_rasterizer_surface_groups[3].get_specialized_surface((c_rasterizer::e_surface)3)->surface;

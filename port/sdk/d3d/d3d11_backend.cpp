@@ -4815,6 +4815,31 @@ void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 
 gpu_result op_swapchain_present(s_gpu_backend *gpu) { return swapchain_present(self_of(gpu)); }
 
+// The optional graphics passes (Soft shadows, Ambient Occlusion, Image Sharpening) have no shader model 5.0 build:
+// 0 tells the device nothing was drawn, and it draws the original picture.
+uint32_t op_cmd_draw_pcss_shadow(s_gpu_backend *, const s_gpu_graphics_state *, s_gpu_image *, s_gpu_image *,
+                                 s_gpu_image *, s_gpu_buffer *, uint32_t)
+{
+    return 0;
+}
+
+uint32_t op_cmd_draw_ao_shadow(s_gpu_backend *, const s_gpu_graphics_state *, s_gpu_image *, s_gpu_image *,
+                               s_gpu_buffer *, uint32_t)
+{
+    return 0;
+}
+
+uint32_t op_cmd_dispatch_ao_raw(s_gpu_backend *, s_gpu_image *, s_gpu_image *, s_gpu_buffer *, uint32_t, uint32_t,
+                                uint32_t)
+{
+    return 0;
+}
+
+uint32_t op_cmd_cas(s_gpu_backend *, s_gpu_image *, s_gpu_image *, s_gpu_buffer *, uint32_t, uint32_t, uint32_t)
+{
+    return 0;
+}
+
 const s_gpu_backend_ops k_ops = {
     op_destroy,
     op_wait_idle,
@@ -4912,6 +4937,10 @@ const s_gpu_backend_ops k_ops = {
     op_cmd_pack_depth_stencil,
     op_cmd_apply_display_gamma,
     op_cmd_scale_image_rect,
+    op_cmd_draw_pcss_shadow,
+    op_cmd_draw_ao_shadow,
+    op_cmd_dispatch_ao_raw,
+    op_cmd_cas,
     op_occlusion_begin,
     op_occlusion_end,
     op_occlusion_result,
@@ -4923,7 +4952,7 @@ const s_gpu_backend_ops k_ops = {
     op_cmd_blit_to_swapchain,
     op_swapchain_present,
 };
-static_assert(sizeof(k_ops) == 106 * sizeof(void *), "every operation of s_gpu_backend_ops");
+static_assert(sizeof(k_ops) == 110 * sizeof(void *), "every operation of s_gpu_backend_ops");
 
 // ---- creation ----
 

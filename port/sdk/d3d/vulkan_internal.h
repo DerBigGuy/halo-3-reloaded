@@ -273,6 +273,9 @@ enum e_vulkan_image_pass {
     k_vulkan_image_pass_smaa_weight,
     k_vulkan_image_pass_smaa_blend_f16,
     k_vulkan_image_pass_smaa_blend_u8,
+    k_vulkan_image_pass_ao_raw,         /* vulkan_cmd_dispatch_ao_raw (deferred_ao_raw.hlsl) */
+    k_vulkan_image_pass_cas_f16,        /* vulkan_cmd_cas (cas_post.hlsl) */
+    k_vulkan_image_pass_cas_u8,
     k_vulkan_image_pass_count
 };
 
@@ -355,6 +358,22 @@ struct s_vulkan_render_passes {
     uint32_t lock;           /* pipelines are made on worker threads (__atomic spin lock) */
 };
 
+enum { k_vulkan_pcss_pipelines = 8 };
+struct s_vulkan_pcss_pipeline_entry {
+    struct s_vulkan_graphics_state state;
+    struct s_vulkan_pipeline *pipeline;
+};
+struct s_vulkan_pcss_state {
+    VkShaderModule vs;
+    VkShaderModule ps;
+    VkSampler cmp_sampler;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout pipeline_layout;
+    struct s_vulkan_pcss_pipeline_entry pipelines[k_vulkan_pcss_pipelines];
+    uint32_t pipeline_count;
+    uint32_t failed;
+};
+
 struct s_vulkan_backend {
     struct s_vulkan_functions vk;
 
@@ -432,6 +451,7 @@ struct s_vulkan_backend {
     uint32_t geometry;         /* geometryShader is on */
     uint32_t clip_distance;    /* shaderClipDistance is on */
     uint32_t xenos_requested;  /* the creator asked for them */
+    uint32_t trace_reflections;       /* pixel shaders take vulkan_spirv_patch_reflections (reflection_trace.h) */
     bool xenos_abi6_supported;
     s_vulkan_bindless bindless;
     uint32_t bindless_epoch;
@@ -465,6 +485,8 @@ struct s_vulkan_backend {
     VkDeviceSize budget_added[VK_MAX_MEMORY_HEAPS];
     uint32_t budget_serial, budget_queries_left;
     struct s_vulkan_image_pass image_passes[k_vulkan_image_pass_count]; /* the backend's own compute passes */
+    struct s_vulkan_pcss_state pcss; /* pcss_shadow.hlsl deferred shadow pass */
+    struct s_vulkan_pcss_state ao_shadow; /* the Ambient Occlusion pass (deferred_ao_*.hlsl) */
 #ifdef HALO3_64BIT
     struct s_vulkan_buffer *depth_gather_buffer;
     s_vulkan_memory_block *texture_memory, *buffer_memory;

@@ -3,6 +3,7 @@
 // vulkan_pack_release is in vulkan_backend.cpp (vulkan_backend_destroy uses it, and it needs no pack).
 #include "vulkan_internal.h"
 #include "../../shaders/shader_pack.h"
+#include "reflection_trace.h"
 
 // Binds the module cache to a pack (one at a time).
 static bool attach_pack(s_vulkan_backend *backend, s_shader_pack *pack)
@@ -267,7 +268,7 @@ extern "C" s_vulkan_pipeline *vulkan_pack_compute_pipeline(s_vulkan_backend *bac
 }
 
 // Version 3 (translated Xenos microcode): the module as it is, entry point "main" (no fragment patching: the shaders
-// take their exponent biases and tile origin from xe_system, xenos_spirv_abi.h).
+// take their exponent biases and tile origin from xe_system, xenos_spirv_abi.h), but for the Reflections setting's.
 extern "C" VkShaderModule vulkan_pack_xenos_module(s_vulkan_backend *backend, s_shader_pack *pack, uint32_t module_index)
 {
     if (!attach_pack(backend, pack))
@@ -284,7 +285,11 @@ extern "C" VkShaderModule vulkan_pack_xenos_module(s_vulkan_backend *backend, s_
                        shader_pack_last_error());
             return VK_NULL_HANDLE;
         }
-        VkShaderModule module = vulkan_shader_module_create(backend, code, size);
+        size_t patched_size = 0;
+        uint32_t *patched = backend->trace_reflections ? vulkan_spirv_patch_reflections(code, size, &patched_size) : 0;
+        VkShaderModule module = vulkan_shader_module_create(backend, patched != 0 ? patched : code,
+                                                            patched != 0 ? patched_size : size);
+        free(patched);
         if (module == VK_NULL_HANDLE)
             return VK_NULL_HANDLE;
         backend->pack_modules[module_index] = module;

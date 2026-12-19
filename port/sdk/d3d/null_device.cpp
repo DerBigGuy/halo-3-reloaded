@@ -1338,6 +1338,9 @@ enum e_op
     k_op_run_command_buffer,    // command buffer, predication select
     k_op_query,                 // query, D3DISSUE_* flags
     k_op_tiling_surfaces,       // render targets [4], depth/stencil: SetSurfaces' tiling registration (in a bracket)
+    k_op_arm_pcss_shadow,       // 0 dwords (disarm) or 36 float dwords (arm PCSS deferred shadow pass)
+    k_op_draw_ao_shadow,        // 32 float dwords (the Ambient Occlusion pass)
+    k_op_reflection_apart,      // 0 or 1 (port_renderer_reflection_apart)
     k_op_count
 };
 
@@ -1994,6 +1997,20 @@ void apply_op(s_port_device *pd, DWORD op, const DWORD *a, DWORD args, DWORD sel
         apply_tiling_surfaces(pd, render_targets, static_cast<D3DSurface *>(pointer_from_address(a[4])));
         break;
     }
+    case k_op_arm_pcss_shadow:
+        if (pd->hal && gpu())
+            port_vk_arm_pcss_shadow(args >= 36 ? (const float *)a : 0, args);
+        break;
+    case k_op_reflection_apart:
+        if (pd->hal && gpu())
+            port_vk_reflection_apart((int)a[0]);
+        break;
+    case k_op_draw_ao_shadow:
+        if (pd->hal && gpu() && args >= 32) {
+            publish_draw(pd);
+            port_vk_draw_ao_shadow(&pd->draw, (const float *)a, args);
+        }
+        break;
     case k_op_run_command_buffer: {
         s_port_command_buffer *cb = port_command_buffer(static_cast<D3DCommandBuffer *>(pointer_from_address(a[0])));
         if (cb)
@@ -2321,6 +2338,15 @@ bool shell_stream(s_shell_cursor c, s_shell_plan &p, bool child)
             if (child || n != 5) return false;
             for (int i = 0; i < 5; ++i)
                 p.registered[i] = static_cast<D3DSurface *>(pointer_from_address(a[i]));
+            break;
+        case k_op_arm_pcss_shadow:
+            if (n != 0 && n != 36) return false;
+            break;
+        case k_op_draw_ao_shadow:
+            if (n != 32) return false;
+            break;
+        case k_op_reflection_apart:
+            if (n != 1) return false;
             break;
         case k_op_render_target:
             if (n != 2 || a[0] >= 4) return false;
@@ -5121,6 +5147,65 @@ void rasterizer_set_packed_blend_state(void *device, unsigned long index, unsign
     D3DBLENDSTATE blend;
     __builtin_memcpy(&blend, &state, 4);
     D3DDevice_SetBlendState((D3DDevice *)device, index, blend);
+}
+
+void PORT_MS_ABI port_renderer_arm_pcss_shadow(const float *params, unsigned int float_count)
+{
+    s_port_device *pd = &g_hal;
+    if (pd->recording != 0) {
+        if (params != 0 && float_count >= 36u) {
+            if (DWORD *a = record(pd->recording, k_op_arm_pcss_shadow, 36u))
+                __builtin_memcpy(a, params, 36u * sizeof(float));
+        } else {
+            record(pd->recording, k_op_arm_pcss_shadow, 0u);
+        }
+        return;
+    }
+    if (gpu())
+        port_vk_arm_pcss_shadow(params, float_count);
+}
+
+int PORT_MS_ABI port_renderer_reflection_begin(void *texture, const float *position)
+{
+    return gpu() ? port_vk_reflection_begin(texture, position) : -1;
+}
+int PORT_MS_ABI port_renderer_reflection_ready(void) { return gpu() ? port_vk_reflection_ready() : 0; }
+void PORT_MS_ABI port_renderer_reflection_abort(int id) { if (gpu()) port_vk_reflection_abort(id); }
+void PORT_MS_ABI port_renderer_reflection_apart(int apart)
+{
+    if (g_hal.recording != 0) {
+        if (DWORD *a = record(g_hal.recording, k_op_reflection_apart, 1u))
+            a[0] = apart != 0;
+        return;
+    }
+    if (gpu())
+        port_vk_reflection_apart(apart);
+}
+void PORT_MS_ABI port_renderer_reflection_side(int id, unsigned side, void *texture, const float *depth_to_inverse)
+{
+    s_port_vk_texture info = {};
+    if (!gpu())
+        return;
+    if (g_hal.recording == 0 && texture_info((D3DBaseTexture *)texture, &info))
+        port_vk_reflection_side(id, side, &info, depth_to_inverse);
+    else
+        port_vk_reflection_abort(id);
+}
+
+void PORT_MS_ABI port_renderer_draw_ao_shadow(const float *params, unsigned int float_count)
+{
+    if (params == 0 || float_count < 32u)
+        return;
+    s_port_device *pd = &g_hal;
+    if (recording_command(pd)) {
+        if (DWORD *a = record(pd->recording, k_op_draw_ao_shadow, 32u))
+            __builtin_memcpy(a, params, 32u * sizeof(float));
+        return;
+    }
+    if (gpu()) {
+        publish_draw(pd);
+        port_vk_draw_ao_shadow(&pd->draw, params, float_count);
+    }
 }
 
 } // extern "C"

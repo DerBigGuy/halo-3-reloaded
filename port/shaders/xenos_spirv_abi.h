@@ -114,7 +114,7 @@ static_assert(XE_V6_CHUNK_COUNT * XE_V6_CHUNK_BYTES == XE_V6_ZERO_TABLE, "ABI 6 
 #define XE_SAMPLER_LINEAR_MIP_LINEAR 4 /* mag = min = mip (= volume) = linear */
 #define XE_SAMPLER_NO_ANISO 5         /* anisotropy off (no computed LOD / AnisoFilter=disabled) */
 
-/* std140, 288 bytes */
+/* std140, 288 bytes, and the 96 only a shader patched for the Reflections setting declares (reflection_trace.glsl) */
 #define XE_CLIP_PLANES 6
 /* xe_system.alpha_test[2] (xenos.h SYS_FLAG_*): XE_SYS_FLAG_POINT_PRIMITIVE = the draw is a point list (the pixel
  * shader's param gen register gets the point sprite coordinates in zw and a negative y, as the Xenos PsParamGen) */
@@ -141,7 +141,15 @@ typedef struct xe_system {
                                      z: the factor buffer's Xenos Endian (uint bits), for the tessellation helpers */
     float clip_planes[XE_CLIP_PLANES][4]; /* 192 user clip planes in clip space (D3DRS_CLIPPLANEENABLE); a disabled
                                      plane is all zero (distance 0: never clipped) */
+    /* 288 XeReflection, in the reflections' space (the world's with y negated): the camera ray of a fragment at
+     * (x, y), unit depth: ray[0] * x + ray[1] * y + ray[2]; for the environment maps at fetch constants 1 and 2, the
+     * camera from the place the picture was taken (w: 0 without distances, else 1 + the levels down to the stored size, at least 128)
+     * and the distances' address. ray[0].w, ray[1].w: the last level each map may be blurred to */
+    float reflection_ray[3][4];
+    float reflection_eye[2][4];
+    uint32_t reflection_depths[2][2];
 } xe_system;
+#define XE_SYSTEM_REFLECTION_ROW 18u /* its first 16-byte row, of 6 */
 
 typedef struct xe_bool_loop {
     uint32_t bools[8];        /* bit i = Xenos b# i (VS 0-127, PS 128-255) */

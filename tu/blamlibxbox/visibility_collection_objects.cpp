@@ -29,6 +29,7 @@
 #include "objects/object_cluster_payload.h"
 #include "visibility/visibility_collection_objects_imports.h"
 #include "render/views/lightmap_shadows_view.h"
+#include "render/reflection_capture.h"
 
 union visibility_position_words
 {
@@ -158,6 +159,12 @@ static __forceinline bool visibility_collection_objects_is_object_shadow_visible
 // @address 0x169260 ?object_try_and_add_to_collection@c_visibility_collection@@IAAXJJPBUs_object_cluster_payload@@@Z
 void c_visibility_collection::object_try_and_add_to_collection(long object_index, long cluster_index, const s_object_cluster_payload *payload)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    // the level's own scenery: not what Forge places and moves, its spawn points' markers among it
+    if (g_reflection_capturing && (payload->object_type != 6 || // _object_type_scenery
+            ((object_datum *)object_get_and_verify_type(object_index, -1))->multiplayer_properties.offset != -1))
+        return;
+#endif
     if (visibility_collection_objects_object_unmarked(object_index))
     {
         bool lit = true;

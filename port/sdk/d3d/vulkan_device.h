@@ -491,6 +491,15 @@ int PORT_MS_ABI port_vulkan_dispatch_explicit_compute(const struct s_port_vk_com
  * when the export begins (the Xbox record size), 0 if none. Only export slot 0 is modelled. */
 /* Pre-HUD post-tonemap anti-aliasing (FXAA / SMAA) on the currently bound color render target 0 over [x0,y0,x1,y1). */
 void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1);
+void PORT_MS_ABI port_vk_arm_pcss_shadow(const float *params, uint32_t float_count);
+/* The Reflections setting (reflections.h). */
+int PORT_MS_ABI port_vk_reflection_begin(const void *key, const float position[3]);
+int PORT_MS_ABI port_vk_reflection_ready(void);
+void PORT_MS_ABI port_vk_reflection_side(int id, uint32_t side, const struct s_port_vk_texture *texture,
+                                         const float depth_to_inverse[2]);
+void PORT_MS_ABI port_vk_reflection_abort(int id);
+void PORT_MS_ABI port_vk_reflection_apart(int apart);
+void PORT_MS_ABI port_vk_draw_ao_shadow(const struct s_port_vk_draw *draw, const float *params, uint32_t float_count);
 void PORT_MS_ABI port_vk_begin_export(uint32_t index, const void *base, uint32_t size, uint32_t xbox_stride);
 /* D3DDevice_BeginExport of a texture (the tiled screenshot: rasterizer_export_screenshot_tile exports each tile's pixels
  * from its pixel shader into the screenshot buffer, which a LIN_A8R8G8B8 header describes): port_vk_begin_export over

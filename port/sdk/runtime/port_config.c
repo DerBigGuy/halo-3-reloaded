@@ -71,8 +71,13 @@ static const char *const k_renderers[] = { "auto", "vulkan", 0 }; // Direct3D is
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_antialiasings[] = { "off", "fxaa", "smaa", 0 };
+static const char *const k_sharpenings[] = { "off", "low", "medium", "high", 0 };
 static const char *const k_aspect_ratios[] = { "auto", "16:9", "16:10", "21:9", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
+static const char *const k_material_details[] = { "original", "enhanced", 0 };
+static const char *const k_shadow_qualities[] = { "original", "soft", 0 };
+static const char *const k_ambient_occlusions[] = { "off", "medium", "high", 0 };
+static const char *const k_reflections[] = { "original", "512", "1024", 0 };
 static const char *const k_bot_backfill_modes[] = { "normal", "delay", "off", 0 };
 static const char *const k_diagnostic_modes[] = { "off", "local", "share", 0 };
 static const char *const k_bot_telemetry_modes[] = { "off", "summary", "full", 0 };
@@ -121,8 +126,18 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "anisotropic texture filtering: 0 (original), 4 (4x), 8 (8x), or 16 (16x)" },
     { k_section_display, "antialiasing", "HALO3_AA", k_kind_choice, 1, 0, 0, k_antialiasings, "off",
       "anti-aliasing of the 3D scene before the HUD is drawn: off (original), fxaa, or smaa (Vulkan)" },
+    { k_section_display, "sharpening", "HALO3_SHARPENING", k_kind_choice, 1, 0, 0, k_sharpenings, "off",
+      "sharpening of the 3D scene before the HUD is drawn: off (original), low, medium, or high" },
+    { k_section_display, "material_detail", "HALO3_MATERIAL_DETAIL", k_kind_choice, 0, 0, 0, k_material_details, "original",
+      "close-up relief on signed BC5 and CTX1 textures: original or enhanced (restart)" },
     { k_section_display, "shadow_resolution", "HALO3_SHADOW_RES", k_kind_choice, 0, 0, 0, k_shadow_resolutions, "1024",
       "shadow map resolution: 512 (original), 1024 (high), or 2048 (ultra)" },
+    { k_section_display, "shadow_quality", "HALO3_SHADOW_QUALITY", k_kind_choice, 1, 0, 0, k_shadow_qualities, "original",
+      "object shadows: original, or soft (smooth edges that widen with distance, kept further out and on more objects)" },
+    { k_section_display, "ambient_occlusion", "HALO3_AMBIENT_OCCLUSION", k_kind_choice, 1, 0, 0, k_ambient_occlusions, "off",
+      "shading in corners and where objects meet the ground: off (original), medium, or high" },
+    { k_section_display, "reflections", "HALO3_REFLECTIONS", k_kind_choice, 1, 0, 0, k_reflections, "original",
+      "reflections in metal and glass: original, 512 (high), or 1024 (ultra); Vulkan, restart after turning it on" },
     { k_section_display, "splitscreen_quality", "HALO3_SPLITSCREEN_QUALITY", k_kind_flag, 1, 0, 0, 0, "1",
       "split-screen graphics quality: 0 (original console reductions) or 1 (full single-player quality)" },
     { k_section_display, "splitscreen_symmetric_hud", "HALO3_SPLITSCREEN_SYMMETRIC_HUD", k_kind_flag, 1, 0, 0, 0, "1",
@@ -251,8 +266,12 @@ static int exported(int setting)
     // [engine] reads the launch snapshot directly, even when Settings has a pending change.
     return k_settings[setting].section < k_section_input &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
-           setting != PORT_SETTING_ANTIALIASING && setting != PORT_SETTING_ASPECT_RATIO &&
-           setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
+           setting != PORT_SETTING_ANTIALIASING &&
+           setting != PORT_SETTING_SHARPENING && setting != PORT_SETTING_ASPECT_RATIO &&
+           setting != PORT_SETTING_MATERIAL_DETAIL &&
+           setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SHADOW_QUALITY &&
+           setting != PORT_SETTING_AMBIENT_OCCLUSION && setting != PORT_SETTING_REFLECTIONS &&
+           setting != PORT_SETTING_SPLITSCREEN_QUALITY &&
            setting != PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD && setting != PORT_SETTING_FIELD_OF_VIEW &&
            setting != PORT_SETTING_EXTENDED_COLORS &&
            setting != PORT_SETTING_CROSSHAIR_POSITION && setting != PORT_SETTING_MIC_DEVICE &&
@@ -308,6 +327,8 @@ static struct {
 static volatile char g_save_busy; // one port_config_save at a time (g_file, g_text)
 static char g_file[CONFIG_FILE_MAX];
 static char g_text[CONFIG_TEXT_MAX];
+static unsigned int g_quality_cache[4];
+static unsigned long g_quality_revision;
 
 static void config_lock(void)
 {
@@ -1237,6 +1258,7 @@ void port_config_init(void)
 {
     if (g_config.initialized)
         return;
+    __atomic_store_n(&g_quality_revision, 0ul, __ATOMIC_RELEASE);
     read_release_version();
     // 1. what the launch set, and the defaults
     for (int i = 0; i < PORT_SETTING_COUNT; i++) {
@@ -1574,21 +1596,58 @@ PORT_MS_ABI unsigned int port_config_antialiasing(void)
     return same(value, "fxaa") ? 1u : same(value, "smaa") ? 2u : 0u;
 }
 
-PORT_MS_ABI unsigned int port_config_shadow_resolution(void)
+static void launch_choice(enum port_setting setting, char *value)
 {
     // applies at the next launch (live = 0): read the launch value once initialized
-    char value[PORT_CONFIG_VALUE];
     if (!__atomic_load_n(&g_config.initialized, __ATOMIC_ACQUIRE)) {
-        const char *v = variable_of(PORT_SETTING_SHADOW_RES);
-        if (v == 0 || !normalize_string(PORT_SETTING_SHADOW_RES, v, value))
-            copy_string(value, PORT_CONFIG_VALUE, k_settings[PORT_SETTING_SHADOW_RES].fallback);
+        const char *v = variable_of(setting);
+        if (v == 0 || !normalize_string(setting, v, value))
+            copy_string(value, PORT_CONFIG_VALUE, k_settings[setting].fallback);
     } else {
         config_lock();
-        copy_string(value, PORT_CONFIG_VALUE, g_config.launch[PORT_SETTING_SHADOW_RES]);
+        copy_string(value, PORT_CONFIG_VALUE, g_config.launch[setting]);
         config_unlock();
     }
+}
+
+PORT_MS_ABI unsigned int port_config_material_detail(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    launch_choice(PORT_SETTING_MATERIAL_DETAIL, value);
+    return same(value, "enhanced") ? 1u : 0u;
+}
+
+PORT_MS_ABI unsigned int port_config_shadow_resolution(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    launch_choice(PORT_SETTING_SHADOW_RES, value);
     return same(value, "512") ? 512u : same(value, "2048") ? 2048u : 1024u;
 }
+
+static const unsigned int *quality_settings_now(void)
+{
+    const unsigned long revision = port_config_revision() + 1;
+    if (__atomic_load_n(&g_quality_revision, __ATOMIC_ACQUIRE) != revision) {
+        char shadow[PORT_CONFIG_VALUE], ao[PORT_CONFIG_VALUE], sharpening[PORT_CONFIG_VALUE], reflections[PORT_CONFIG_VALUE];
+        config_lock();
+        current(PORT_SETTING_SHADOW_QUALITY, shadow);
+        current(PORT_SETTING_AMBIENT_OCCLUSION, ao);
+        current(PORT_SETTING_SHARPENING, sharpening);
+        current(PORT_SETTING_REFLECTIONS, reflections);
+        config_unlock();
+        g_quality_cache[3] = same(reflections, "1024") ? 1024u : same(reflections, "512") ? 512u : 0u;
+        g_quality_cache[0] = same(shadow, "soft") ? 1u : 0u;
+        g_quality_cache[1] = same(ao, "high") ? 2u : same(ao, "medium") ? 1u : 0u;
+        g_quality_cache[2] = same(sharpening, "high") ? 3u : same(sharpening, "medium") ? 2u : same(sharpening, "low") ? 1u : 0u;
+        __atomic_store_n(&g_quality_revision, revision, __ATOMIC_RELEASE);
+    }
+    return g_quality_cache;
+}
+
+PORT_MS_ABI unsigned int port_config_shadow_quality(void) { return quality_settings_now()[0]; }
+PORT_MS_ABI unsigned int port_config_ambient_occlusion(void) { return quality_settings_now()[1]; }
+PORT_MS_ABI unsigned int port_config_sharpening(void) { return quality_settings_now()[2]; }
+PORT_MS_ABI unsigned int port_config_reflections(void) { return quality_settings_now()[3]; }
 
 PORT_MS_ABI int port_config_splitscreen_full_quality(void) { return flag_now(PORT_SETTING_SPLITSCREEN_QUALITY, 1); }
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void) { return flag_now(PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, 1); }

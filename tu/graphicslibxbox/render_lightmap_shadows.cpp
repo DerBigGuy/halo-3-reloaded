@@ -75,6 +75,10 @@
 #include "render/render_structure_globals_types.h"
 #include "rasterizer/xenon/xenon_matrix.h"
 #include "render/render_camera_projection.h"
+#include "render/render_quality_settings.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "platform/renderer.h"
+#endif
 
 struct s_render_object_first_person_globals;
 struct object_datum;
@@ -896,6 +900,19 @@ void c_lightmap_shadows_view::submit_visibility_and_render(float shadow_fade, fl
 {
     real_vector4d front_color, back_color;
     long quality;
+#if !defined(_XBOX) || defined(__clang__)
+    // PC: Shadow Quality (Soft) asks for the cinematics' 4x4 filter, which its own shader then stands in for
+    const unsigned int shadow_quality = render_quality_shadow_mode();
+    if (inl_cinematic_in_progress() || rasterizer_tiling_get_state()->enabled ||
+        shadow_quality != _port_shadow_quality_original)
+        quality = 3;
+    else if (scale >= 1.0f)
+        quality = 2;
+    else if (scale > 0.18f)
+        quality = 1;
+    else
+        quality = 0;
+#else
     if (inl_cinematic_in_progress() || rasterizer_tiling_get_state()->enabled)
         quality = 3;
     else if (scale >= 1.0f)
@@ -904,6 +921,7 @@ void c_lightmap_shadows_view::submit_visibility_and_render(float shadow_fade, fl
         quality = 1;
     else
         quality = 0;
+#endif
     long size = (long)((float)c_rasterizer::render_globals.shadow_size * scale);
 #if !defined(_XBOX) || defined(__clang__)
     size = PIN(size, 16, c_rasterizer::render_globals.shadow_size);
@@ -1112,7 +1130,42 @@ void c_lightmap_shadows_view::submit_visibility_and_render(float shadow_fade, fl
         c_rasterizer::set_sampler_address_mode(
             2, c_rasterizer::_sampler_address_clamp, c_rasterizer::_sampler_address_clamp, c_rasterizer::_sampler_address_clamp);
         c_rasterizer::set_sampler_filter_mode(2, c_rasterizer::_sampler_filter_mode_point);
+#if !defined(_XBOX) || defined(__clang__)
+        if (shadow_quality == _port_shadow_quality_soft && !g_debug_shadow_bounds_solid)
+        {
+            // PC: Shadow Quality Soft. The renderer draws this box with its own pixel shader (pcss_shadow.hlsl), given
+            // what this one is given (c1..c5, c8..c11) and the world size of the shadow map, which sets how wide an edge is.
+            float pcss_params[36];
+            memcpy(&pcss_params[0], &screen_to_shadow, 12 * sizeof(float));
+            memcpy(&pcss_params[12], &fog[0], 8 * sizeof(float));
+            pcss_params[20] = viewport_transform.i;
+            pcss_params[21] = viewport_transform.j;
+            pcss_params[22] = viewport_transform.k;
+            pcss_params[23] = viewport_transform.l;
+            pcss_params[24] = depth.i;
+            pcss_params[25] = depth.j;
+            pcss_params[26] = texture_scale;
+            pcss_params[27] = 1.0f / (float)c_rasterizer::render_globals.shadow_size;
+            pcss_params[28] = direction.i;
+            pcss_params[29] = direction.j;
+            pcss_params[30] = direction.k;
+            pcss_params[31] = shadow_fade;
+            // world units a unit of shadow depth spans, and across the map (the shadow camera is orthographic)
+            pcss_params[32] = 1.0f / MAX(fabsf(shadow_projection->projection_matrix[2][2]), 1e-6f);
+            pcss_params[33] = 2.0f / MAX(fabsf(shadow_projection->projection_matrix[0][0]), 1e-6f);
+            pcss_params[34] = 0.0f;
+            pcss_params[35] = 0.0f;
+            port_renderer_arm_pcss_shadow(pcss_params, 36u);
+            render_lightmap_shadows_draw_bounds();
+            port_renderer_arm_pcss_shadow(0, 0u);
+        }
+        else
+        {
+            render_lightmap_shadows_draw_bounds();
+        }
+#else
         render_lightmap_shadows_draw_bounds();
+#endif
     }
     D3DDevice_SetRenderState_ClipPlaneEnable(c_rasterizer::get_device(), 0);
     c_rasterizer::set_stencil_mode(c_rasterizer::_stencil_mode_off);
@@ -1189,6 +1242,21 @@ void c_lightmap_shadows_view::render(long ignored_object_index)
         }
         if (!inl_cinematic_in_progress())
         {
+#if !defined(_XBOX) || defined(__clang__)
+            // PC: Shadow Quality above Original lets twice as many objects keep a shadow before the range pulls in
+            long maximum_shadow_count = g_player_render_tuning.maximum_shadow_count;
+            if (render_quality_shadow_mode() != _port_shadow_quality_original)
+                maximum_shadow_count *= 2;
+            float reduce = g_shadow_reduce_distance_scale;
+            if (shadow_count > maximum_shadow_count * 2)
+                g_shadow_fade_distance_scale *= 1.1f;
+            else if (shadow_count > maximum_shadow_count)
+                g_shadow_fade_distance_scale *= reduce;
+            else if (shadow_count < maximum_shadow_count - 1)
+                g_shadow_fade_distance_scale = g_shadow_fade_distance_scale * 0.99f + (1.0f - 0.99f);
+            if (!(g_shadow_fade_distance_scale > 1.0f))
+                g_shadow_fade_distance_scale = 1.0f;
+#else
             float reduce = g_shadow_reduce_distance_scale;
             if (shadow_count > g_player_render_tuning.maximum_shadow_count * 2)
                 g_shadow_fade_distance_scale *= 1.1f;
@@ -1198,6 +1266,7 @@ void c_lightmap_shadows_view::render(long ignored_object_index)
                 g_shadow_fade_distance_scale = g_shadow_fade_distance_scale * 0.99f + (1.0f - 0.99f);
             if (!(g_shadow_fade_distance_scale > 1.0f))
                 g_shadow_fade_distance_scale = 1.0f;
+#endif
         }
     }
 }

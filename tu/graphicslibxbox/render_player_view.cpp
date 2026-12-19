@@ -31,6 +31,10 @@
 #include "render/render_lights.h"
 #include "gpu_particle/gpu_particle_globals.h"
 #include "cseries/long_sort.h"
+#include "platform/renderer.h"
+#include "render/reflection_capture.h"
+#include "render/render_quality_settings.h"
+#include "render/render_texture_camera_view_globals.h"
 #include "memory/tls_data_arrays.h"
 #include "rasterizer/rasterizer_device_globals.h"
 #include "render/render_objects_globals.h"
@@ -86,6 +90,7 @@ class c_object_renderer;
 #include "cache/cache_files.h"
 #include "render/render_visibility_collection.h"
 #include "scenario/scenario.h"
+#include "scenario/scenario_access.h"
 #include "effects/effects_particle_system_entry_types.h"
 #include "rasterizer/occlusion_query_types.h"
 #include "effects/effects_particle_system_list_types.h"
@@ -1617,6 +1622,70 @@ static __forceinline void render_player_view_set_texture_camera_rendered()
 
 
 
+#if !defined(_XBOX) || defined(__clang__)
+s_reflection_note g_reflection_notes[k_maximum_reflection_notes];
+long g_reflection_note_count;
+bool g_reflection_capturing;
+
+// The picture being taken. A side is drawn for a few frames before it is read, so the textures it shows are loaded.
+static struct
+{
+    bool active;
+    long id, side, drawn, structure_bsp_index, scenario_index, steady;
+    real_point3d position;
+} g_reflection_capture;
+
+// What to draw this frame for the Reflections setting: false for nothing.
+static bool render_player_view_next_reflection_side(long size)
+{
+    // How long each has been in use as it is: a texture header may have just been given to another picture, and the
+    // renderer learns which picture it holds when it draws it, a few frames behind.
+    static s_reflection_note previous[k_maximum_reflection_notes];
+    static long previous_count;
+    const long notes = g_reflection_note_count;
+    g_reflection_note_count = 0;
+    for (long i = 0; i < notes; i++)
+        for (long j = 0; j < previous_count; j++)
+            if (previous[j].texture == g_reflection_notes[i].texture && previous[j].bitmap_index == g_reflection_notes[i].bitmap_index &&
+                previous[j].structure_bsp_index == g_reflection_notes[i].structure_bsp_index)
+                g_reflection_notes[i].frames = previous[j].frames + 1;
+    for (long i = 0; i < notes; i++)
+        previous[i] = g_reflection_notes[i];
+    previous_count = notes;
+    if (g_reflection_capture.scenario_index != global_scenario_index || notes == 0 || size == 0 ||
+        (cinematic_globals && cinematic_globals->in_progress)) // a cinematic changes every camera's angle
+    {
+        g_reflection_capture.scenario_index = global_scenario_index;
+        g_reflection_capture.steady = 0;
+    }
+    else if (g_reflection_capture.steady < 60) // a level just entered is still loading
+        g_reflection_capture.steady++;
+    if (g_reflection_capture.active &&
+        (g_reflection_capture.steady == 0 || !structure_bsp_is_active(g_reflection_capture.structure_bsp_index)))
+    {
+        port_renderer_reflection_abort(g_reflection_capture.id);
+        g_reflection_capture.active = false;
+    }
+    if (g_reflection_capture.steady < 60 || !port_renderer_reflection_ready())
+        return false;
+    if (g_reflection_capture.active && g_reflection_capture.side == 6)
+        g_reflection_capture.active = false;
+    for (long i = 0; i < notes && !g_reflection_capture.active; i++)
+    {
+        if (g_reflection_notes[i].frames < 10)
+            continue;
+        g_reflection_capture.id = port_renderer_reflection_begin(g_reflection_notes[i].texture, &g_reflection_notes[i].position.x);
+        if (g_reflection_capture.id < 0)
+            continue;
+        g_reflection_capture.active = true;
+        g_reflection_capture.side = g_reflection_capture.drawn = 0;
+        g_reflection_capture.structure_bsp_index = g_reflection_notes[i].structure_bsp_index;
+        g_reflection_capture.position = g_reflection_notes[i].position;
+    }
+    return g_reflection_capture.active;
+}
+#endif
+
 // @address 0x162940 ?create_frame_textures@c_player_view@@QAAXJ@Z
 void c_player_view::create_frame_textures(long view_index)
 {
@@ -1682,6 +1751,59 @@ void c_player_view::create_frame_textures(long view_index)
             render_player_view_set_texture_camera_rendered();
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (render_player_view_texture_camera_rendered())
+        return;
+    const long size = (long)render_quality_reflection_size();
+    if (!render_player_view_next_reflection_side(size))
+        return;
+    // a cube's sides, as the environment mapping shaders look them up (they negate y)
+    static const real_vector3d k_side_forward[6] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, -1, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    static const real_vector3d k_side_up[6] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, -1 }, { 0, 0, 1 }, { 0, -1, 0 }, { 0, -1, 0 } };
+    const long side_target_index = render_player_view_get_frame_texture_target(_render_target_type_texture_camera, size, size, "reflection");
+    if (side_target_index == -1)
+        return;
+    s_observer_result side_observer = {};
+    side_observer.position = g_reflection_capture.position;
+    side_observer.forward = k_side_forward[g_reflection_capture.side];
+    side_observer.up = k_side_up[g_reflection_capture.side];
+    side_observer.horizontal_field_of_view = side_observer.vertical_field_of_view = 1.5707964f;
+    side_observer.field_of_view_scale = 1.0f;
+    s_dynamic_render_target *side_target = render_player_view_get_dynamic_target(side_target_index);
+    c_texture_camera_view side_view;
+    side_view.set_render_flags(188);
+    side_view.set_render_target(side_target->accumulation_texture, side_target->albedo_texture, side_target->normal_texture, -1, (c_rasterizer::e_surface)3);
+    side_view.set_render_target(side_target->accumulation_surface, side_target->albedo_surface, side_target->normal_surface, -1, side_target->depth_surface);
+    g_reflection_capturing = true;
+    side_view.setup_camera(&side_observer, -1);
+    c_player_view *side_previous_view = c_player_view::get_current();
+    const float side_exposure = g_texture_camera_exposure, side_multiplier = g_texture_camera_exposure_multiplier;
+    g_texture_camera_exposure = g_texture_camera_exposure_multiplier = 1.0f;
+    c_player_view::set_current(&side_view);
+    c_view::begin(&side_view);
+    side_view.render_texture_camera(view_index);
+    c_view::end();
+    c_player_view::set_current(side_previous_view);
+    g_reflection_capturing = false;
+    g_texture_camera_exposure = side_exposure;
+    g_texture_camera_exposure_multiplier = side_multiplier;
+    render_player_view_set_texture_camera_rendered();
+    if (++g_reflection_capture.drawn < 8)
+        return;
+    // 1 / distance along the view, which the depth buffer holds scaled and offset: depth * w = a * w + b
+    const render_projection *side_projection = side_view.get_rasterizer_projection();
+    float side_matrix[4][4];
+    combine_projection_and_view_matrix(&side_projection->world_to_view, side_projection->projection_matrix, &side_matrix[0][0]);
+    const float *side_z = side_matrix[2], *side_w = side_matrix[3];
+    const float side_a = side_z[0] * side_w[0] + side_z[1] * side_w[1] + side_z[2] * side_w[2];
+    const float side_b = side_z[3] - side_a * side_w[3];
+    const float side_depth_to_inverse[2] = { 1.0f / side_b, -side_a / side_b };
+    rasterizer_set_depth_stencil_surface_direct(side_target->depth_surface);
+    port_renderer_reflection_side(g_reflection_capture.id, g_reflection_capture.side, side_target->accumulation_texture.get_d3d_texture(),
+        side_depth_to_inverse);
+    g_reflection_capture.drawn = 0;
+    g_reflection_capture.side++;
+#endif
 }
 
 // @address 0x157108 player_view_render_frame

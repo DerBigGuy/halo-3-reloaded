@@ -46,7 +46,12 @@ enum port_setting {
     PORT_SETTING_DRAW_DISTANCE, // [display] draw_distance  HALO3_DRAW_DISTANCE  1 | 2 | 4                        (live)
     PORT_SETTING_ANISOTROPY,    // [display] anisotropy     HALO3_ANISOTROPY     0 | 4 | 8 | 16                   (live)
     PORT_SETTING_ANTIALIASING,  // [display] antialiasing   HALO3_AA             off | fxaa | smaa                (live)
+    PORT_SETTING_SHARPENING,    // [display] sharpening     HALO3_SHARPENING     off | low | medium | high        (live)
+    PORT_SETTING_MATERIAL_DETAIL, // [display] material_detail HALO3_MATERIAL_DETAIL original | enhanced (restart)
     PORT_SETTING_SHADOW_RES,    // [display] shadow_resolution HALO3_SHADOW_RES  512 | 1024 | 2048
+    PORT_SETTING_SHADOW_QUALITY, // [display] shadow_quality HALO3_SHADOW_QUALITY original | high | soft (live)
+    PORT_SETTING_AMBIENT_OCCLUSION, // [display] ambient_occlusion HALO3_AMBIENT_OCCLUSION off | medium | high (live)
+    PORT_SETTING_REFLECTIONS, // [display] reflections HALO3_REFLECTIONS original | 512 | 1024 (live)
     PORT_SETTING_SPLITSCREEN_QUALITY, // [display] splitscreen_quality HALO3_SPLITSCREEN_QUALITY 0 | 1            (live)
     PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, // [display] splitscreen_symmetric_hud HALO3_SPLITSCREEN_SYMMETRIC_HUD (live)
     PORT_SETTING_EXTENDED_COLORS, // [display] extended_colors HALO3_EXTENDED_COLORS (live)
@@ -160,7 +165,12 @@ int port_config_vsync(void);        // -1 auto (on at 30 FPS, off above), 0 off,
 PORT_MS_ABI float port_config_draw_distance(void); // 1 original, 2 high, 4 ultra
 PORT_MS_ABI unsigned int port_config_anisotropy(void); // 0 original, 4, 8, 16
 PORT_MS_ABI unsigned int port_config_antialiasing(void); // 0 off (Halo 3's own), 1 fxaa, 2 smaa: pre-HUD, Vulkan only
+PORT_MS_ABI unsigned int port_config_sharpening(void); // 0 off (original), 1 low, 2 medium, 3 high: before the HUD (live)
+PORT_MS_ABI unsigned int port_config_material_detail(void); // 0 original, 1 enhanced (restart)
 PORT_MS_ABI unsigned int port_config_shadow_resolution(void); // 512 original, 1024 high, 2048 ultra (restart)
+PORT_MS_ABI unsigned int port_config_shadow_quality(void); // 0 original, 1 soft (live)
+PORT_MS_ABI unsigned int port_config_ambient_occlusion(void); // 0 off (original), 1 medium, 2 high (live)
+PORT_MS_ABI unsigned int port_config_reflections(void); // texels a side: 0 original, 512, 1024 (live)
 PORT_MS_ABI int port_config_splitscreen_full_quality(void); // 0 original console reductions, 1 full quality
 PORT_MS_ABI int port_config_splitscreen_symmetric_hud(void); // 0 retail TV overscan, 1 symmetric per viewport
 PORT_MS_ABI int port_config_extended_colors(void);

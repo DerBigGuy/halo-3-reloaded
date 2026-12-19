@@ -62,6 +62,9 @@
 #include "rasterizer/rasterizer_textures_cache.h"
 #include "rasterizer/rasterizer.h"
 #include "cubemaps/cubemap_sample.h"
+#include "render/reflection_capture.h"
+#include "render/render_quality_settings.h"
+#include "structures/structure_bsp_tag.h"
 #include "render/shader_extern_info_types.h"
 #include "geometry/render_geometry_parts.h"
 #include "rasterizer/xenon/rasterizer_xenon_memory_types.h"
@@ -972,6 +975,43 @@ extern "C" void gui_widget_animate_bitmap(s_animation_transform *transform, floa
         (short)((long)((float)(end->frame_index - start->frame_index) * progress + 0.5f) + start->frame_index);
 }
 // @address 0x75a1c8 k_d3d_texture_address_modes
+#if !defined(_XBOX) || defined(__clang__)
+// A stored reflection picture a surface uses, and the place it was taken from (create_frame_textures takes it again).
+static void render_method_submit_note_reflection(long bitmap_group_index, long bitmap_index, long structure_bsp_index, long cluster_index)
+{
+    if (g_reflection_capturing || render_quality_reflection_size() == 0 || g_reflection_note_count >= k_maximum_reflection_notes)
+        return;
+    for (long i = 0; i < g_reflection_note_count; i++)
+        if (g_reflection_notes[i].bitmap_index == bitmap_index && g_reflection_notes[i].structure_bsp_index == structure_bsp_index)
+            return;
+    const structure_bsp *bsp = global_structure_bsp_get(structure_bsp_index);
+    if (!bsp || cluster_index < 0 || cluster_index >= bsp->clusters.count)
+        return;
+    // the surface's own area first, then any: placed pieces all use the map's first picture and say area 0
+    for (long c = -1; c < bsp->clusters.count; c++)
+    {
+        const structure_cluster *cluster = &((const structure_cluster *)bsp->clusters.address)[c < 0 ? cluster_index : c];
+        const s_structure_cluster_cubemap_info *info = 0;
+        for (long i = 0; i < cluster->cluster_cubemaps.count && !info; i++)
+            if (((const s_structure_cluster_cubemap_info *)cluster->cluster_cubemaps.address)[i].cubemap_bitmap_index == bitmap_index)
+                info = &((const s_structure_cluster_cubemap_info *)cluster->cluster_cubemaps.address)[i];
+        c_rasterizer_texture_ref texture_ref;
+        const bitmap_data *entry;
+        texture_ref.clear();
+        if (!info)
+            continue;
+        if (!::bitmap_group_get_xenon_hardware_format(bitmap_group_index, bitmap_index, &texture_ref, &entry, (__int64 *)(0)))
+            return;
+        s_reflection_note *note = &g_reflection_notes[g_reflection_note_count++];
+        note->texture = texture_ref.get_d3d_texture();
+        note->structure_bsp_index = structure_bsp_index;
+        note->bitmap_index = bitmap_index;
+        note->position = info->position;
+        note->frames = 0;
+        return;
+    }
+}
+#endif
 // @address 0x18a398 render_method_submit_set_lightmap_texture
 extern "C" void render_method_submit_set_lightmap_texture(long sampler, long bitmap_index, long structure_bsp_index, long bitmap_flags)
 {
@@ -990,6 +1030,9 @@ extern "C" void render_method_submit_set_lightmap_texture(long sampler, long bit
                     render_method_submit_set_texture(sampler, lightmap_index, bitmap_index))
                 {
                     has_texture = true;
+#if !defined(_XBOX) || defined(__clang__)
+                    render_method_submit_note_reflection(lightmap_index, bitmap_index, structure_bsp_index, bitmap_flags);
+#endif
                 }
             }
         }

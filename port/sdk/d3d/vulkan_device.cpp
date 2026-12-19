@@ -20,6 +20,7 @@
 #include "../../shaders/xenos_spirv_abi.h"
 #include "../../data/geometry_swap.h"
 #include "../../data/texture_convert.h"
+#include "material_detail.h"
 #include "../runtime/port_config.h"
 #include "../runtime/port_runtime.h"
 #include "../runtime/port_window.h"
@@ -417,6 +418,7 @@ struct s_texture_entry {
     uint32_t pending_7e3_owner;   // g_targets index + 1, or 0
     uint32_t pending_7e3_content; // owner->content when deferred
     uint32_t last_used_frame;     // g_presented when this texture was last bound/uploaded
+    uint32_t reflection;          // the g_reflections picture it holds + 1 (reflections.h), or 0
 };
 
 struct s_buffer_entry {
@@ -2269,6 +2271,9 @@ struct s_scratch_image {
 };
 s_scratch_image g_resolve_scratch[8];
 s_scratch_image g_aa_scratch, g_aa_edges, g_aa_weights; // port_vk_apply_antialiasing's result, SMAA edges and weights
+s_scratch_image g_ao_scratch; // port_vk_draw_ao_shadow's half-resolution visibility
+uint32_t g_pcss_armed;
+float g_pcss_params[36];
 uint32_t g_display_gamma[4u * 257u]; // GPU_DISPLAY_GAMMA_RAMP_SIZE: header (.x the mode), table[256]
 
 // caches
@@ -2555,6 +2560,10 @@ void report(uint64_t id, const char *text, const char *detail = 0)
     port_write_error("\n");
 }
 
+void reflections_frame(); // reflections.h
+bool g_reflection_trace;  // the pixel shaders follow a reflected ray through a picture's distances
+void reflections_stop();
+
 uint32_t hash_text(const char *text)
 {
     return gpu_hash_bytes(2166136261u, text, strlen(text));
@@ -2603,6 +2612,7 @@ bool begin_frame()
             xe_invalidate_sampler_caches();
         }
     }
+    reflections_frame();
     return true;
 }
 
@@ -2905,6 +2915,8 @@ uint32_t target_res_scale(const s_port_vk_surface *surface)
         uint32_t scale = (display_height + 320u) / 640u;
         if (scale > 3u)
             scale = 3u;
+        if (surface->width == surface->height && port_config_reflections() != 0 && size == port_config_reflections())
+            scale = 2u; // a side of a reflection (reflections.h), scaled down to its size
         if (scale > 4096u / size)
             scale = 4096u / size;
         return scale ? scale : 1u;
@@ -4022,6 +4034,7 @@ void release_texture_image(s_texture_entry *entry)
         return;
     resolve_state_changed(); // a resolved image resolved_entry may have found
     return_color_snapshot(entry);
+    entry->reflection = 0;
     // draws already recorded, or frames in flight, may still sample it
     gpu_image_retire(g_gpu, entry->image);
     for (int i = 0; i < 2; i++) {
@@ -4294,6 +4307,8 @@ void texture_scratch_release(void *pixels, uint32_t size)
         free(pixels);
 }
 
+#include "reflections.h"
+
 // `resolved`: resolved_entry of the texture (slot_resolved for a draw's sampler).
 gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_dim, s_texture_entry *resolved,
                                bool *out_skip_gamma = 0, bool *cacheable = 0, s_gpu_image **out_image = 0)
@@ -4426,6 +4441,28 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
     // address the levels the Xenos would.
     const uint32_t first_level = texture->source.base == 0 && !as_array ? 1u : 0u;
     const uint32_t levels = as_array ? 1u : info.levels;
+    // Other RG8_SNORM textures can hold arbitrary vectors. Only include
+    // decoded CTX1 here, alongside the existing biased DXN path.
+    const bool detail_ctx1 = info.pc_format == k_pc_format_r8g8_snorm &&
+                             xenos_d3dformat_texture_format(desc.d3d_format) == 60u;
+    if (desc.dimension == k_xenos_dimension_2d && (info.pc_format == k_pc_format_bc5_snorm || detail_ctx1) &&
+        info.layers == 1 && desc.levels >= 3 && desc.width >= 128 && desc.height >= 128 &&
+        port_config_material_detail()) {
+        static bool reported[2] = {};
+        if (!reported[detail_ctx1]) {
+            reported[detail_ctx1] = true;
+            device_log_text(detail_ctx1 ? "Material Detail: processing signed CTX1 uploads\n"
+                                        : "Material Detail: processing signed BC5 uploads\n");
+        }
+        for (uint32_t l = 0; l < levels && first_level + l < 4u; ++l) {
+            const s_pc_texture_level &level = info.level[l];
+            unsigned char *base = static_cast<unsigned char *>(pixels) + level.offset;
+            if (detail_ctx1)
+                material_detail_ctx1(base, level.width, level.height, level.row_pitch, first_level + l);
+            else
+                material_detail_bc5(base, level.width, level.height, level.row_pitch, first_level + l);
+        }
+    }
     s_gpu_image_desc image_desc = {};
     image_desc.view_type = as_array ? (uint32_t)k_gpu_view_2d_array : view_type_of(desc.dimension);
     image_desc.format = gpu_format_of_pc(info.pc_format);
@@ -4437,12 +4474,30 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
     image_desc.usage = k_gpu_image_sampled | k_gpu_image_transfer_dst;
     image_desc.swizzle = GPU_SWIZZLE(swizzle_of(info.swizzle[0]), swizzle_of(info.swizzle[1]),
                                      swizzle_of(info.swizzle[2]), swizzle_of(info.swizzle[3]));
+    s_reflection *reflection = reflection_for(texture, pixels, info);
+    uint32_t reflection_offset[16], reflection_bytes = 0;
+    if (reflection != 0) {
+        image_desc.width = image_desc.height = reflection->size;
+        image_desc.mip_levels = reflection_layout(*reflection, reflection_offset, &reflection_bytes);
+    }
     entry->image = gpu_image_create(g_gpu, &image_desc);
     entry->host_format = image_desc.format;
+    entry->reflection = reflection != 0 ? (uint32_t)(reflection - g_reflections) + 1u : 0u;
     if (entry->image != 0) {
         s_gpu_image_region regions[16];
         uint32_t region_count = 0;
-        for (uint32_t l = 0; l < levels && first_level + l < 16; l++) {
+        for (uint32_t l = 0; reflection != 0 && l < image_desc.mip_levels; l++) {
+            s_gpu_image_region &r = regions[region_count++];
+            memset(&r, 0, sizeof(r));
+            r.mip_level = l;
+            r.layer_count = 6;
+            r.width = r.height = reflection->size >> l;
+            r.depth = 1;
+            r.offset = reflection_offset[l];
+            r.row_pitch = (r.width + 3u) / 4u * 16u;
+            r.slice_pitch = r.row_pitch * ((r.height + 3u) / 4u);
+        }
+        for (uint32_t l = 0; reflection == 0 && l < levels && first_level + l < 16; l++) {
             const s_pc_texture_level &level = info.level[l];
             s_gpu_image_region &r = regions[region_count++];
             memset(&r, 0, sizeof(r));
@@ -4458,13 +4513,28 @@ gpu_view texture_view_resolved(const s_port_vk_texture *texture, uint32_t image_
         }
         // uploads go through their own submission; the image is new, so no frame in flight uses it
         const long long upload_started = g_frame_trace.on ? frame_stats_now() : 0;
-        if (gpu_image_upload(g_gpu, entry->image, regions, region_count, pixels, info.total_size) != k_gpu_ok) {
+        if (gpu_image_upload(g_gpu, entry->image, regions, region_count, reflection != 0 ? reflection->blob : pixels,
+                             reflection != 0 ? reflection_bytes : info.total_size) != k_gpu_ok) {
             gpu_image_destroy(g_gpu, entry->image);
             entry->image = 0;
+        }
+        // Optional metadata only. A split texture can arrive first without
+        // level zero, then be uploaded again when its optional page arrives.
+        static const bool audit_uploads = getenv("HALO3_TEXTURE_AUDIT") != nullptr;
+        if (audit_uploads) {
+            char line[224];
+            snprintf(line, sizeof(line), "texture-audit %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                     g_presented, static_cast<unsigned>(entry - g_textures.items), desc.width, desc.height,
+                     desc.dimension, xenos_d3dformat_texture_format(desc.d3d_format), desc.levels,
+                     first_level, (texture->source.fetch_constant[4] >> 2) & 15u, info.level[0].width,
+                     info.level[0].height, region_count, info.pc_format, entry->image != 0 ? 1u : 0u);
+            port_write_error(line);
         }
         if (upload_started != 0)
             g_frame_trace.texture_upload_ms += frame_stats_ms(upload_started, frame_stats_now());
     }
+    if (reflection != 0)
+        reflection_uploaded(reflection);
     texture_scratch_release(pixels, pixel_bytes);
     return view_of(entry->image);
 }
@@ -6954,8 +7024,13 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
             const bool abi6 = abi == XE_ABI_VERSION_BINDLESS;
             // ABI 7 (Vulkan 1.2 devices without bufferDeviceAddress): vertex streams and memexport through views
             const bool memory_views = abi == XE_ABI_VERSION_VIEWS;
+            // The Reflections setting's shaders (reflection_trace.h) follow device addresses: ABI 5 only
+            g_reflection_trace = g_xenos && !abi6 && !memory_views && kind == k_gpu_backend_vulkan &&
+                                 port_config_reflections() != 0 && getenv("HALO3_REFLECTIONS_FLAT") == 0;
             create.xenos_features = !g_xenos ? 0u : memory_views ? GPU_XENOS_FEATURES | GPU_XENOS_MEMORY_VIEWS
                                                                  : GPU_XENOS_FEATURES;
+            if (g_reflection_trace)
+                create.xenos_features |= GPU_XENOS_REFLECTIONS;
             const char *cache_file = gpu_backend_pipeline_cache_file(kind);
             char xenos_cache_file[64];
             if (kind == k_gpu_backend_vulkan && g_xenos) {
@@ -7231,6 +7306,7 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
 #endif
     if (!gpu_fp_device_lost(g_vk))
         pipeline_cache_save(true);
+    reflections_stop();
     xenos_shutdown();
     __atomic_store_n(&g_ui_atlas.key, nullptr, __ATOMIC_RELEASE);
     if (g_ui_atlas.image)
@@ -7306,8 +7382,8 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
         gpu_image_destroy(g_gpu, scratch.image);
         scratch = s_scratch_image();
     }
-    s_scratch_image *aa_slots[3] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights };
-    for (int i = 0; i < 3; i++) {
+    s_scratch_image *aa_slots[4] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights, &g_ao_scratch };
+    for (int i = 0; i < 4; i++) {
         if (aa_slots[i]->image != 0)
             gpu_image_destroy(g_gpu, aa_slots[i]->image);
         *aa_slots[i] = s_scratch_image();
@@ -7781,8 +7857,8 @@ void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int hei
             gpu_image_destroy(g_gpu, scratch.image);
         scratch = s_scratch_image();
     }
-    s_scratch_image *aa_slots[3] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights };
-    for (int i = 0; i < 3; i++) {
+    s_scratch_image *aa_slots[4] = { &g_aa_scratch, &g_aa_edges, &g_aa_weights, &g_ao_scratch };
+    for (int i = 0; i < 4; i++) {
         if (aa_slots[i]->image != 0)
             gpu_image_destroy(g_gpu, aa_slots[i]->image);
         *aa_slots[i] = s_scratch_image();
@@ -11672,7 +11748,8 @@ enum e_xe_block {
 };
 constexpr uint32_t k_xe_block_size[k_xe_block_count] = { sizeof(xe_system), 4096, 4096, sizeof(xe_bool_loop), sizeof(xe_fetch),
                                                      sizeof(xe_vertex_fetch) };
-static_assert(sizeof(xe_system) == 288, "xe_system is the translator's 288-byte XeSystem (xenos.h SYS_SIZE)");
+static_assert(offsetof(xe_system, reflection_ray) == 288 && sizeof(xe_system) == 384,
+              "xe_system is the translator's 288-byte XeSystem (xenos.h SYS_SIZE), then reflection_trace.glsl's XeReflection");
 static_assert(sizeof(xe_bool_loop) == 160, "xe_bool_loop is XeBoolLoop");
 static_assert(sizeof(xe_vertex_fetch) == 1792, "xe_vertex_fetch is XeVertexFetch");
 static_assert(sizeof(xe_fetch) == 1280, "xe_fetch is XeFetch");
@@ -12814,6 +12891,9 @@ const s_xe_rows_memo *xe_pipeline_rows(uint32_t kind, const s_shader_pack_xenos 
         xe_v6_float_rows(vs, memo.rows[k_xe_block_float_vs]);
         xe_v6_float_rows(ps, memo.rows[k_xe_block_float_ps]);
     }
+    for (uint32_t i = 0; g_reflection_trace && ps != 0 && i < ps->texture_count; i++)
+        if (ps->textures[i].dim == 2u && (ps->textures[i].fetch == 1u || ps->textures[i].fetch == 2u))
+            memo.rows[k_xe_block_system].bits[0] |= 0x3fu << XE_SYSTEM_REFLECTION_ROW;
     memo.fetch_slots = xe_fetch_slots(memo.rows[k_xe_block_fetch]);
     uint32_t run_count = 0;
     for (uint32_t b = 0; b < k_xe_block_count; b++) {
@@ -15349,6 +15429,78 @@ const xe_system *xe_system_fill_cached(const s_port_vk_draw *draw, uint32_t *out
     }
     *out_gen = c.gen;
     return &c.sys;
+}
+
+uint32_t g_reflection_apart; // port_vk_reflection_apart
+
+// What reflection_trace.glsl needs of a draw whose pixel shader samples environment maps: into *sys, true if it changed.
+bool xe_reflection_fill(const s_port_vk_draw *draw, bool two, xe_system *sys)
+{
+    float values[24] = {};
+    const s_reflection *maps[2] = {};
+    for (uint32_t i = 0; i < 2; i++) {
+        const s_texture_entry *entry =
+            draw->samplers[1 + i].bound ? texture_entry(draw->samplers[1 + i].texture.key, false) : 0;
+        if (entry != 0 && entry->reflection != 0 && g_reflections[entry->reflection - 1u].distances != 0)
+            maps[i] = &g_reflections[entry->reflection - 1u];
+    }
+    // Pixel shaders with both maps mix them by c15 (render_method_submit_set_lightmap_texture): first * c15 +
+    // second * (1 - c15). Nothing is followed for the one that does not show.
+    if (two && g_shadows.pixel_float != 0) {
+        const float *blend = g_shadows.pixel_float + 4 * 15;
+        if (blend[0] == 0.0f && blend[1] == 0.0f && blend[2] == 0.0f)
+            maps[0] = 0;
+        else if (blend[0] == 1.0f && blend[1] == 1.0f && blend[2] == 1.0f)
+            maps[1] = 0;
+    }
+    // render_setup_window's c0-c3: clip = (dot(c0, p), dot(c1, p), dot(c2, p), dot(c3, p))
+    const float *m = g_shadows.vertex_float;
+    if (m != 0 && (maps[0] != 0 || maps[1] != 0)) {
+        const float *a = m, *b = m + 4, *c = m + 12;
+        // inverse of (a, b, c): its columns are the cross products over the determinant
+        float k[3][3] = { { b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0] },
+                          { c[1] * a[2] - c[2] * a[1], c[2] * a[0] - c[0] * a[2], c[0] * a[1] - c[1] * a[0] },
+                          { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] } };
+        const float determinant = a[0] * k[0][0] + a[1] * k[0][1] + a[2] * k[0][2];
+        // the host viewport (set_viewport_scissor)
+        const float scale = (float)bound_res_scale(), center = draw->pixel_center_offset * scale;
+        float x = draw->viewport[0] * scale + center, y = draw->viewport[1] * scale + center,
+              w = draw->viewport[2] * scale, h = draw->viewport[3] * scale;
+        if (!(w > 0.0f && h > 0.0f)) {
+            uint32_t width = 0, height = 0;
+            gpu_rendering(g_gpu, &width, &height);
+            x = y = center, w = (float)width, h = (float)height;
+        }
+        if (determinant != 0.0f && w > 0.0f && h > 0.0f) {
+            for (uint32_t i = 0; i < 3; i++) {
+                const float flip = i == 1 ? -1.0f : 1.0f; // the pictures' space
+                const float ka = k[0][i] / determinant * flip, kb = k[1][i] / determinant * flip,
+                            kc = k[2][i] / determinant * flip;
+                values[i] = ka * 2.0f / w;
+                values[4 + i] = -kb * 2.0f / h;
+                values[8 + i] = ka * (-1.0f - 2.0f * x / w) + kb * (1.0f + 2.0f * y / h) + kc;
+                const float eye = -(ka * a[3] + kb * b[3] + kc * c[3]);
+                for (uint32_t j = 0; j < 2; j++)
+                    if (maps[j] != 0)
+                        values[12 + 4 * j + i] = eye - maps[j]->position[i] * flip;
+            }
+            for (uint32_t j = 0; j < 2; j++)
+                if (maps[j] != 0) {
+                    // reflection_blur: the levels down to the stored picture, or to 128 if it is smaller, and the last one it had
+                    const uint32_t stored = maps[j]->stored > 128u ? maps[j]->stored : 128u;
+                    const float down = maps[j]->size > stored ? (float)__builtin_ctz(maps[j]->size / stored) : 0.0f;
+                    values[15 + 4 * j] = 1.0f + down;
+                    values[3 + 4 * j] = down + (float)(maps[j]->stored_levels - 1u);
+                    if (g_reflection_apart == 0) // else only the blur
+                        memcpy(values + 20 + 2 * j, maps[j]->address, 8);
+                }
+        }
+    }
+    static_assert(sizeof(values) == sizeof(xe_system) - offsetof(xe_system, reflection_ray), "XeReflection");
+    if (memcmp(sys->reflection_ray, values, sizeof(values)) == 0)
+        return false;
+    memcpy(sys->reflection_ray, values, sizeof(values));
+    return true;
 }
 
 uint32_t xe_prepare_fetch_block(const s_port_vk_draw *draw, const s_xe_rows &rows,
@@ -17971,6 +18123,80 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
     uint32_t slots = attached_color_slots(written);
     if (!begin_frame())
         return;
+    if (g_pcss_armed) {
+        g_pcss_armed = 0;
+        if (!depth_only && g_bound_color[0] != 0 && g_bound_color[0]->image != 0 && g_bound_depth != 0 &&
+            g_bound_depth->image != 0 && draw->samplers[0].bound && draw->samplers[1].bound &&
+            draw->samplers[2].bound) {
+            s_gpu_image *pcss_imgs[3] = {};
+            bool imgs_ok = true;
+            for (uint32_t i = 0; i < 3u; ++i) {
+                s_texture_entry *res =
+                    resolved_entry(draw->samplers[i].texture.key, draw->samplers[i].texture.source);
+                gpu_view v =
+                    texture_view_resolved(&draw->samplers[i].texture, k_shader_pack_image_2d, res, 0, 0, &pcss_imgs[i]);
+                if (v == GPU_NULL_HANDLE || pcss_imgs[i] == 0) {
+                    imgs_ok = false;
+                    break;
+                }
+            }
+            if (imgs_ok && pcss_imgs[0] != g_bound_depth->image) {
+                for (uint32_t i = 0; i < 3u; ++i)
+                    finish_resolve_conversion(pcss_imgs[i]);
+                uint32_t pcss_offset = 0;
+                float *ub = (float *)ring_alloc(GPU_PCSS_SHADOW_PARAMETERS_SIZE, 256u, &pcss_offset);
+                if (ub != 0 && ensure_pass(touches_depth(draw->state), slots, written, &slots)) {
+                    s_gpu_graphics_state pcss_state = {};
+                    build_state(draw->state, k_gpu_topology_triangle_list, false, slots, &pcss_state);
+                    pcss_state.cull_mode = k_gpu_cull_none;
+                    s_gpu_image_desc depth_desc = {};
+                    s_gpu_image_desc shadow_desc = {};
+                    gpu_image_get_desc(g_gpu, pcss_imgs[0], &depth_desc);
+                    gpu_image_get_desc(g_gpu, pcss_imgs[1], &shadow_desc);
+                    auto exp2_bias = [](int32_t bias) -> float {
+                        uint32_t bits = (uint32_t)(127 + bias) << 23;
+                        float scale = 1.0f;
+                        memcpy(&scale, &bits, 4);
+                        return scale;
+                    };
+                    // the game's own shader's inputs it does not get from the hook: c0 (exposure), c108 (tile), bools
+                    static const float k_c0_default[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    const float *c0 = g_shadows.pixel_float != 0 ? g_shadows.pixel_float : k_c0_default;
+                    uint32_t pixel_bools = 0;
+                    if (g_shadows.pixel_bool != 0)
+                        memcpy(&pixel_bools, g_shadows.pixel_bool, 4);
+                    const uint32_t ss = bound_res_scale();
+                    const float inv_ss = 1.0f / (float)(ss != 0 ? ss : 1u);
+                    memcpy(ub, g_pcss_params, 36u * sizeof(float));
+                    ub[27] = 0.0f;
+                    ub[34] = exp2_bias(g_bound_color[0]->color_exp_bias);
+                    ub[35] = exp2_bias(g_bound_color[1] != 0 ? g_bound_color[1]->color_exp_bias : 0);
+                    ub[36] = c0[0];
+                    ub[37] = c0[0] / (c0[1] > 1e-6f || c0[1] < -1e-6f ? c0[1] : 1.0f);
+                    ub[38] = inv_ss;
+                    ub[39] = inv_ss;
+                    ub[40] = depth_desc.width > 0 ? (float)(depth_desc.width - 1u) : 0.0f;
+                    ub[41] = depth_desc.height > 0 ? (float)(depth_desc.height - 1u) : 0.0f;
+                    ub[42] = c0[3];
+                    ub[43] = c0[2];
+                    ub[44] = g_shadows.pixel_float != 0 ? g_shadows.pixel_float[4u * 108u] : 0.0f;
+                    ub[45] = g_shadows.pixel_float != 0 ? g_shadows.pixel_float[4u * 108u + 1u] : 0.0f;
+                    ub[46] = (pixel_bools & (1u << 14)) != 0 ? 1.0f : 0.0f;
+                    ub[47] = (pixel_bools & (1u << 15)) != 0 ? 1.0f : 0.0f;
+                    set_viewport_scissor(draw.packet);
+                    if (gpu_cmd_draw_pcss_shadow(g_gpu, &pcss_state, pcss_imgs[0], pcss_imgs[1], pcss_imgs[2],
+                                                 ring_buffer(), pcss_offset) != 0)
+                        return;
+                }
+            }
+        }
+        // the game's own shader draws this shadow instead, with its own filter
+        static bool told;
+        if (!told) {
+            told = true;
+            device_log_text("Shadow Quality: Soft could not draw a shadow and left it to the game's filter\n");
+        }
+    }
     // Prepare/convert bound textures (e.g. convert_pwl, downscale, CPU uploads) BEFORE ensure_pass() so compute/transfer
     // work never forces a freshly-opened 0-draw render pass to end and re-open.
     const s_shader_pack_xenos *metas[2] = { vs, ps };
@@ -18064,6 +18290,16 @@ void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_ty
         if (g_gpu->caps.vertex_id_excludes_base_vertex)
             sys_local.vertex[0] += indexed ? (uint32_t)base_vertex : quads || fan ? 0u : start;
         sys_ptr = &sys_local;
+    }
+    if ((live.rows[k_xe_block_system].bits[0] >> XE_SYSTEM_REFLECTION_ROW & 1u) != 0) {
+        xe_system *sys = sys_gen != 0 ? &g_xe_sys_cache.sys : &sys_local;
+        const uint32_t *fetch = live.rows[k_xe_block_fetch].bits; // a row for each fetch constant from row 48
+        const bool two = (fetch[1] >> 17 & 3u) == 3u;
+        if (xe_reflection_fill(draw.packet, two, sys) && sys_gen != 0) {
+            if (++g_xe_sys_cache.gen == 0)
+                g_xe_sys_cache.gen = 1;
+            sys_gen = g_xe_sys_cache.gen;
+        }
     }
     checkpoint_draw(draw, vs_entry, ps_entry, primitive_type, start, count, indexed);
     if (!xe_bind(graphics.pipeline, draw.packet, sys_ptr, vs, ps, vf_ptr, g_vk ? 0 : stream_views, textures, live, vf_gen, sys_gen,
@@ -18309,19 +18545,25 @@ static s_gpu_image *ensure_aa_image(s_scratch_image *slot, uint32_t width, uint3
 
 void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1)
 {
-    const uint32_t mode = port_config_antialiasing();
-    if (mode == 0u)
+    const uint32_t aa_mode = port_config_antialiasing();
+    const uint32_t cas_mode = port_config_sharpening();
+    if (aa_mode == 0u && cas_mode == 0u)
         return;
     if (record_remote()) {
         return record_dispatch([=] { port_vk_apply_antialiasing(x0, y0, x1, y1); });
     }
-    if (g_started <= 0 || g_vk == 0 || !g_frame_open)
+    if (g_started <= 0 || g_gpu == 0 || !g_frame_open)
+        return;
+    const bool run_aa = aa_mode != 0u && g_vk != 0;
+    const bool run_cas = cas_mode != 0u;
+    if (!run_aa && !run_cas)
         return;
     s_target_entry *target = g_bound_color[0];
     if (target == 0 || target->image == 0 || target->msaa != 0)
         return;
-    if (target->host_format != k_gpu_format_r16g16b16a16_sfloat &&
-        target->host_format != k_gpu_format_r8g8b8a8_unorm)
+    const bool known_vk_format = target->host_format == k_gpu_format_r16g16b16a16_sfloat ||
+                                 target->host_format == k_gpu_format_r8g8b8a8_unorm;
+    if (g_vk != 0 ? !known_vk_format : !gpu_format_storage(g_gpu, target->host_format))
         return;
     const uint32_t ss = target->scale != 0 ? target->scale : g_res_scale;
     int rx0 = x0 * (int)ss;
@@ -18349,47 +18591,291 @@ void PORT_MS_ABI port_vk_apply_antialiasing(int x0, int y0, int x1, int y1)
         return;
     s_gpu_image *edges = 0;
     s_gpu_image *weights = 0;
-    if (mode == 2u) {
+    if (run_aa && aa_mode == 2u) {
         edges = ensure_aa_image(&g_aa_edges, target->host_width, target->host_height, k_gpu_format_r8g8b8a8_unorm);
         weights = ensure_aa_image(&g_aa_weights, target->host_width, target->host_height, k_gpu_format_r8g8b8a8_unorm);
         if (edges == 0 || weights == 0)
             return;
     }
 
-    uint32_t params_offset = 0;
-    int32_t *params = (int32_t *)ring_alloc(16u, 256u, &params_offset);
-    if (params == 0)
-        return;
-    params[0] = rx0;
-    params[1] = ry0;
-    params[2] = rw;
-    params[3] = rh;
+    auto commit_pass = [&](s_gpu_image *out_img) {
+        s_gpu_image_desc result = {};
+        if (can_exchange)
+            gpu_image_get_desc(g_gpu, out_img, &result);
+        if (can_exchange && !memcmp(&current, &result, sizeof(current))) {
+            // A whole-image post pass produced every pixel. The next pass or HUD can load that backing directly.
+            g_aa_scratch.image = target->image;
+            target->image = out_img;
+            clear_pass_attachments();
+        } else {
+            gpu_cmd_copy_image(g_gpu, out_img, rx0, ry0, (uint32_t)rw, (uint32_t)rh, target->image, 0, 0, rx0, ry0,
+                               (uint32_t)rw, (uint32_t)rh);
+        }
+        target->content = ++g_logical_serial;
+    };
 
     if (can_exchange)
         materialize_pending_7e3_for_owner(target);
     end_pass();
-    bool ok = false;
-    if (mode == 1u) {
-        ok = gpu_fp_fxaa(g_vk, target->image, dst, ring_buffer(), params_offset, (uint32_t)rw, (uint32_t)rh);
-    } else if (mode == 2u) {
-        ok = gpu_fp_smaa(g_vk, target->image, edges, weights, dst, ring_buffer(), params_offset, (uint32_t)rw,
-                         (uint32_t)rh);
-    }
-    if (ok) {
-        s_gpu_image_desc result = {};
-        if (can_exchange)
-            gpu_image_get_desc(g_gpu, dst, &result);
-        if (can_exchange && !memcmp(&current, &result, sizeof(current))) {
-            // A whole-image AA pass produced every pixel. The HUD can load that backing directly.
-            g_aa_scratch.image = target->image;
-            target->image = dst;
-            clear_pass_attachments();
-        } else {
-            gpu_cmd_copy_image(g_gpu, dst, rx0, ry0, (uint32_t)rw, (uint32_t)rh, target->image, 0, 0, rx0, ry0,
-                               (uint32_t)rw, (uint32_t)rh);
+
+    if (run_aa) {
+        uint32_t params_offset = 0;
+        int32_t *params = (int32_t *)ring_alloc(16u, 256u, &params_offset);
+        if (params != 0) {
+            params[0] = rx0;
+            params[1] = ry0;
+            params[2] = rw;
+            params[3] = rh;
+            bool ok = false;
+            if (aa_mode == 1u) {
+                ok = gpu_fp_fxaa(g_vk, target->image, dst, ring_buffer(), params_offset, (uint32_t)rw, (uint32_t)rh);
+            } else if (aa_mode == 2u) {
+                ok = gpu_fp_smaa(g_vk, target->image, edges, weights, dst, ring_buffer(), params_offset, (uint32_t)rw,
+                                 (uint32_t)rh);
+            }
+            if (ok)
+                commit_pass(dst);
         }
-        target->content = ++g_logical_serial;
     }
+
+    if (run_cas) {
+        s_gpu_image *cas_dst = g_aa_scratch.image;
+        if (cas_dst != 0 && cas_dst != target->image) {
+            uint32_t cas_offset = 0;
+            struct s_cas_params {
+                int32_t rect[4];
+                float params[4];
+            } *cas_params = (s_cas_params *)ring_alloc(GPU_CAS_PARAMETERS_SIZE, 256u, &cas_offset);
+            if (cas_params != 0) {
+                cas_params->rect[0] = rx0;
+                cas_params->rect[1] = ry0;
+                cas_params->rect[2] = rw;
+                cas_params->rect[3] = rh;
+                cas_params->params[0] = cas_mode == 3u ? 0.95f : cas_mode == 2u ? 0.60f : 0.25f;
+                // a float target holds linear light times 2^its exponent bias: the shader works on shares of white
+                const bool linear_light = target->host_format == k_gpu_format_r16g16b16a16_sfloat;
+                auto pow2 = [](int32_t exponent) -> float {
+                    const uint32_t bits = (uint32_t)(127 + (exponent < -32 ? -32 : exponent > 31 ? 31 : exponent)) << 23;
+                    float value = 1.0f;
+                    memcpy(&value, &bits, 4);
+                    return value;
+                };
+                cas_params->params[1] = linear_light ? pow2(-target->color_exp_bias) : 0.0f;
+                cas_params->params[2] = linear_light ? pow2(target->color_exp_bias) : 0.0f;
+                cas_params->params[3] = 0.0f;
+                if (gpu_cmd_cas(g_gpu, target->image, cas_dst, ring_buffer(), cas_offset, (uint32_t)rw, (uint32_t)rh))
+                    commit_pass(cas_dst);
+            }
+        }
+    }
+}
+
+// reflections.h. begin, ready and abort answer on the game's thread from atomics; a side goes through the recording.
+int PORT_MS_ABI port_vk_reflection_begin(const void *key, const float position[3])
+{
+    const uint32_t size = port_config_reflections(), count = __atomic_load_n(&g_reflection_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; size != 0 && i < count; i++) {
+        s_reflection &r = g_reflections[i];
+        uint32_t expected = k_reflection_wanted;
+        if (r.size == size && __atomic_load_n(&r.key, __ATOMIC_ACQUIRE) == key &&
+            __atomic_compare_exchange_n(&r.state, &expected, (uint32_t)k_reflection_capturing, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            memcpy(r.position, position, sizeof(r.position));
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+int PORT_MS_ABI port_vk_reflection_ready(void) { return __atomic_load_n(&g_reflection_busy, __ATOMIC_ACQUIRE) == 0u; }
+
+void PORT_MS_ABI port_vk_reflection_abort(int id)
+{
+    uint32_t expected = k_reflection_capturing;
+    if (id >= 0 && (uint32_t)id < k_reflection_capacity)
+        __atomic_compare_exchange_n(&g_reflections[id].state, &expected, (uint32_t)k_reflection_wanted, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+void PORT_MS_ABI port_vk_reflection_apart(int apart)
+{
+    if (record_remote())
+        return record_dispatch([apart] { g_reflection_apart = apart != 0; });
+    g_reflection_apart = apart != 0;
+}
+
+void PORT_MS_ABI port_vk_reflection_side(int id, uint32_t side, const s_port_vk_texture *texture,
+                                         const float depth_to_inverse[2])
+{
+    if (id < 0 || (uint32_t)id >= k_reflection_capacity || side >= 6u)
+        return;
+    __atomic_store_n(&g_reflection_busy, 1u, __ATOMIC_RELEASE);
+    const s_port_vk_texture copy = *texture;
+    const float scale = depth_to_inverse[0], offset = depth_to_inverse[1];
+    const auto take = [=] {
+        const float to_inverse[2] = { scale, offset };
+        reflection_side((uint32_t)id, side, copy.key, copy.source, to_inverse);
+    };
+    if (record_remote())
+        return record_dispatch(take);
+    take();
+}
+
+void PORT_MS_ABI port_vk_arm_pcss_shadow(const float *params, uint32_t float_count)
+{
+    if (params == 0 || float_count < 36u) {
+        if (record_remote())
+            return record_dispatch([] { g_pcss_armed = 0; });
+        g_pcss_armed = 0;
+        return;
+    }
+    struct s_pcss_arm_copy {
+        float v[36];
+    } copy;
+    memcpy(copy.v, params, sizeof(copy.v));
+    if (record_remote())
+        return record_dispatch([copy] {
+            memcpy(g_pcss_params, copy.v, sizeof(g_pcss_params));
+            g_pcss_armed = 1;
+        });
+    memcpy(g_pcss_params, copy.v, sizeof(g_pcss_params));
+    g_pcss_armed = 1;
+}
+
+void PORT_MS_ABI port_vk_draw_ao_shadow(const s_port_vk_draw *draw, const float *params, uint32_t float_count)
+{
+    if (draw == 0 || params == 0 || float_count < 32u)
+        return;
+    struct s_ao_shadow_copy {
+        s_port_vk_sampler samplers[2];
+        float viewport[6];
+        int32_t scissor[4];
+        float pixel_center_offset;
+        uint32_t scissor_test_enable;
+        float params[32];
+    };
+    auto execute = [](const s_ao_shadow_copy &c) {
+        if (g_gpu == 0 || g_bound_color[0] == 0 || g_bound_color[0]->image == 0)
+            return;
+        if (!c.samplers[0].bound)
+            return;
+        if (!begin_frame())
+            return;
+        s_gpu_image *depth_img = 0;
+        {
+            s_texture_entry *res = resolved_entry(c.samplers[0].texture.key, c.samplers[0].texture.source);
+            gpu_view v = texture_view_resolved(&c.samplers[0].texture, k_shader_pack_image_2d, res, 0, 0, &depth_img);
+            if (v == GPU_NULL_HANDLE || depth_img == 0)
+                return;
+        }
+        if (g_bound_depth != 0 && depth_img == g_bound_depth->image)
+            return;
+        finish_resolve_conversion(depth_img);
+
+        s_gpu_image_desc depth_desc = {};
+        gpu_image_get_desc(g_gpu, depth_img, &depth_desc);
+        if (depth_desc.width < 2u || depth_desc.height < 2u)
+            return;
+        const uint32_t half_w = (depth_desc.width + 1u) / 2u;
+        const uint32_t half_h = (depth_desc.height + 1u) / 2u;
+        s_gpu_image *ao_buf = ensure_aa_image(&g_ao_scratch, half_w, half_h, k_gpu_format_r16g16b16a16_sfloat,
+                                              k_gpu_image_sampled | k_gpu_image_storage);
+        if (ao_buf == 0)
+            return;
+
+        uint32_t ao_offset = 0;
+        float *ub = (float *)ring_alloc(GPU_AO_SHADOW_PARAMETERS_SIZE, 256u, &ao_offset);
+        if (ub == 0)
+            return;
+
+        const uint32_t ss = bound_res_scale();
+        const float ss_f = (float)(ss != 0 ? ss : 1u);
+        memcpy(ub, c.params, 32u * sizeof(float));
+        ub[32] = 1.0f / ss_f;
+        ub[33] = ss_f;
+        ub[34] = g_shadows.pixel_float != 0 ? g_shadows.pixel_float[4u * 108u] : 0.0f;
+        ub[35] = g_shadows.pixel_float != 0 ? g_shadows.pixel_float[4u * 108u + 1u] : 0.0f;
+        ub[36] = (float)(depth_desc.width - 1u);
+        ub[37] = (float)(depth_desc.height - 1u);
+        auto clamp_to = [](float v, float hi) { return v < 0.0f ? 0.0f : (v > hi ? hi : v); };
+        // The player's window (ub[0..3], guest pixels) in pixels of the depth image: the pass neither reads nor
+        // shades outside it, so one split-screen player's picture never shades another's.
+        ub[4] = clamp_to((c.params[0] - ub[34]) * ss_f, ub[36]);
+        ub[5] = clamp_to((c.params[1] - ub[35]) * ss_f, ub[37]);
+        ub[6] = clamp_to((c.params[2] - ub[34]) * ss_f - 1.0f, ub[36]);
+        ub[7] = clamp_to((c.params[3] - ub[35]) * ss_f - 1.0f, ub[37]);
+        ub[38] = (float)half_w;
+        ub[39] = (float)half_h;
+
+        // Pass 1: half-resolution ambient occlusion from the scene depth (compute).
+        if (gpu_rendering(g_gpu, 0, 0))
+            end_pass();
+        if (gpu_cmd_dispatch_ao_raw(g_gpu, depth_img, ao_buf, ring_buffer(), ao_offset, half_w, half_h) == 0)
+            return;
+        clear_pass_attachments();
+
+        uint32_t written = 1u;
+        if (g_bound_color[1] != 0 && g_bound_color[1]->image != 0)
+            written |= 2u;
+        uint32_t slots = attached_color_slots(written);
+        if (slots == 0 || !ensure_pass(false, slots, written, &slots))
+            return;
+
+        // Pass 2: upsample against the full-resolution depth and multiply the LDR and HDR lighting by it.
+        s_gpu_graphics_state ao_state = {};
+        gpu_graphics_state_default(&ao_state, k_gpu_format_undefined, g_pass_depth_format);
+        ao_state.topology = k_gpu_topology_triangle_list;
+        ao_state.cull_mode = k_gpu_cull_none;
+        ao_state.front_face = k_gpu_front_face_clockwise;
+        ao_state.depth_test = 0;
+        ao_state.depth_write = 0;
+        ao_state.stencil_test = 0;
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const bool bound = g_bound_color[i] != 0 && g_bound_color[i]->image != 0 && (slots & (1u << i)) != 0;
+            ao_state.color_formats[i] = bound ? g_bound_color[i]->host_format : (uint32_t)k_gpu_format_undefined;
+            ao_state.color_exp_bias[i] = 0;
+            if (bound) {
+                count = i + 1u;
+                s_gpu_blend_attachment &b = ao_state.blend[i];
+                b.enable = 1u;
+                b.src_color = k_gpu_blend_zero;
+                b.dst_color = k_gpu_blend_src_color;
+                b.color_op = k_gpu_blend_op_add;
+                b.src_alpha = k_gpu_blend_zero;
+                b.dst_alpha = k_gpu_blend_one;
+                b.alpha_op = k_gpu_blend_op_add;
+                b.write_mask = GPU_COLOR_WRITE_R | GPU_COLOR_WRITE_G | GPU_COLOR_WRITE_B;
+            }
+        }
+        ao_state.color_attachment_count = count;
+
+        s_port_vk_draw vp_draw = {};
+        memcpy(vp_draw.viewport, c.viewport, sizeof(vp_draw.viewport));
+        memcpy(vp_draw.scissor, c.scissor, sizeof(vp_draw.scissor));
+        vp_draw.pixel_center_offset = c.pixel_center_offset;
+        vp_draw.state.scissor_test_enable = c.scissor_test_enable;
+        vp_draw.vp_gen = 0;
+        g_vp_cache.frame = 0;
+        set_viewport_scissor(&vp_draw);
+        gpu_cmd_draw_ao_shadow(g_gpu, &ao_state, depth_img, ao_buf, ring_buffer(), ao_offset);
+        g_vp_cache.frame = 0;
+    };
+
+    s_ao_shadow_copy copy = {};
+    copy.samplers[0] = draw->samplers[0];
+    copy.samplers[1] = draw->samplers[1];
+    memcpy(copy.viewport, draw->viewport, sizeof(copy.viewport));
+    memcpy(copy.scissor, draw->scissor, sizeof(copy.scissor));
+    copy.pixel_center_offset = draw->pixel_center_offset;
+    copy.scissor_test_enable = draw->state.scissor_test_enable;
+    memcpy(copy.params, params, sizeof(copy.params));
+    if (record_remote())
+        return record_array(&copy, 1, [execute](const s_ao_shadow_copy *p) {
+            if (p != 0)
+                execute(*p);
+        });
+    execute(copy);
 }
 
 void PORT_MS_ABI port_vk_begin_export(uint32_t index, const void *base, uint32_t size, uint32_t xbox_stride)

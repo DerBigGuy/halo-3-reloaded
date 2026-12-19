@@ -36,6 +36,9 @@
 #include "depth_pack_dxil.h"
 #include "display_gamma_dxil.h"
 #include "resolve_scale_dxil.h"
+#include "pcss_shadow_dxil.h"
+#include "deferred_ao_shadow_dxil.h"
+#include "cas_post_dxil.h"
 #include "resolve_downscale_dxil.h"
 #include "d3d12_copy_dxil.h"
 
@@ -418,6 +421,8 @@ enum e_helper {
     k_helper_display_gamma,
     k_helper_resolve_scale,
     k_helper_downscale,
+    k_helper_ao_raw,
+    k_helper_cas,
     k_helper_count,
 };
 
@@ -513,6 +518,19 @@ struct s_d3d12 {
     s_pso_entry *helpers[k_helper_count];
     uint32_t helper_failed[k_helper_count];
     s_array<s_copy_pass> copy_passes;
+    // pcss_shadow.hlsl deferred shadow pass & deferred_ao_shadow.hlsl GTAO/contact-shadow pass
+    struct s_custom_graphics_pass {
+        s_pipeline_layout layout;
+        s_shader *vs, *ps;
+        struct {
+            s_gpu_graphics_state state;
+            s_pipeline *pipeline;
+        } pipelines[8];
+        uint32_t pipeline_count;
+        uint32_t failed;
+    };
+    s_custom_graphics_pass pcss;
+    s_custom_graphics_pass ao_shadow;
     // pipeline library (pipeline_cache_d3d12.bin)
     ID3D12PipelineLibrary *library;
     void *library_blob;
@@ -3726,6 +3744,8 @@ s_pso_entry *helper_pso(s_d3d12 *d, uint32_t helper, const char *name)
         { k_display_gamma_dxil, sizeof(k_display_gamma_dxil) },
         { k_resolve_scale_dxil, sizeof(k_resolve_scale_dxil) },
         { k_resolve_downscale_dxil, sizeof(k_resolve_downscale_dxil) },
+        { k_ao_raw_cs_dxil, sizeof(k_ao_raw_cs_dxil) },
+        { k_cas_dxil, sizeof(k_cas_dxil) },
     };
     s_shader shader = {};
     shader.code = k_code[helper].code;
@@ -5013,6 +5033,198 @@ uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_
                ? 1u : 0u;
 }
 
+uint32_t op_cmd_draw_pcss_shadow(s_gpu_backend *gpu, const s_gpu_graphics_state *state, s_gpu_image *scene_depth,
+                                 s_gpu_image *shadow_depth, s_gpu_image *scene_normal, s_gpu_buffer *parameters,
+                                 uint32_t parameters_offset)
+{
+    s_d3d12 *d = self_of(gpu);
+    ID3D12GraphicsCommandList *list = recording_list(d, "gpu_cmd_draw_pcss_shadow");
+    if (list == 0 || !d->rendering || state == 0 || scene_depth == 0 || shadow_depth == 0 || scene_normal == 0 ||
+        parameters == 0 || d->pcss.failed != 0)
+        return 0;
+    if (d->pcss.layout.root == 0) {
+        d->pcss.layout.root = root_signature_make(d, k_pcss_shadow_ps_dxil, sizeof(k_pcss_shadow_ps_dxil), "pcss_shadow");
+        d->pcss.vs = shader_wrap(k_pcss_shadow_vs_dxil, sizeof(k_pcss_shadow_vs_dxil));
+        d->pcss.ps = shader_wrap(k_pcss_shadow_ps_dxil, sizeof(k_pcss_shadow_ps_dxil));
+        if (d->pcss.layout.root == 0 || d->pcss.vs == 0 || d->pcss.ps == 0) {
+            d->pcss.failed = 1;
+            return 0;
+        }
+    }
+    s_pipeline *pipeline = 0;
+    for (uint32_t i = 0; i < d->pcss.pipeline_count; i++) {
+        if (memcmp(&d->pcss.pipelines[i].state, state, sizeof(*state)) == 0) {
+            pipeline = d->pcss.pipelines[i].pipeline;
+            break;
+        }
+    }
+    if (pipeline == 0) {
+        if (d->pcss.pipeline_count >= 8u)
+            return 0;
+        const s_gpu_shader_stage stages[2] = {
+            { k_gpu_stage_vertex, handle_of(d->pcss.vs), "vs_main" },
+            { k_gpu_stage_fragment, handle_of(d->pcss.ps), "ps_main" },
+        };
+        pipeline = graphics_pipeline(d, stages, 2, &d->pcss.layout, *state, 0);
+        if (pipeline == 0)
+            return 0;
+        d->pcss.pipelines[d->pcss.pipeline_count].state = *state;
+        d->pcss.pipelines[d->pcss.pipeline_count].pipeline = pipeline;
+        d->pcss.pipeline_count++;
+    }
+    s_image *im0 = image_of(scene_depth);
+    s_image *im1 = image_of(shadow_depth);
+    s_image *im2 = image_of(scene_normal);
+    const uint32_t d0 = im0->sampled_view.descriptor != k_none ? im0->sampled_view.descriptor : im0->view.descriptor;
+    const uint32_t d1 = im1->sampled_view.descriptor != k_none ? im1->sampled_view.descriptor : im1->view.descriptor;
+    const uint32_t d2 = im2->sampled_view.descriptor != k_none ? im2->sampled_view.descriptor : im2->view.descriptor;
+    if (d0 == k_none || d1 == k_none || d2 == k_none)
+        return 0;
+    image_state(d, im0, k_state_shader_read);
+    image_state(d, im1, k_state_shader_read);
+    image_state(d, im2, k_state_shader_read);
+    flush_barriers(d, list);
+    const uint32_t base = frame_descriptors(d, 3);
+    if (base == k_none)
+        return 0;
+    copy_view(d, base, d0);
+    copy_view(d, base + 1u, d1);
+    copy_view(d, base + 2u, d2);
+    s_bind_state &b = d->bind[k_gpu_bind_graphics];
+    if (b.root != d->pcss.layout.root) {
+        list->lpVtbl->SetGraphicsRootSignature(list, d->pcss.layout.root);
+        forget_bindings(d, k_gpu_bind_graphics);
+        b.root = d->pcss.layout.root;
+    }
+    if (d->pso_set != pipeline->entry->pso) {
+        list->lpVtbl->SetPipelineState(list, pipeline->entry->pso);
+        d->pso_set = pipeline->entry->pso;
+    }
+    if (d->topology_set != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+        list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d->topology_set = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    }
+    if (state->stencil_test != 0) {
+        list->lpVtbl->OMSetStencilRef(list, state->stencil_front.reference);
+        d->stencil_ref_set = state->stencil_front.reference;
+        d->dynamic_valid = 0;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    table.ptr = view_heap_gpu(d, base);
+    list->lpVtbl->SetGraphicsRootDescriptorTable(list, 0, table);
+    list->lpVtbl->SetGraphicsRootConstantBufferView(list, 1, buffer_of(parameters)->address + parameters_offset);
+    list->lpVtbl->DrawInstanced(list, 3, 1, 0, 0);
+    return 1u;
+}
+
+uint32_t op_cmd_draw_ao_shadow(s_gpu_backend *gpu, const s_gpu_graphics_state *state, s_gpu_image *scene_depth,
+                               s_gpu_image *scene_normal, s_gpu_buffer *parameters, uint32_t parameters_offset)
+{
+    s_d3d12 *d = self_of(gpu);
+    ID3D12GraphicsCommandList *list = recording_list(d, "gpu_cmd_draw_ao_shadow");
+    if (list == 0 || !d->rendering || state == 0 || scene_depth == 0 || scene_normal == 0 || parameters == 0 ||
+        d->ao_shadow.failed != 0)
+        return 0;
+    if (d->ao_shadow.layout.root == 0) {
+        d->ao_shadow.layout.root =
+            root_signature_make(d, k_ao_shadow_ps_dxil, sizeof(k_ao_shadow_ps_dxil), "ao_shadow");
+        d->ao_shadow.vs = shader_wrap(k_ao_shadow_vs_dxil, sizeof(k_ao_shadow_vs_dxil));
+        d->ao_shadow.ps = shader_wrap(k_ao_shadow_ps_dxil, sizeof(k_ao_shadow_ps_dxil));
+        if (d->ao_shadow.layout.root == 0 || d->ao_shadow.vs == 0 || d->ao_shadow.ps == 0) {
+            d->ao_shadow.failed = 1;
+            return 0;
+        }
+    }
+    s_pipeline *pipeline = 0;
+    for (uint32_t i = 0; i < d->ao_shadow.pipeline_count; i++) {
+        if (memcmp(&d->ao_shadow.pipelines[i].state, state, sizeof(*state)) == 0) {
+            pipeline = d->ao_shadow.pipelines[i].pipeline;
+            break;
+        }
+    }
+    if (pipeline == 0) {
+        if (d->ao_shadow.pipeline_count >= 8u)
+            return 0;
+        const s_gpu_shader_stage stages[2] = {
+            { k_gpu_stage_vertex, handle_of(d->ao_shadow.vs), "vs_main" },
+            { k_gpu_stage_fragment, handle_of(d->ao_shadow.ps), "ps_main" },
+        };
+        pipeline = graphics_pipeline(d, stages, 2, &d->ao_shadow.layout, *state, 0);
+        if (pipeline == 0)
+            return 0;
+        d->ao_shadow.pipelines[d->ao_shadow.pipeline_count].state = *state;
+        d->ao_shadow.pipelines[d->ao_shadow.pipeline_count].pipeline = pipeline;
+        d->ao_shadow.pipeline_count++;
+    }
+    s_image *im0 = image_of(scene_depth);
+    s_image *im1 = image_of(scene_normal);
+    const uint32_t d0 = im0->sampled_view.descriptor != k_none ? im0->sampled_view.descriptor : im0->view.descriptor;
+    const uint32_t d1 = im1->sampled_view.descriptor != k_none ? im1->sampled_view.descriptor : im1->view.descriptor;
+    if (d0 == k_none || d1 == k_none)
+        return 0;
+    image_state(d, im0, k_state_shader_read);
+    image_state(d, im1, k_state_shader_read);
+    flush_barriers(d, list);
+    const uint32_t base = frame_descriptors(d, 2);
+    if (base == k_none)
+        return 0;
+    copy_view(d, base, d0);
+    copy_view(d, base + 1u, d1);
+    s_bind_state &b = d->bind[k_gpu_bind_graphics];
+    if (b.root != d->ao_shadow.layout.root) {
+        list->lpVtbl->SetGraphicsRootSignature(list, d->ao_shadow.layout.root);
+        forget_bindings(d, k_gpu_bind_graphics);
+        b.root = d->ao_shadow.layout.root;
+    }
+    if (d->pso_set != pipeline->entry->pso) {
+        list->lpVtbl->SetPipelineState(list, pipeline->entry->pso);
+        d->pso_set = pipeline->entry->pso;
+    }
+    if (d->topology_set != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+        list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d->topology_set = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    table.ptr = view_heap_gpu(d, base);
+    list->lpVtbl->SetGraphicsRootDescriptorTable(list, 0, table);
+    list->lpVtbl->SetGraphicsRootConstantBufferView(list, 1, buffer_of(parameters)->address + parameters_offset);
+    list->lpVtbl->DrawInstanced(list, 3, 1, 0, 0);
+    return 1u;
+}
+
+uint32_t op_cmd_dispatch_ao_raw(s_gpu_backend *gpu, s_gpu_image *scene_depth, s_gpu_image *destination,
+                                s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    s_d3d12 *d = self_of(gpu);
+    s_image *from = image_of(scene_depth);
+    s_image *to = image_of(destination);
+    if (from == 0 || to == 0 || parameters == 0 || to->uav == k_none || width == 0 || height == 0)
+        return 0;
+    const s_view *src_view = from->sampled_view.descriptor != k_none ? &from->sampled_view : &from->view;
+    if (src_view->descriptor == k_none)
+        return 0;
+    if (!helper_pass(d, k_helper_ao_raw, "gpu_cmd_dispatch_ao_raw", from, src_view, 0, to,
+                     buffer_of(parameters)->address + parameters_offset, width, height))
+        return 0;
+    image_state(d, to, k_state_shader_read);
+    flush_barriers(d, frame_list(d));
+    return 1u;
+}
+
+uint32_t op_cmd_cas(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, s_gpu_buffer *parameters,
+                    uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    s_d3d12 *d = self_of(gpu);
+    s_image *from = image_of(source);
+    s_image *to = image_of(destination);
+    if (from == 0 || to == 0 || parameters == 0 || to->uav == k_none || width == 0 || height == 0)
+        return 0;
+    if (!helper_pass(d, k_helper_cas, "gpu_cmd_cas", from, &from->view, 0, to,
+                     buffer_of(parameters)->address + parameters_offset, width, height))
+        return 0;
+    return 1u;
+}
+
 int op_occlusion_begin(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record)
 {
     return occlusion_begin(self_of(gpu), out_serial, out_record);
@@ -5148,6 +5360,10 @@ const s_gpu_backend_ops k_ops = {
     op_cmd_pack_depth_stencil,
     op_cmd_apply_display_gamma,
     op_cmd_scale_image_rect,
+    op_cmd_draw_pcss_shadow,
+    op_cmd_draw_ao_shadow,
+    op_cmd_dispatch_ao_raw,
+    op_cmd_cas,
     op_occlusion_begin,
     op_occlusion_end,
     op_occlusion_result,
@@ -5159,7 +5375,7 @@ const s_gpu_backend_ops k_ops = {
     op_cmd_blit_to_swapchain,
     op_swapchain_present,
 };
-static_assert(sizeof(k_ops) == 106 * sizeof(void *), "every operation of s_gpu_backend_ops");
+static_assert(sizeof(k_ops) == 110 * sizeof(void *), "every operation of s_gpu_backend_ops");
 
 // ---- creation ----
 
@@ -5590,6 +5806,16 @@ void backend_destroy(s_d3d12 *d)
         group_release(d, d->cached_groups.items[i]);
     d->cached_groups.release();
     d->copy_passes.release();
+    for (uint32_t i = 0; i < d->pcss.pipeline_count; i++)
+        free(d->pcss.pipelines[i].pipeline);
+    free(d->pcss.vs);
+    free(d->pcss.ps);
+    release(d->pcss.layout.root);
+    for (uint32_t i = 0; i < d->ao_shadow.pipeline_count; i++)
+        free(d->ao_shadow.pipelines[i].pipeline);
+    free(d->ao_shadow.vs);
+    free(d->ao_shadow.ps);
+    release(d->ao_shadow.layout.root);
     for (uint32_t i = 0; i < d->psos.count; i++) {
         release(d->psos.items[i]->pso);
         free(d->psos.items[i]);

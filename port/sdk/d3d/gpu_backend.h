@@ -315,6 +315,7 @@ struct s_gpu_backend_create_info {
 };
 #define GPU_XENOS_FEATURES 1u         /* the translated shaders' features */
 #define GPU_XENOS_MEMORY_VIEWS 2u     /* the pack reaches memory through views (Vulkan ABI 7: no device addresses) */
+#define GPU_XENOS_REFLECTIONS 4u      /* pixel shaders follow reflected rays (Vulkan ABI 5, reflection_trace.h) */
 
 /* What a backend and its device can do. Filled at creation, constant afterwards. */
 #define GPU_FRAMES_MAX 4u
@@ -621,6 +622,12 @@ struct s_gpu_copy_rect {
 /* gpu_cmd_scale_image_rect's parameters (resolve_scale.hlsl): int4 { x, y, width, height }, float4 { factor, clamp, low,
  * high }. */
 #define GPU_SCALE_IMAGE_PARAMETERS_SIZE 32u
+/* gpu_cmd_draw_pcss_shadow's parameters (pcss_shadow.hlsl): 12 float4s (192 bytes). */
+#define GPU_PCSS_SHADOW_PARAMETERS_SIZE 192u
+/* gpu_cmd_draw_ao_shadow's parameters (deferred_ao_shadow.hlsl): 10 float4s (160 bytes). */
+#define GPU_AO_SHADOW_PARAMETERS_SIZE 160u
+/* gpu_cmd_cas's parameters (cas_post.hlsl): int4 rect + float4 params (32 bytes). */
+#define GPU_CAS_PARAMETERS_SIZE 32u
 
 /* ---- the operations ---- */
 
@@ -785,6 +792,17 @@ struct s_gpu_backend_ops {
     uint32_t (*cmd_scale_image_rect)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                      s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
                                      uint32_t height);
+    uint32_t (*cmd_draw_pcss_shadow)(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
+                                     s_gpu_image *scene_depth, s_gpu_image *shadow_depth, s_gpu_image *scene_normal,
+                                     s_gpu_buffer *parameters, uint32_t parameters_offset);
+    uint32_t (*cmd_draw_ao_shadow)(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
+                                   s_gpu_image *scene_depth, s_gpu_image *scene_normal,
+                                   s_gpu_buffer *parameters, uint32_t parameters_offset);
+    uint32_t (*cmd_dispatch_ao_raw)(s_gpu_backend *gpu, s_gpu_image *scene_depth, s_gpu_image *destination,
+                                    s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
+                                    uint32_t height);
+    uint32_t (*cmd_cas)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                        s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height);
 
     /* occlusion queries */
     int (*occlusion_begin)(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record);
@@ -1197,6 +1215,31 @@ GPU_INLINE uint32_t gpu_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *so
                                              s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
                                              uint32_t height)
 { return gpu->ops->cmd_scale_image_rect(gpu, source, destination, parameters, parameters_offset, width, height); }
+GPU_INLINE uint32_t gpu_cmd_draw_pcss_shadow(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
+                                             s_gpu_image *scene_depth, s_gpu_image *shadow_depth,
+                                             s_gpu_image *scene_normal, s_gpu_buffer *parameters,
+                                             uint32_t parameters_offset)
+{
+    return gpu->ops->cmd_draw_pcss_shadow(gpu, state, scene_depth, shadow_depth, scene_normal, parameters,
+                                          parameters_offset);
+}
+GPU_INLINE uint32_t gpu_cmd_draw_ao_shadow(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
+                                           s_gpu_image *scene_depth, s_gpu_image *scene_normal,
+                                           s_gpu_buffer *parameters, uint32_t parameters_offset)
+{
+    return gpu->ops->cmd_draw_ao_shadow(gpu, state, scene_depth, scene_normal, parameters, parameters_offset);
+}
+GPU_INLINE uint32_t gpu_cmd_dispatch_ao_raw(s_gpu_backend *gpu, s_gpu_image *scene_depth, s_gpu_image *destination,
+                                            s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
+                                            uint32_t height)
+{
+    return gpu->ops->cmd_dispatch_ao_raw(gpu, scene_depth, destination, parameters, parameters_offset, width, height);
+}
+GPU_INLINE uint32_t gpu_cmd_cas(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    return gpu->ops->cmd_cas(gpu, source, destination, parameters, parameters_offset, width, height);
+}
 
 /* Occlusion queries (D3DQUERYTYPE_OCCLUSION): begin opens one in the recording frame (its frame serial and record in
  * the outs; 0 when none can be had), the draws until end count their passing samples across renderings; result: 1

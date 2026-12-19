@@ -119,9 +119,11 @@ c_sorter<s_render_cluster_part, 512> g_cluster_sorted_order = {{0}, 0, g_render_
 #include "geometry/render_geometry_parts.h"
 #include "main/main_render_prediction_types.h"
 #include "models/render_model_definitions.h"
+#include "platform/renderer.h"
 #include "rasterizer/xenon/rasterizer_shader_bounds.h"
 #include "rasterizer/xenon/rasterizer_xenon_submit.h"
 #include "render/render_lightmap_shadows_globals.h"
+#include "render/render_quality_settings.h"
 #include "render/views/player_view_types.h"
 #include "render/views/render_player_view.h"
 #include "scenario/scenario_access.h"
@@ -1728,6 +1730,49 @@ long g_breakable_surface_frame_index;
 unsigned char g_breakable_surface_stencil_ref;
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// PC, the Reflections setting: whether the reflection picture a placed piece uses was taken by it. All pieces hold the
+// map's first picture, wherever they stand; following a reflected ray through it only works for those nearest to it.
+static bool render_structure_piece_by_its_reflection(long bsp_index, const structure_instanced_geometry_instance *instance)
+{
+    static struct
+    {
+        long scenario_index, bsp_index, cubemap_index;
+        real_point3d center;
+        bool by_it;
+    } cache[1024];
+    const long slot = (long)((instance->checksum ^ (unsigned long)bsp_index * 701ul) & 1023ul);
+    const real_point3d *center = &instance->world_bounding_sphere_center;
+    if (cache[slot].scenario_index == global_scenario_index && cache[slot].bsp_index == bsp_index &&
+        cache[slot].cubemap_index == instance->cubemap_index && cache[slot].center.x == center->x &&
+        cache[slot].center.y == center->y && cache[slot].center.z == center->z)
+        return cache[slot].by_it;
+    const structure_bsp *bsp = get_structure_bsp_for_rendering(bsp_index);
+    float own = 3.4028235e+38f, nearest = 3.4028235e+38f;
+    for (long c = 0; c < bsp->clusters.count; c++)
+    {
+        const structure_cluster *cluster = &((const structure_cluster *)bsp->clusters.address)[c];
+        for (long i = 0; i < cluster->cluster_cubemaps.count; i++)
+        {
+            const s_structure_cluster_cubemap_info *info = &((const s_structure_cluster_cubemap_info *)cluster->cluster_cubemaps.address)[i];
+            float gap = distance3d(&info->position, center) - instance->world_bounding_sphere_radius;
+            if (gap < 0.0f)
+                gap = 0.0f;
+            if (gap < nearest)
+                nearest = gap;
+            if (info->cubemap_bitmap_index == instance->cubemap_index && gap < own)
+                own = gap;
+        }
+    }
+    cache[slot].scenario_index = global_scenario_index;
+    cache[slot].bsp_index = bsp_index;
+    cache[slot].cubemap_index = instance->cubemap_index;
+    cache[slot].center = *center;
+    cache[slot].by_it = own <= nearest;
+    return cache[slot].by_it;
+}
+#endif
+
 namespace {
 void render_structure_draw_instance_part(s_render_structure_instance_part_context &context, long part_index, long mode, long count)
 {
@@ -1789,6 +1834,11 @@ void render_structure_draw_instance_part(s_render_structure_instance_part_contex
         union { unsigned short value; s_cluster_reference option; } invalid;
         invalid.value = 0xffff;
         long cubemap_index = instance->cubemap_index;
+#if !defined(_XBOX) || defined(__clang__)
+        const bool reflection_apart = render_quality_reflection_size() != 0 && !render_structure_piece_by_its_reflection(bsp_index, instance);
+        if (reflection_apart)
+            port_renderer_reflection_apart(1);
+#endif
         render_method_submit_set_structure_data(true, bsp_index, invalid.option, instance_part->instance_index,
             option, cubemap_index, option, cubemap_index, 1.0f, 0, instance_part->instance_index, 0);
         const s_mesh *mesh = context.mesh;
@@ -1823,6 +1873,10 @@ void render_structure_draw_instance_part(s_render_structure_instance_part_contex
             breakable_surface_render_cracks(instance_part->structure_bsp_index, instance_part->instance_index,
                 materials[part->render_method_index].breakable_surface_index);
         }
+#if !defined(_XBOX) || defined(__clang__)
+        if (reflection_apart)
+            port_renderer_reflection_apart(0);
+#endif
     }
     c_render_method_data::m_valid = false;
     render_method_submit_valid();

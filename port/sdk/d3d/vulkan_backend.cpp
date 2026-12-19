@@ -2118,6 +2118,7 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
     backend->frame_index = backend->frame_count - 1;
     backend->xenos_requested = info->xenos_features != 0;
     backend->memory_views = (info->xenos_features & VULKAN_XENOS_MEMORY_VIEWS) != 0;
+    backend->trace_reflections = (info->xenos_features & VULKAN_XENOS_REFLECTIONS) != 0;
 
     int32_t validation_setting = 0, device_index = info->device_index;
     bool validation = info->validation != 0 ||
@@ -2271,6 +2272,22 @@ extern "C" void vulkan_backend_destroy(s_vulkan_backend *backend)
             if (pass.module != VK_NULL_HANDLE)
                 vulkan_shader_module_destroy(backend, pass.module);
         }
+        for (uint32_t i = 0; i < backend->pcss.pipeline_count; i++)
+            if (backend->pcss.pipelines[i].pipeline != 0)
+                vulkan_pipeline_destroy(backend, backend->pcss.pipelines[i].pipeline);
+        if (backend->pcss.vs != VK_NULL_HANDLE)
+            vulkan_shader_module_destroy(backend, backend->pcss.vs);
+        if (backend->pcss.ps != VK_NULL_HANDLE)
+            vulkan_shader_module_destroy(backend, backend->pcss.ps);
+        if (backend->pcss.cmp_sampler != VK_NULL_HANDLE)
+            vulkan_sampler_destroy(backend, backend->pcss.cmp_sampler);
+        for (uint32_t i = 0; i < backend->ao_shadow.pipeline_count; i++)
+            if (backend->ao_shadow.pipelines[i].pipeline != 0)
+                vulkan_pipeline_destroy(backend, backend->ao_shadow.pipelines[i].pipeline);
+        if (backend->ao_shadow.vs != VK_NULL_HANDLE)
+            vulkan_shader_module_destroy(backend, backend->ao_shadow.vs);
+        if (backend->ao_shadow.ps != VK_NULL_HANDLE)
+            vulkan_shader_module_destroy(backend, backend->ao_shadow.ps);
         vulkan_swapchain_destroy(backend);
 #ifdef HALO3_64BIT
         if (backend->depth_gather_buffer != 0)
@@ -3635,7 +3652,10 @@ extern "C" VkSampler vulkan_sampler_create(s_vulkan_backend *backend, const s_vu
     create.addressModeU = (VkSamplerAddressMode)desc->address_u;
     create.addressModeV = (VkSamplerAddressMode)desc->address_v;
     create.addressModeW = (VkSamplerAddressMode)desc->address_w;
-    create.mipLodBias = desc->mip_lod_bias;
+    const float max_lod_bias = backend->properties.limits.maxSamplerLodBias;
+    create.mipLodBias = desc->mip_lod_bias < -max_lod_bias ? -max_lod_bias
+                        : desc->mip_lod_bias > max_lod_bias ? max_lod_bias
+                                                            : desc->mip_lod_bias;
     if (desc->max_anisotropy > 1.0f && backend->sampler_anisotropy) {
         float limit = backend->properties.limits.maxSamplerAnisotropy;
         create.anisotropyEnable = VK_TRUE;
@@ -7450,6 +7470,9 @@ extern "C" VkResult vulkan_buffer_download(s_vulkan_backend *backend, s_vulkan_b
 #include "depth_gather_spirv.h"
 #endif
 #include "aa_spirv.h"
+#include "cas_post_spirv.h"
+#include "pcss_shadow_spirv.h"
+#include "deferred_ao_shadow_spirv.h"
 
 extern "C" uint32_t vulkan_format_storage(s_vulkan_backend *backend, uint32_t format)
 {
@@ -7742,6 +7765,325 @@ extern "C" uint32_t vulkan_cmd_smaa(s_vulkan_backend *backend, s_vulkan_image *s
     image_pass2(backend, "vulkan_cmd_smaa_blend", blend_pass, blend_spirv, blend_spirv_size, source, weights,
                 destination, parameters, parameters_offset, k_vulkan_aa_parameters_size, width, height);
     return backend->image_passes[blend_pass].failed == 0 ? 1u : 0u;
+}
+
+extern "C" uint32_t vulkan_cmd_cas(s_vulkan_backend *backend, s_vulkan_image *source, s_vulkan_image *destination,
+                                   s_vulkan_buffer *parameters, uint32_t parameters_offset, uint32_t width,
+                                   uint32_t height)
+{
+    if (source == 0 || destination == 0 || parameters == 0 ||
+        (destination->desc.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0)
+        return 0;
+    uint32_t pass;
+    const uint32_t *spirv;
+    size_t spirv_size;
+    if (destination->desc.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        pass = k_vulkan_image_pass_cas_f16;
+        spirv = k_cas_f16_spirv;
+        spirv_size = sizeof(k_cas_f16_spirv);
+    } else if (destination->desc.format == VK_FORMAT_R8G8B8A8_UNORM) {
+        pass = k_vulkan_image_pass_cas_u8;
+        spirv = k_cas_u8_spirv;
+        spirv_size = sizeof(k_cas_u8_spirv);
+    } else {
+        return 0;
+    }
+    image_pass(backend, "vulkan_cmd_cas", pass, spirv, spirv_size, source, destination, parameters, parameters_offset,
+               k_vulkan_cas_parameters_size, width, height);
+    return backend->image_passes[pass].failed == 0 ? 1u : 0u;
+}
+
+static bool pcss_init(s_vulkan_backend *backend)
+{
+    s_vulkan_pcss_state &p = backend->pcss;
+    if (p.failed != 0)
+        return false;
+    if (p.pipeline_layout != VK_NULL_HANDLE)
+        return true;
+    p.vs = vulkan_shader_module_create(backend, k_pcss_shadow_vs_spirv, sizeof(k_pcss_shadow_vs_spirv));
+    p.ps = vulkan_shader_module_create(backend, k_pcss_shadow_ps_spirv, sizeof(k_pcss_shadow_ps_spirv));
+    if (p.vs == VK_NULL_HANDLE || p.ps == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    s_vulkan_sampler_desc sd = {};
+    sd.mag_filter = VK_FILTER_LINEAR;
+    sd.min_filter = VK_FILTER_LINEAR;
+    sd.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sd.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sd.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sd.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sd.compare_enable = 1;
+    sd.compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+    sd.max_lod = 0.0f;
+    p.cmp_sampler = vulkan_sampler_create(backend, &sd);
+    if (p.cmp_sampler == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    const s_vulkan_layout_binding bindings[5] = {
+        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+    };
+    p.set_layout = vulkan_descriptor_set_layout_get(backend, bindings, 5);
+    if (p.set_layout == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    p.pipeline_layout = vulkan_pipeline_layout_get(backend, &p.set_layout, 1);
+    if (p.pipeline_layout == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    return true;
+}
+
+extern "C" uint32_t vulkan_cmd_draw_pcss_shadow(s_vulkan_backend *backend, const struct s_vulkan_graphics_state *state,
+                                                s_vulkan_image *scene_depth, s_vulkan_image *shadow_depth,
+                                                s_vulkan_image *scene_normal, s_vulkan_buffer *parameters,
+                                                uint32_t parameters_offset)
+{
+    if (backend == 0 || state == 0 || scene_depth == 0 || shadow_depth == 0 || scene_normal == 0 || parameters == 0 ||
+        !backend->rendering)
+        return 0;
+    VkCommandBuffer command_buffer = recording_command_buffer(backend, "vulkan_cmd_draw_pcss_shadow");
+    if (command_buffer == 0 || !pcss_init(backend))
+        return 0;
+    s_vulkan_pcss_state &p = backend->pcss;
+    s_vulkan_pipeline *pipeline = 0;
+    for (uint32_t i = 0; i < p.pipeline_count; i++) {
+        if (memcmp(&p.pipelines[i].state, state, sizeof(*state)) == 0) {
+            pipeline = p.pipelines[i].pipeline;
+            break;
+        }
+    }
+    if (pipeline == 0) {
+        if (p.pipeline_count >= k_vulkan_pcss_pipelines)
+            return 0;
+        const s_vulkan_shader_stage stages[2] = {
+            { VK_SHADER_STAGE_VERTEX_BIT, p.vs, "vs_main" },
+            { VK_SHADER_STAGE_FRAGMENT_BIT, p.ps, "ps_main" },
+        };
+        pipeline = vulkan_graphics_pipeline_create_stages(backend, stages, 2, p.pipeline_layout, state, 0);
+        if (pipeline == 0)
+            return 0;
+        p.pipelines[p.pipeline_count].state = *state;
+        p.pipelines[p.pipeline_count].pipeline = pipeline;
+        p.pipeline_count++;
+    }
+    VkDescriptorSet set = vulkan_descriptor_set_allocate(backend, p.set_layout, 1);
+    if (set == VK_NULL_HANDLE)
+        return 0;
+    const VkImageView v0 = scene_depth->sampled_view != VK_NULL_HANDLE ? scene_depth->sampled_view : scene_depth->view;
+    const VkImageView v1 = shadow_depth->sampled_view != VK_NULL_HANDLE ? shadow_depth->sampled_view : shadow_depth->view;
+    const VkImageView v2 = scene_normal->sampled_view != VK_NULL_HANDLE ? scene_normal->sampled_view : scene_normal->view;
+    if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE || v2 == VK_NULL_HANDLE)
+        return 0;
+    VkDescriptorImageInfo img_infos[4] = {};
+    img_infos[0].imageView = v0;
+    img_infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_infos[1].imageView = v1;
+    img_infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_infos[2].imageView = v2;
+    img_infos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_infos[3].sampler = p.cmp_sampler;
+    VkDescriptorBufferInfo buf_info = {};
+    buf_info.buffer = parameters->buffer;
+    buf_info.offset = parameters_offset;
+    buf_info.range = k_vulkan_pcss_shadow_parameters_size;
+    VkWriteDescriptorSet writes[5] = {};
+    for (uint32_t i = 0; i < 5; i++) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[0].pImageInfo = &img_infos[0];
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[1].pImageInfo = &img_infos[1];
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[2].pImageInfo = &img_infos[2];
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writes[3].pImageInfo = &img_infos[3];
+    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[4].pBufferInfo = &buf_info;
+    backend->vk.vkUpdateDescriptorSets(backend->device, 5, writes, 0, 0);
+
+    vulkan_cmd_bind_pipeline_state(backend, pipeline, state);
+    record_descriptor_sets(backend, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline_layout, 0, 1, &set,
+                           0, 0);
+    vulkan_cmd_draw(backend, 3, 1, 0, 0);
+    return 1u;
+}
+
+static bool ao_shadow_init(s_vulkan_backend *backend)
+{
+    s_vulkan_pcss_state &p = backend->ao_shadow;
+    if (p.failed)
+        return false;
+    if (p.pipeline_layout != VK_NULL_HANDLE)
+        return true;
+    p.vs = vulkan_shader_module_create(backend, k_ao_shadow_vs_spirv, sizeof(k_ao_shadow_vs_spirv));
+    p.ps = vulkan_shader_module_create(backend, k_ao_shadow_ps_spirv, sizeof(k_ao_shadow_ps_spirv));
+    if (p.vs == VK_NULL_HANDLE || p.ps == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    const s_vulkan_layout_binding bindings[3] = {
+        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+        { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+    };
+    p.set_layout = vulkan_descriptor_set_layout_get(backend, bindings, 3);
+    if (p.set_layout == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    p.pipeline_layout = vulkan_pipeline_layout_get(backend, &p.set_layout, 1);
+    if (p.pipeline_layout == VK_NULL_HANDLE) {
+        p.failed = 1;
+        return false;
+    }
+    return true;
+}
+
+extern "C" uint32_t vulkan_cmd_dispatch_ao_raw(s_vulkan_backend *backend, s_vulkan_image *scene_depth,
+                                               s_vulkan_image *destination, s_vulkan_buffer *parameters,
+                                               uint32_t parameters_offset, uint32_t width, uint32_t height)
+{
+    if (backend == 0 || scene_depth == 0 || destination == 0 || parameters == 0 || width == 0 || height == 0)
+        return 0;
+    VkCommandBuffer command_buffer = recording_command_buffer(backend, "vulkan_cmd_dispatch_ao_raw");
+    if (command_buffer == 0 || (destination->desc.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0)
+        return 0;
+    const s_vulkan_layout_binding bindings[3] = {
+        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+        { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+    };
+    s_vulkan_image_pass &state = backend->image_passes[k_vulkan_image_pass_ao_raw];
+    if (!image_pass_pipeline(backend, "vulkan_cmd_dispatch_ao_raw", &state, k_ao_raw_cs_spirv,
+                             sizeof(k_ao_raw_cs_spirv), bindings, 3u))
+        return 0;
+    const VkImageView src_view =
+        scene_depth->sampled_view != VK_NULL_HANDLE ? scene_depth->sampled_view : scene_depth->view;
+    if (src_view == VK_NULL_HANDLE || destination->view == VK_NULL_HANDLE)
+        return 0;
+    bool need_write = true;
+    VkDescriptorSet set = image_pass_descriptor_set(backend, state, src_view, VK_NULL_HANDLE, destination->view,
+                                                    parameters->buffer, parameters_offset,
+                                                    k_vulkan_ao_shadow_parameters_size, &need_write);
+    if (set == VK_NULL_HANDLE)
+        return 0;
+    if (need_write) {
+        VkDescriptorImageInfo img_infos[2] = {};
+        img_infos[0].imageView = src_view;
+        img_infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        img_infos[1].imageView = destination->view;
+        img_infos[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkDescriptorBufferInfo buf_info = {};
+        buf_info.buffer = parameters->buffer;
+        buf_info.offset = parameters_offset;
+        buf_info.range = k_vulkan_ao_shadow_parameters_size;
+        VkWriteDescriptorSet writes[3] = {};
+        for (uint32_t i = 0; i < 3u; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+        }
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[0].pImageInfo = &img_infos[0];
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &img_infos[1];
+        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[2].pBufferInfo = &buf_info;
+        backend->vk.vkUpdateDescriptorSets(backend->device, 3, writes, 0, 0);
+    }
+    if (backend->rendering)
+        vulkan_cmd_end_rendering(backend);
+    vulkan_cmd_flush_memexports(backend);
+    cmd_transition_pair(backend, command_buffer, scene_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, destination,
+                        VK_IMAGE_LAYOUT_GENERAL, true);
+    cmd_bind_pipeline(backend, command_buffer, state.pipeline, 1);
+    record_descriptor_sets(backend, command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, state.pipeline->layout, 0, 1, &set,
+                           0, 0);
+    record_dispatch(backend, command_buffer, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+    cmd_transition(backend, command_buffer, destination, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return 1u;
+}
+
+extern "C" uint32_t vulkan_cmd_draw_ao_shadow(s_vulkan_backend *backend, const struct s_vulkan_graphics_state *state,
+                                              s_vulkan_image *scene_depth, s_vulkan_image *scene_normal,
+                                              s_vulkan_buffer *parameters, uint32_t parameters_offset)
+{
+    if (backend == 0 || state == 0 || scene_depth == 0 || scene_normal == 0 || parameters == 0 || !backend->rendering)
+        return 0;
+    VkCommandBuffer command_buffer = recording_command_buffer(backend, "vulkan_cmd_draw_ao_shadow");
+    if (command_buffer == 0 || !ao_shadow_init(backend))
+        return 0;
+    s_vulkan_pcss_state &p = backend->ao_shadow;
+    s_vulkan_pipeline *pipeline = 0;
+    for (uint32_t i = 0; i < p.pipeline_count; i++) {
+        if (memcmp(&p.pipelines[i].state, state, sizeof(*state)) == 0) {
+            pipeline = p.pipelines[i].pipeline;
+            break;
+        }
+    }
+    if (pipeline == 0) {
+        if (p.pipeline_count >= k_vulkan_pcss_pipelines)
+            return 0;
+        const s_vulkan_shader_stage stages[2] = {
+            { VK_SHADER_STAGE_VERTEX_BIT, p.vs, "vs_main" },
+            { VK_SHADER_STAGE_FRAGMENT_BIT, p.ps, "ps_main" },
+        };
+        pipeline = vulkan_graphics_pipeline_create_stages(backend, stages, 2, p.pipeline_layout, state, 0);
+        if (pipeline == 0)
+            return 0;
+        p.pipelines[p.pipeline_count].state = *state;
+        p.pipelines[p.pipeline_count].pipeline = pipeline;
+        p.pipeline_count++;
+    }
+    VkDescriptorSet set = vulkan_descriptor_set_allocate(backend, p.set_layout, 1);
+    if (set == VK_NULL_HANDLE)
+        return 0;
+    const VkImageView v0 = scene_depth->sampled_view != VK_NULL_HANDLE ? scene_depth->sampled_view : scene_depth->view;
+    const VkImageView v1 = scene_normal->sampled_view != VK_NULL_HANDLE ? scene_normal->sampled_view : scene_normal->view;
+    if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE)
+        return 0;
+    VkDescriptorImageInfo img_infos[2] = {};
+    img_infos[0].imageView = v0;
+    img_infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_infos[1].imageView = v1;
+    img_infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo buf_info = {};
+    buf_info.buffer = parameters->buffer;
+    buf_info.offset = parameters_offset;
+    buf_info.range = k_vulkan_ao_shadow_parameters_size;
+    VkWriteDescriptorSet writes[3] = {};
+    for (uint32_t i = 0; i < 3; i++) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[0].pImageInfo = &img_infos[0];
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[1].pImageInfo = &img_infos[1];
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[2].pBufferInfo = &buf_info;
+    backend->vk.vkUpdateDescriptorSets(backend->device, 3, writes, 0, 0);
+
+    vulkan_cmd_bind_pipeline_state(backend, pipeline, state);
+    record_descriptor_sets(backend, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline_layout, 0, 1, &set,
+                           0, 0);
+    vulkan_cmd_draw(backend, 3, 1, 0, 0);
+    return 1u;
 }
 
 extern "C" void vulkan_cmd_reinterpret_7e3(s_vulkan_backend *backend, s_vulkan_image *source,
@@ -8056,7 +8398,8 @@ extern "C" void vulkan_cmd_copy_image_to_buffer(s_vulkan_backend *backend, s_vul
     cmd_transition(backend, command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy copy = {};
     copy.bufferOffset = offset;
-    copy.imageSubresource.aspectMask = image->aspect;
+    // one aspect a copy: a depth and stencil image's depth
+    copy.imageSubresource.aspectMask = (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : image->aspect;
     copy.imageSubresource.mipLevel = level;
     copy.imageSubresource.baseArrayLayer = layer;
     copy.imageSubresource.layerCount = 1;

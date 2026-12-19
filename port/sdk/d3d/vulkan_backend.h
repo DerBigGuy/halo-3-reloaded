@@ -94,6 +94,7 @@ struct s_vulkan_backend_create_info {
                                          addresses: vulkan_cmd_bind_xenos_memory) */
 };
 #define VULKAN_XENOS_MEMORY_VIEWS 2u
+#define VULKAN_XENOS_REFLECTIONS 4u /* GPU_XENOS_REFLECTIONS */
 
 struct s_vulkan_device_info {
     char name[256];
@@ -715,6 +716,21 @@ uint32_t vulkan_cmd_fxaa(s_vulkan_backend *backend, s_vulkan_image *source, s_vu
 uint32_t vulkan_cmd_smaa(s_vulkan_backend *backend, s_vulkan_image *source, s_vulkan_image *edges,
                          s_vulkan_image *weights, s_vulkan_image *destination, s_vulkan_buffer *parameters,
                          uint32_t parameters_offset, uint32_t width, uint32_t height);
+#define k_vulkan_cas_parameters_size 32u
+uint32_t vulkan_cmd_cas(s_vulkan_backend *backend, s_vulkan_image *source, s_vulkan_image *destination,
+                        s_vulkan_buffer *parameters, uint32_t parameters_offset, uint32_t width, uint32_t height);
+#define k_vulkan_pcss_shadow_parameters_size 192u
+uint32_t vulkan_cmd_draw_pcss_shadow(s_vulkan_backend *backend, const struct s_vulkan_graphics_state *state,
+                                     s_vulkan_image *scene_depth, s_vulkan_image *shadow_depth,
+                                     s_vulkan_image *scene_normal, s_vulkan_buffer *parameters,
+                                     uint32_t parameters_offset);
+#define k_vulkan_ao_shadow_parameters_size 160u
+uint32_t vulkan_cmd_dispatch_ao_raw(s_vulkan_backend *backend, s_vulkan_image *scene_depth, s_vulkan_image *destination,
+                                    s_vulkan_buffer *parameters, uint32_t parameters_offset, uint32_t width,
+                                    uint32_t height);
+uint32_t vulkan_cmd_draw_ao_shadow(s_vulkan_backend *backend, const struct s_vulkan_graphics_state *state,
+                                   s_vulkan_image *scene_depth, s_vulkan_image *scene_normal,
+                                   s_vulkan_buffer *parameters, uint32_t parameters_offset);
 /* Diagnostics: with HALO3_VULKAN_CHECKPOINTS=1 on a device with VK_NV_device_diagnostic_checkpoints, a checkpoint
  * marks the commands recorded after it, and on a device loss the backend logs the last checkpoints the queue
  * reached, each described through `describe` (the marker is the caller's). Without it these do nothing. */

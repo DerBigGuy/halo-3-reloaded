@@ -1200,6 +1200,7 @@ static __forceinline bool render_objects_static_lighting_fade_flag_test(unsigned
 static __forceinline unsigned long render_objects_static_lighting_fade_split_view(long count) { return count >= 4 || 1
     < count; }
 
+#include "render/render_quality_settings.h"
 #if !defined(_XBOX) || defined(__clang__)
 extern "C" int __cdecl port_config_splitscreen_full_quality(void);
 #endif
@@ -1261,6 +1262,11 @@ extern "C" void render_object_compute_fade(long object_index, float distance, un
     float visibility_fade = 1.0f;
     float lod_fade = 1.0f;
     float shadow_distance = g_shadow_fade_distance_scale * distance;
+#if !defined(_XBOX) || defined(__clang__)
+    // PC: Shadow Quality above Original keeps an object's shadow half as far again
+    if (render_quality_shadow_mode() != _port_shadow_quality_original)
+        shadow_distance *= 1.0f / 1.5f;
+#endif
     if ((shadow_distance < parameters.shadow_fade_start_distance + radius_distance) == false) {
         shadow_fade = 0.0f;
     } else if (shadow_distance > parameters.shadow_fade_start_distance) {
