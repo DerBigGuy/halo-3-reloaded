@@ -6,6 +6,7 @@ Short technical ruleset for coding agents and developers working in this reposit
 - There are two branches: `master` holds stable releases and `beta` holds beta releases plus all day-to-day work.
 - Work in the main checkout, on `beta`. Do not create side branches or extra worktrees. Commit finished work to `beta` straight away rather than leaving it uncommitted.
 - Committing to `beta` publishes nothing; a beta release is a separate, deliberate step. After a stable release, merge `master` back into `beta`.
+- Exception: while a release is being made, its GitHub build and test branches (`package/...`, `verify/...`, `check/...`) may exist. Delete them as soon as the release is published.
 
 ## Coordination
 - Before editing, check active project threads. Tell other active agents which files you plan to touch, and agree on ownership where work overlaps.
