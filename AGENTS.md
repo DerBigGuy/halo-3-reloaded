@@ -2,9 +2,14 @@
 
 Short technical ruleset for coding agents and developers working in this repository.
 
+## Branches
+- There are two branches: `master` holds stable releases and `beta` holds beta releases plus all day-to-day work.
+- Work in the main checkout, on `beta`. Do not create side branches or extra worktrees. Commit finished work to `beta` straight away rather than leaving it uncommitted.
+- Committing to `beta` publishes nothing; a beta release is a separate, deliberate step. After a stable release, merge `master` back into `beta`.
+
 ## Coordination
-- Before editing, check active project threads and worktrees. Tell other active agents which files and branch you plan to touch, and agree on ownership where work overlaps.
-- Keep unrelated edits intact. Use a separate worktree when the shared checkout is busy. Coordinate compiler use on memory-limited machines and recheck the target branch before integration.
+- Before editing, check active project threads. Tell other active agents which files you plan to touch, and agree on ownership where work overlaps.
+- Keep unrelated edits intact. Coordinate compiler use on memory-limited machines.
 
 ## Project Philosophy
 - **Retail 2007 Halo 3 behavior is always the default.**
