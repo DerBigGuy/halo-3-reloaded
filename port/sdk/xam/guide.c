@@ -45,6 +45,7 @@ char *getenv(const char *name);
 #include "../online/keyboard_ui_host.h"
 #include "../online/live.h"
 #include "../online/blam_files.h"
+#include "../online/lan_host.h"
 #include "../online/live_social.h"
 #include "guide_recent.h"
 #include "../kernel/storage.h"
@@ -3568,6 +3569,127 @@ PORT_MS_ABI const char *port_blam_action(unsigned user, const blam_file *file, i
     guide_unlock();
     if (action == 2 || (action == 1 && fx.blam_download)) run_effects(&fx);
     return status;
+}
+
+// Screenshot previews for the Blam grid. They download on a thread of their own,
+// so a page of previews never holds up browsing or an install. The menu pins an
+// image while the game decodes it, and only unpinned images it has stopped asking
+// for are replaced.
+#define BLAM_THUMBS 32
+#define BLAM_THUMB_STALE_MS 2000
+enum { BLAM_THUMB_EMPTY, BLAM_THUMB_QUEUED, BLAM_THUMB_LOADING, BLAM_THUMB_READY, BLAM_THUMB_FAILED };
+static struct {
+    blam_file file;
+    unsigned char *data; // the JPEG, lan_host pages of `size` bytes
+    unsigned size, pins, order;
+    unsigned long used;  // GetTickCount of the menu's last request
+    int state;
+} blam_thumbs[BLAM_THUMBS]; // under the guide lock
+static unsigned blam_thumb_order;
+static int blam_thumb_running;
+
+static void blam_thumb_main(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        guide_lock();
+        const unsigned long now = GetTickCount();
+        int pick = -1;
+        for (int i = 0; i < BLAM_THUMBS; i++) {
+            if (blam_thumbs[i].state != BLAM_THUMB_QUEUED) continue;
+            // Left behind by a page change: no longer worth the download.
+            if (now - blam_thumbs[i].used > BLAM_THUMB_STALE_MS) blam_thumbs[i].state = BLAM_THUMB_EMPTY;
+            else if (pick < 0 || blam_thumbs[i].order < blam_thumbs[pick].order) pick = i;
+        }
+        if (pick < 0) {
+            blam_thumb_running = 0;
+            guide_unlock();
+            return;
+        }
+        blam_file file = blam_thumbs[pick].file;
+        blam_thumbs[pick].state = BLAM_THUMB_LOADING;
+        guide_unlock();
+
+        unsigned char *jpeg = 0;
+        unsigned size = 0;
+        blam_payload payload;
+        if (blam_download(&file, &payload)) {
+            // blam_unpack checked the scnd chunk: the JPEG runs from byte 696 to the _eof footer.
+            size = payload.size - 17 - 696;
+            jpeg = lan_host_pages_alloc(size);
+            if (jpeg) __builtin_memcpy(jpeg, payload.data + 696, size);
+            blam_release(&payload);
+        }
+        guide_lock();
+        blam_thumbs[pick].data = jpeg;
+        blam_thumbs[pick].size = jpeg ? size : 0;
+        blam_thumbs[pick].state = jpeg ? BLAM_THUMB_READY : BLAM_THUMB_FAILED;
+        guide_unlock();
+    }
+}
+
+// 1: `data` holds the screenshot's JPEG until port_blam_thumb_release. 0: still downloading. -1: none.
+PORT_MS_ABI int port_blam_thumb_acquire(const blam_file *file, const void **data, unsigned *size)
+{
+    if (file->type != 13 || !file->unique || !file->share || file->size > blam_size_limit(file)) return -1;
+    int result = 0, start = 0;
+    guide_lock();
+    const unsigned long now = GetTickCount();
+    int slot = -1, spare = -1;
+    for (int i = 0; i < BLAM_THUMBS && slot < 0; i++) {
+        const int state = blam_thumbs[i].state;
+        if (state != BLAM_THUMB_EMPTY && blam_thumbs[i].file.unique == file->unique &&
+            blam_thumbs[i].file.share == file->share)
+            slot = i;
+        else if (state == BLAM_THUMB_EMPTY) {
+            if (spare < 0 || blam_thumbs[spare].state != BLAM_THUMB_EMPTY) spare = i;
+        } else if ((state == BLAM_THUMB_READY || state == BLAM_THUMB_FAILED) && !blam_thumbs[i].pins &&
+                   now - blam_thumbs[i].used > BLAM_THUMB_STALE_MS &&
+                   (spare < 0 || (blam_thumbs[spare].state != BLAM_THUMB_EMPTY && blam_thumbs[i].used < blam_thumbs[spare].used)))
+            spare = i;
+    }
+    if (slot >= 0) {
+        blam_thumbs[slot].used = now;
+        if (blam_thumbs[slot].state == BLAM_THUMB_READY) {
+            blam_thumbs[slot].pins++;
+            *data = blam_thumbs[slot].data;
+            *size = blam_thumbs[slot].size;
+            result = 1;
+        } else if (blam_thumbs[slot].state == BLAM_THUMB_FAILED) {
+            result = -1;
+        }
+        start = blam_thumbs[slot].state == BLAM_THUMB_QUEUED && !blam_thumb_running;
+    } else if (spare >= 0) {
+        if (blam_thumbs[spare].data) lan_host_pages_free(blam_thumbs[spare].data, blam_thumbs[spare].size);
+        blam_thumbs[spare].file = *file;
+        blam_thumbs[spare].data = 0;
+        blam_thumbs[spare].size = blam_thumbs[spare].pins = 0;
+        blam_thumbs[spare].order = ++blam_thumb_order;
+        blam_thumbs[spare].used = now;
+        blam_thumbs[spare].state = BLAM_THUMB_QUEUED;
+        start = !blam_thumb_running;
+    }
+    if (start) blam_thumb_running = 1;
+    guide_unlock();
+    // Never download on the game thread: if no thread starts, the next request tries again.
+    if (start && !guide_host_thread_start(blam_thumb_main, 0)) {
+        guide_lock();
+        blam_thumb_running = 0;
+        guide_unlock();
+    }
+    return result;
+}
+
+PORT_MS_ABI void port_blam_thumb_release(const void *data)
+{
+    guide_lock();
+    for (int i = 0; i < BLAM_THUMBS; i++) {
+        if (blam_thumbs[i].data == data && blam_thumbs[i].pins) {
+            blam_thumbs[i].pins--;
+            break;
+        }
+    }
+    guide_unlock();
 }
 
 // ---- requests ----
