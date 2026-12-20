@@ -116,6 +116,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "with resolution = native: 1 (the game's own 1152x640), 2 (about 1440p) or 3 (about 4K)" },
     { k_section_display, "fps_cap", "HALO3_FPS", k_kind_rate, 1, 30, 1000, 0, "60",
       "frames a second: 30 (as on the console), 60, 120, 144, 240 (up to 1000), or 0 for no cap" },
+    { k_section_display, "frame_interpolation", "HALO3_INTERPOLATE", k_kind_flag, 1, 0, 0, 0, "1",
+      "blend movement between simulation ticks above 30 FPS: 1 (on) or 0 (off)" },
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
       "vertical sync: auto (on only at 30 FPS), 1 (on) or 0 (off). On Windows, use 1 with a matching fps_cap for display pacing" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
@@ -187,6 +189,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "4-player local and System Link campaign co-op: 1 on, 0 off" },
     { k_section_network, "bot_backfill", "HALO3_BOT_BACKFILL", k_kind_choice, 1, 0, 0, k_bot_backfill_modes, "normal",
       "matchmaking bot backfill when gathering: normal, delay (hold slots for humans 45s), or off (humans only)" },
+    { k_section_network, "campaign_bots", "HALO3_CAMPAIGN_BOTS", k_kind_number, 1, 0, 3, 0, "0",
+      "campaign squadmates when hosting (0 to 3, up to 2 on System Link or Halo 3 Online)" },
     { k_section_network, "custom_bots", "HALO3_CUSTOM_BOTS", k_kind_number, 1, 0, 15, 0, "0",
       "number of built-in bots to add to your Custom Games lobby when hosting (0 to 15)" },
     { k_section_network, "diagnostics", "HALO3_DIAGNOSTICS", k_kind_choice, 1, 0, 0, k_diagnostic_modes, "off",
@@ -268,7 +272,7 @@ static int exported(int setting)
     // [engine] reads the launch snapshot directly, even when Settings has a pending change.
     return k_settings[setting].section < k_section_input &&
            setting != PORT_SETTING_DRAW_DISTANCE && setting != PORT_SETTING_ANISOTROPY &&
-           setting != PORT_SETTING_ANTIALIASING &&
+           setting != PORT_SETTING_FRAME_INTERPOLATION && setting != PORT_SETTING_ANTIALIASING &&
            setting != PORT_SETTING_SHARPENING && setting != PORT_SETTING_ASPECT_RATIO &&
            setting != PORT_SETTING_MATERIAL_DETAIL &&
            setting != PORT_SETTING_SHADOW_RES && setting != PORT_SETTING_SHADOW_QUALITY &&
@@ -282,7 +286,7 @@ static int exported(int setting)
            setting != PORT_SETTING_BOT_VOICE &&
            (setting < PORT_SETTING_VOLUME_MASTER || setting > PORT_SETTING_VOLUME_VOICE_CHAT) &&
            setting != PORT_SETTING_COOP_4P && setting != PORT_SETTING_BOT_BACKFILL &&
-           setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
+           setting != PORT_SETTING_CAMPAIGN_BOTS && setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
            setting != PORT_SETTING_DIAGNOSTICS &&
            setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS &&
            setting != PORT_SETTING_CAMPAIGN_LEADER &&
@@ -1572,6 +1576,8 @@ static int flag_now(int setting, int fallback)
     return on >= 0 ? on : fallback;
 }
 
+PORT_MS_ABI int port_config_frame_interpolation(void) { return flag_now(PORT_SETTING_FRAME_INTERPOLATION, 1); }
+
 PORT_MS_ABI float port_config_draw_distance(void)
 {
     char value[PORT_CONFIG_VALUE];
@@ -1818,6 +1824,15 @@ PORT_MS_ABI int port_config_bot_backfill(void)
     if (same(value, "off"))
         return 2;
     return 0;
+}
+
+PORT_MS_ABI int port_config_campaign_bots(void)
+{
+    char value[PORT_CONFIG_VALUE];
+    config_lock();
+    current(PORT_SETTING_CAMPAIGN_BOTS, value);
+    config_unlock();
+    return value[0] >= '1' && value[0] <= '3' ? value[0] - '0' : 0;
 }
 
 PORT_MS_ABI int port_config_custom_bots(void)

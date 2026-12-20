@@ -30,6 +30,9 @@ struct s_chud_widget_collection;
 #include "rasterizer/rasterizer_sampler_filter_state.h"
 #include "effects/player_effects.h"
 #include "saved_games/saved_film_work_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/campaign_bots_hooks.h"
+#endif
 #include "game/campaign_metagame_player_types.h"
 #include "game/players_globals_types.h"
 #include "rasterizer/rasterizer_depth_bias_globals.h"
@@ -1111,6 +1114,10 @@ static __forceinline chud_sound_reference *chud_sound_block_get_element(s_tag_bl
 // @address 0x489988 ?chud_play_sound@@YAXJJPAUs_tag_block@@PAJPAG@Z
 void chud_play_sound(long unused, long mask, s_tag_block *block, long *sounds, unsigned short *flags)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (campaign_bot_user(unused))
+        return;
+#endif
     for (short i = 0; i < block->count && i < 8; i++)
     {
         chud_sound_reference *reference = chud_sound_block_get_element(block, i);
@@ -3405,7 +3412,11 @@ extern "C" void chud_post_damage_flash(s_equipment_slot *flashes, long user_inde
                         ((void (*)(long, long, long, s_damage_flash_owner_argument, const real_vector3d *, float, float, long,
                             bool))player_effect_start)(
                             unit_index, user_index, row->damage_flash_effect.index, owner, &forward, one, one, 1, true);
+#if !defined(_XBOX) || defined(__clang__)
+                        if (row->damage_flash_sound.index != -1 && !campaign_bot_user(user_index))
+#else
                         if (row->damage_flash_sound.index != -1)
+#endif
                             unspatialized_impulse_sound_new(row->damage_flash_sound.index, one);
                     }
                 }

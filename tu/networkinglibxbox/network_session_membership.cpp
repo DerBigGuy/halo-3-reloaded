@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 // networkinglibxbox/network_session_membership.obj: from the records 0x3c95c8 0x3c96c8 0x3c9730 0x3c9868 0x3c9928 0x3c99d8 0x3c9c08 0x3c9c78 0x3c9d48 0x3c9e28 0x3c9ec8 0x3c9f90 0x3c9fe0 0x3ca038 0x3ca0e0 0x3ca298 0x3ca380 0x3ca410 0x3ca610 0x3ca6c8 0x3ca8a0 0x3ca988 0x3caa48 0x3caad8 0x3cabf8 0x3cac90 0x3cace0 0x3cad38 0x3cb3f0 0x3cbbb0 0x3cbc88 0x3cbd38 0x3cbda0 0x3cbfd8 0x3cc0b0 0x3cc438 0x3cc510 0x3cc5e0 0x3cc6c0 0x3cc748
 // @flags /TP /O2 /Oc
 #include "cseries/crt_xdk.h"
@@ -534,6 +535,16 @@ void c_network_session_membership::remove_player(long player_index)
     increment_update();
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+// Controller sign-out happens before the session processes a removal. Remember
+// the local squad member while it exists, without changing any network fields.
+static const s_network_session_player *campaign_bot_members[4];
+bool campaign_bot_is_local_member(long user, const s_network_session_player *player)
+{
+    return user >= 0 && user < 4 && player && campaign_bot_members[user] == player;
+}
+#endif
+
 s_network_session_player *c_network_session_membership::add_player_internal(long player_index, const s_player_identifier *identifier,
     long peer_index, long peer_user_index, long sequence_number, bool left_game)
 {
@@ -543,6 +554,11 @@ s_network_session_player *c_network_session_membership::add_player_internal(long
     player->identifier = *identifier;
     player->peer_index = peer_index;
     player->peer_user_index = peer_user_index;
+#if !defined(_XBOX) || defined(__clang__)
+    if (peer_index == m_local_peer_index && peer_user_index >= 0 && peer_user_index < 4 &&
+        get_session() && session_type() == _network_session_type_squad)
+        campaign_bot_members[peer_user_index] = campaign_bot_user(peer_user_index) ? player : 0;
+#endif
     player->player_sequence_number = sequence_number;
     player->left_game = left_game;
     player->controller_index = -1;
@@ -559,6 +575,10 @@ s_network_session_player *c_network_session_membership::add_player_internal(long
 void c_network_session_membership::remove_player_internal(long player_index)
 {
     s_network_session_player *player = get_player(player_index);
+#if !defined(_XBOX) || defined(__clang__)
+    if (campaign_bot_is_local_member(player->peer_user_index, player))
+        campaign_bot_members[player->peer_user_index] = 0;
+#endif
     if (player->peer_index != -1 && player->peer_user_index != -1) {
         s_network_session_peer *player_peer = get_peer(player->peer_index);
         player_peer->user_player_indices[player->peer_user_index] = -1;

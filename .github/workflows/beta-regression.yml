@@ -26,13 +26,27 @@ jobs:
         run: |
           python -B -m unittest discover -s port/tools/botsim -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'bot_research', 'bot_director', 'bot_team', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_recorder') {
+          foreach ($test in 'bot_research', 'bot_director', 'bot_team', 'bot_crossing', 'bot_journey', 'bot_reliability', 'bot_reason', 'bot_horizon', 'bot_recorder') {
             clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Wno-unused-function "port/tools/tests/$test.cpp" -o "$test.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($test -eq 'bot_recorder') { & ".\$test.exe" "$env:RUNNER_TEMP/bot.frames" }
             else { & ".\$test.exe" }
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Check Campaign Bots, custom bot counts and Blam Network films
+        shell: pwsh
+        run: |
+          clang++ -std=c++17 -Wall -Wextra -Werror port/tools/tests/campaign_bot_tactics.cpp -o campaign_bot_tactics.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\campaign_bot_tactics.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang -Wall -Wextra -Werror port/tools/tests/custom_bot_count.c port/sdk/input/kbm_bindings.c -o custom_bot_count.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\custom_bot_count.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          clang -Wall -Wextra -Werror port/tools/tests/blam_films.c port/sdk/kernel/forge_blf.c -o blam_films.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\blam_films.exe
       - name: Exercise setup and graphics recovery with fixture tools
         shell: pwsh
         run: |

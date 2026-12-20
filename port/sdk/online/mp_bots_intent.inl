@@ -24,6 +24,7 @@ enum {
     _intent_hold = 9,
     _intent_roam = 10,
     _intent_coach = 11,
+    _intent_support = 12,
 };
 
 struct s_bot_intent_cand {
@@ -260,7 +261,7 @@ static void diag_intent(int slot, int tick, const real_point3d &pos, const real_
 
 static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const real_point3d &my_pos,
     const real_vector3d &my_vel, bool carried, int task_kind, bool just_stuck, bool emergency_interrupt,
-    const s_bot_intent_cand *cands, int count, s_bot_intent_cand *out_win)
+    const s_bot_intent_cand *cands, int count, s_bot_intent_cand *out_win, float *evaluated)
 {
     if (count <= 0)
         return false;
@@ -410,6 +411,7 @@ static bool bot_intent_decide(int abs_idx, long unit_index, long now_tick, const
             if (f.tick==now_tick && f.unit==unit_index && f.candidate_count<13)
                 f.options[f.candidate_count++]={c.kind,c.score,leaning,eval};
         }
+        if (evaluated) evaluated[i]=eval;
         if (eval > best_eval) {
             best_eval = eval;
             best_idx = i;

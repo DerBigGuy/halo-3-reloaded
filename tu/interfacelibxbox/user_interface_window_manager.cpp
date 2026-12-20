@@ -262,6 +262,7 @@ typedef char window_manager_dialog_screen_size[(sizeof(void *) != 4 || ((sizeof(
 #include "interface/gui_screens/start_menu/panes/settings_controls/start_menu_settings_controls.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_start_menu_settings.h"
+#include "port_blam_menu.h"
 c_gui_screen_widget *port_allocate_settings_pane(long name);
 #endif
 #include "interface/gui_screens/start_menu/panes/settings_controls_button/start_menu_settings_controls_button.h"
@@ -1923,7 +1924,9 @@ c_gui_screen_widget *c_window_manager::load_screen(
         if (success) {
             long screen_name = message->get_screen_name();
 #if !defined(_XBOX) || defined(__clang__)
-            if (port_settings_is_pane(screen_name))
+            if (port_blam_is_pane(screen_name))
+                screen = port_allocate_blam_pane(screen_name);
+            else if (port_settings_is_pane(screen_name))
                 screen = port_allocate_settings_pane(screen_name);
             else
 #endif

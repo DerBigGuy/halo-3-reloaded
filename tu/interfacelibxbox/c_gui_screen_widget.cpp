@@ -651,6 +651,13 @@ void c_gui_screen_widget::transition_out_with_transition_type(long transition_ou
 
 bool c_gui_screen_widget::get_string_by_string_id(long string_id, c_static_wchar_string<1024> *string)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    if (string_id == 0x1021d) // Media > Marketplace
+    {
+        string->set(L"Blam Network");
+        return true;
+    }
+#endif
     bool result = false;
     if (string_id != 0 && string_id != -1 && m_core_definition.string_list_index != -1)
     {

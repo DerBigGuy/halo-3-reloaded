@@ -17,7 +17,9 @@ enum {
 int port_forge_blf_decode(unsigned char *file, unsigned int size);
 int port_forge_blf_encode(unsigned char *file, unsigned int size);
 int port_forge_blf_header(const unsigned char *prefix, unsigned int size, void *metadata);
+int port_blam_film_header(unsigned char *file, unsigned int footer);
 // Strip session-local references only from a copy going into the running game.
 void port_forge_blf_prepare_play(unsigned char *file);
+void port_blam_native_header(unsigned char *file, unsigned int footer, int screenshot);
 
 #endif

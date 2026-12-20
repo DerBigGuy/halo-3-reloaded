@@ -729,3 +729,21 @@ int z_deflateEnd(z_streamp strm)
 }
 
 } // extern "C"
+
+// The Guide worker supplies one complete, bounded Xbox _cmp stream. An extra
+// output byte lets inflate consume the trailer and detect excess output.
+extern "C" int __cdecl port_blam_inflate(const unsigned char *src, unsigned length,
+                                         unsigned char *dest, unsigned expected)
+{
+    z_stream stream = {};
+    if (z_inflateInit2_(&stream, MAX_WBITS, ZLIB_VERSION, sizeof(stream)) != Z_OK)
+        return 0;
+    stream.next_in = (Bytef *)src;
+    stream.avail_in = length;
+    stream.next_out = dest;
+    stream.avail_out = expected + 1;
+    int result = z_inflate(&stream, Z_FINISH);
+    bool valid = result == Z_STREAM_END && !stream.avail_in && stream.avail_out == 1;
+    z_inflateEnd(&stream);
+    return valid;
+}

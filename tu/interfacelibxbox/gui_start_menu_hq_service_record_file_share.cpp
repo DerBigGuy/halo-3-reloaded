@@ -1250,3 +1250,7 @@ typedef char file_share_enumerator_slots_offset[(sizeof(void *) != 4
 // @address 0x74fc94 g_file_share_selected_slot
 extern "C" { long g_file_share_selected_slot = -1; }
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "port_blam_menu.inl"
+#endif
+

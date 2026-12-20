@@ -38,6 +38,13 @@ void port_xam_invite_accepted(unsigned long user_index);
 PORT_MS_ABI unsigned int port_xam_last_used_controller(void);
 // Whether a controller (gamepad, or keyboard for slot 0) is currently connected to slot `user` (0..3).
 int port_xam_controller_connected(unsigned long user);
+// Campaign bots (port/sdk/online/campaign_bots.cpp): a bot holds controller `user` (1..3), attached and idle, and is
+// signed in on it as a bot guest (xam_profile.h). Free for a bot: nobody's (no gamepad or input script on it, nobody
+// signed in, not a --players slot). Sign in returns 0 or a Win32 error; both post the sign-in change.
+PORT_MS_ABI int port_xam_controller_is_bot(unsigned int user);
+PORT_MS_ABI int port_xam_controller_free_for_bot(unsigned int user);
+PORT_MS_ABI unsigned int port_xam_bot_sign_in(unsigned int user, const char *name);
+PORT_MS_ABI void port_xam_bot_sign_out(unsigned int user);
 // Polls every controller for the guide (XamInputGetState, whose result goes nowhere): for a call that waits for the
 // guide on a thread that may be the one polling the controllers.
 PORT_MS_ABI void port_xam_guide_poll(void);

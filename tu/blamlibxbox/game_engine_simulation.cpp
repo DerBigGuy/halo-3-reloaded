@@ -1,6 +1,9 @@
 // blamlibxbox/game_engine_simulation.obj: from the records 0x29f760 0x29f7c0 0x29f810 0x29f860 0x29f8c0 0x29f968 0x29fdf8 0x29fec0 0x29ffd8 0x2a0068 0x2a01f8 0x2a02e0 0x2a03b8 0x2a0630 0x2a0928
 // @flags /TP /O2 /Oc
 #include "camera/director.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/campaign_bots_hooks.h"
+#endif
 #include "memory/tls_globals.h"
 #include "simulation/simulation_entity_types.h"
 #include "math/random_math.h"
@@ -555,7 +558,11 @@ extern "C" void player_submit_event_response(long player_index, const s_game_eng
                 }
             }
         }
-        if (play_sounds && ((1 << tls_director_globals()->slots[perspective].perspective) & 3u) != 0) {
+        if (play_sounds && ((1 << tls_director_globals()->slots[perspective].perspective) & 3u) != 0
+#if !defined(_XBOX) || defined(__clang__)
+            && !campaign_bot_user(perspective)
+#endif
+        ) {
             game_engine_simulation_play_event_sound(player_index, event_data, response);
             play_sounds = false;
         }

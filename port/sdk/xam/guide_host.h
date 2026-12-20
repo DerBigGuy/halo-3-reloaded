@@ -18,6 +18,7 @@ extern "C" {
 int guide_host_show(unsigned long session);
 // The view changed (guide_revision): the window redraws soon. Any thread; nothing when no window shows.
 void guide_host_wake(void);
+int guide_host_open_file_url(const char *url);
 // Runs entry(argument) on a new detached thread (the guide's work that waits on the network or the clipboard, kept off
 // the game's and the window's threads). Returns 1 when it started, 0 when it did not (the caller then runs the work
 // itself).

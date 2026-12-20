@@ -1752,10 +1752,9 @@ void render_interpolation_apply()
     }
     // off (HALO3_FPS=30, HALO3_INTERPOLATE=0): the frame is drawn as published; the trace still records it
     const bool enabled = port_d3d_frame_interpolation() != 0;
-    if (!enabled && !globals->trace)
-        return;
     const game_time_globals_definition *time_globals = game_time_globals;
-    if (time_globals == 0 || !time_globals->initialized || object_header_data == 0) {
+    // Discard old poses while disabled so toggling back on starts with a fresh tick pair.
+    if ((!enabled && !globals->trace) || time_globals == 0 || !time_globals->initialized || object_header_data == 0) {
         globals->ticks[0].time = globals->ticks[1].time = -1;
         globals->object_cache_valid = false;
         globals->last_t = 0.0f;

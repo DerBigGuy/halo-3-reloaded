@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     int kind;
     unsigned long profile, sponsor, guest_number, serial;
+    char bot_name[PORT_PROFILE_GAMERTAG_MAX + 1]; // a Campaign bot's name (a guest's), "" for a person
 } profile_user;
 
 static struct {
@@ -394,7 +395,11 @@ static void user_info_locked(unsigned long user, port_profile_user_info *info)
     info->guest_number = record->guest_number;
     info->profile = sponsor->profile;
     info->xuid = g_profiles.catalog[sponsor->profile].xuid | ((profile_qword)record->guest_number << 54);
-    port_profile_guest_name(g_profiles.catalog[sponsor->profile].gamertag, record->guest_number, info->name);
+    info->campaign_bot = record->bot_name[0] != 0;
+    if (info->campaign_bot)
+        __builtin_memcpy(info->name, record->bot_name, sizeof(record->bot_name));
+    else
+        port_profile_guest_name(g_profiles.catalog[sponsor->profile].gamertag, record->guest_number, info->name);
 }
 
 PORT_MS_ABI int port_profile_signed_in(unsigned int user_index)
@@ -484,7 +489,29 @@ unsigned long port_profile_sign_in(unsigned long user_index, unsigned long profi
     return result;
 }
 
+static unsigned long sign_in_guest(unsigned long user_index, const char *bot_name, unsigned long *changed);
+
 unsigned long port_profile_sign_in_guest(unsigned long user_index, unsigned long *changed)
+{
+    return sign_in_guest(user_index, 0, changed);
+}
+
+unsigned long port_profile_sign_in_bot(unsigned long user_index, const char *name, unsigned long *changed)
+{
+    return sign_in_guest(user_index, name != 0 && name[0] != 0 ? name : "Bot", changed);
+}
+
+int port_profile_user_is_bot(unsigned long user_index)
+{
+    if (user_index >= PORT_PROFILE_USERS)
+        return 0;
+    profiles_enter();
+    const int bot = g_profiles.users[user_index].kind == PORT_SIGNIN_GUEST && g_profiles.users[user_index].bot_name[0] != 0;
+    profiles_leave();
+    return bot;
+}
+
+static unsigned long sign_in_guest(unsigned long user_index, const char *bot_name, unsigned long *changed)
 {
     if (changed != 0)
         *changed = 0;
@@ -513,6 +540,13 @@ unsigned long port_profile_sign_in_guest(unsigned long user_index, unsigned long
             record->sponsor = (unsigned long)sponsor;
             record->guest_number = number;
             record->serial = ++g_profiles.last_serial;
+            if (bot_name != 0) {
+                unsigned long n = text_length(bot_name);
+                if (n > PORT_PROFILE_GAMERTAG_MAX)
+                    n = PORT_PROFILE_GAMERTAG_MAX;
+                __builtin_memcpy(record->bot_name, bot_name, n);
+                record->bot_name[n] = 0;
+            }
         }
     }
     profiles_leave();

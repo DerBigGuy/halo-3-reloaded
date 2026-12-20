@@ -27,6 +27,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include "guide_url_posix.inl"
+
 #include <string.h>
 #include <poll.h>
 #include <unistd.h>

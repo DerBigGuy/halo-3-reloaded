@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 #include "effects/effect_creation.h"
 // @address 0x12020d4 g_first_person_weapon_orientation_data
 // interfacelibxbox/first_person_weapons.obj: from the records 0x111620 0x1538e0 0x22e628 0x2dd4c0 0x2dd548 0x2dd5c0 0x317478 0x320aa8 0x4731d8 0x4731e8 0x4731f8 0x4733b8 0x473418 0x4735a0 0x473750 0x473768 0x473780 0x4738c0 0x4739b8 0x473b48 0x473ba0 0x473da8 0x474178 0x474c00 0x474c60 0x474d58 0x474f30 0x474ff0 0x475c10 0x475ce0 0x476988 0x476ca0 0x476d28 0x476f50 0x477600 0x477868 0x477980 0x477c88 0x477ce8 0x477d50 0x477e90 0x478078 0x478170 0x4782d0 0x478448 0x4784e8 0x478500 0x478520 0x4785c0 0x4785d8 0x57a920
@@ -1575,6 +1576,11 @@ extern "C" void first_person_weapon_handle_animation_event(long user_index, cons
             if (event->event_type == 1)
             {
                 long sound_index = event->definition_index;
+#if !defined(_XBOX) || defined(__clang__)
+                // PC: a Campaign bot's own first-person sounds are not played (game/campaign_bots_hooks.h).
+                if (campaign_bot_user(user_index))
+                    sound_index = -1;
+#endif
                 if (sound_index != -1)
                 {
                     bool play = true;

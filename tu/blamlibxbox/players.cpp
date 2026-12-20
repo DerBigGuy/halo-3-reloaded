@@ -14,6 +14,7 @@
 #include "game/player_control_types.h"
 #include "motor/player_equipment_action_state.h"
 #include "game/player_control_deterministic_globals.h"
+#include "game/campaign_bots_hooks.h"
 #include "math/real_constant_pool_access.h"
 #include "ai/ai_player_storage.h"
 #include "cseries/global_real_argb_colors.h"
@@ -567,6 +568,10 @@ int players_get_active_user_count(void)
       in_progress = cinematic->in_progress;
     if (!in_progress && players_globals->suppressed == 0) {
       short count = player_mapping_globals->local_player_count;
+#if !defined(_XBOX) || defined(__clang__)
+      // PC: Campaign bots are local players with no view (game/campaign_bots_hooks.h).
+      count = (short)campaign_bot_view_count(count);
+#endif
       if (count > 1) {
         if (count < 4)
           return count;
@@ -2522,6 +2527,10 @@ bool player_handle_interaction_held(long player_index, const s_player_interactio
                 break;
             if (!players_user_index_out_of_range(perspective) && chud != 0) {
                 long sound_index = chud->rows[chud_get_user_skin_index(perspective)].equipment_pickup_sound.index;
+#if !defined(_XBOX) || defined(__clang__)
+                if (campaign_bot_user(perspective))
+                    sound_index = -1;
+#endif
                 if (sound_index != -1) {
                     unspatialized_impulse_sound_new(sound_index, 1.0f);
                     chud = ((s_chud_globals_definition *)chud_globals);
@@ -6955,7 +6964,12 @@ extern "C" void player_throw_equipment(long unit_handle, long unused, const real
             if (sound_index != NONE) {
                 long player_index = unit_object->unit.player_index;
                 if (player_index != NONE &&
-                    player_mapping_globals->player_input_user_mapping[datum_index_to_absolute_index(player_index)] != NONE)
+                    player_mapping_globals->player_input_user_mapping[datum_index_to_absolute_index(player_index)] != NONE
+#if !defined(_XBOX) || defined(__clang__)
+                    && !campaign_bot_user(
+                        player_mapping_globals->player_input_user_mapping[datum_index_to_absolute_index(player_index)])
+#endif
+                    )
                     unspatialized_impulse_sound_new(sound_index, 1.0f);
             }
         }

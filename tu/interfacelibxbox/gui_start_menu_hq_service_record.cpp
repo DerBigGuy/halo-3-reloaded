@@ -353,8 +353,10 @@ void c_gui_start_menu_hq_service_record::update(unsigned long current_millisecon
                 user->controller_index = user_index;
                 if (!controller->is_signed_in_to_live() || !user->pending || user->consume_pending || user->offer_id == 0)
                     datasource->set_disabled_element(0x29c, 0x10250);
+#if defined(_XBOX) && !defined(__clang__)
                 if (!controller->is_signed_in_to_live())
                     datasource->set_disabled_element(0x29c, 0x1021d);
+#endif
             }
             break;
         }

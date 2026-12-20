@@ -10816,12 +10816,7 @@ uint32_t PORT_MS_ABI port_vk_vertical_blank_rate(void)
 
 uint32_t PORT_MS_ABI port_vk_frame_interpolation(void)
 {
-    static int off = -1; // HALO3_INTERPOLATE=0, read once; -1: not read yet
-    if (off < 0) {
-        const char *text = getenv("HALO3_INTERPOLATE");
-        off = text != 0 && text[0] == '0' && text[1] == 0 ? 1 : 0;
-    }
-    return port_vk_frame_rate() != 30u && !off ? 1u : 0u;
+    return port_vk_frame_rate() != 30u && port_config_frame_interpolation() ? 1u : 0u;
 }
 
 uint32_t PORT_MS_ABI port_vk_frame_blanks(void)

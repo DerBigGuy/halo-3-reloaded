@@ -44,9 +44,11 @@ char *getenv(const char *name);
 #include "../online/invite.h"
 #include "../online/keyboard_ui_host.h"
 #include "../online/live.h"
+#include "../online/blam_files.h"
 #include "../online/live_social.h"
 #include "guide_recent.h"
 #include "../kernel/storage.h"
+#include "../kernel/storage_host.h"
 #include "../runtime/port_config.h"
 #include "../runtime/port_runtime.h"
 #include "../runtime/port_window.h"
@@ -231,6 +233,9 @@ typedef struct {
     int load_achievements;  // >= 0: load that user's achievements
     int paste_pane;         // >= 0: the clipboard into that pane's field
     int load_friends;       // Live's friends list
+    unsigned blam_page_number, blam_category, blam_generation;
+    char blam_url[96], blam_search[64];
+    int blam_download;
     int invite_pane;        // >= 0: invite that pane's friend (Live)
     int friend_pane;        // >= 0: friend_action (port_live_friend_action) for that pane, on the player friend_xuid
     int friend_action;      // names, or friend_name when it is 0 (the add friend page's gamertag)
@@ -275,6 +280,18 @@ static int achievements_current(long user)
 // ---- text ----
 
 #include "../runtime/menu_text.h"
+
+static struct {
+    unsigned generation;
+    int loading, failed;
+    blam_page results;
+    // Only one download at a time. It owns a snapshot independent of list navigation.
+    blam_file file;
+    unsigned user, serial;
+    int busy, ready, browser_failed;
+    blam_payload payload;
+    const char *status;
+} blam; // protected by the guide lock
 
 static void append_hex(char *to, unsigned long capacity, unsigned long long value)
 {
@@ -627,7 +644,7 @@ static void user_name(unsigned long user, char name[GUIDE_LABEL])
         if (port_profile_user(info.sponsor, &sponsor) && sponsor.kind == PORT_SIGNIN_PROFILE &&
             port_live_profile_identity((unsigned int)info.sponsor, sponsor.name, 0, sponsor_name, sizeof(sponsor_name))) {
             char guest[PORT_PROFILE_GAMERTAG_MAX + 1];
-            port_profile_guest_name(sponsor_name, info.guest_number, guest);
+            port_profile_live_guest_name(&info, sponsor_name, guest);
             copy(name, GUIDE_LABEL, guest);
             return;
         }
@@ -3000,9 +3017,90 @@ static void live_connect_done(unsigned int user_index, unsigned int generation, 
     run_effects_now(&fx);
 }
 
+// Publish a validated file to saved_game_files_update. Never manipulate the
+// game's catalogue from the Guide worker or hold the Guide lock during I/O.
+static void blam_finish(const char *status)
+{
+    guide_lock();
+    blam.status = status;
+    blam.busy = 0;
+    guide_unlock();
+}
+
+static void blam_transfer(void)
+{
+    blam_payload payload = {0};
+    if (!blam_download(&blam.file, &payload)) {
+        blam_finish("Download failed or unsupported file. Try again or open on the web.");
+        return;
+    }
+    if (blam_film(&blam.file) && !blam_prepare_film(&blam.file, &payload)) {
+        char path[PORT_STORAGE_PATH], name[64];
+        copy(name, sizeof(name), "blam/");
+        append(name, sizeof(name), blam.file.id);
+        append(name, sizeof(name), blam.file.type == 11 ? ".film" : ".clip");
+        unsigned long error = port_storage_data_file(name, path)
+            ? port_host_create_file_atomic(path, payload.data, payload.size) : 3;
+        blam_release(&payload);
+        blam_finish(error && error != 183 ? "Could not save the Xbox recording." :
+                    blam.file.type == 12 ? "No compatible match for this clip. Xbox file saved in blam/."
+                                         : "Unsupported replay. Xbox file saved in blam/.");
+        return;
+    }
+    blam.payload = payload;
+    __atomic_store_n(&blam.ready, 1, __ATOMIC_RELEASE);
+}
+
+PORT_MS_ABI unsigned char *port_blam_take(unsigned *user, unsigned *size)
+{
+    if (!__atomic_load_n(&blam.ready, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_store_n(&blam.ready, 0, __ATOMIC_RELAXED);
+    if (port_profile_user_serial(blam.user) != blam.serial) {
+        blam_release(&blam.payload);
+        blam_finish("Profile changed. File was not installed.");
+        return 0;
+    }
+    *user = blam.user;
+    *size = blam.payload.size;
+    return blam.payload.data;
+}
+
+PORT_MS_ABI void port_blam_complete(int result)
+{
+    blam_release(&blam.payload);
+    blam_finish(result == 1 && blam_film(&blam.file) ? "Installed in Theater."
+                : result == 4 ? "This replay version is incompatible with Theater."
+                : result == 3 ? "Install the original map before importing this film."
+                : result == 1 ? "Installed in your profile."
+                : result == 2 ? "A file with this name already exists."
+                : "Could not install. Check profile storage and file compatibility.");
+}
+
 // Does the effects in `fx` on this thread (each slow one, below, on the worker).
 static void run_effects_now(guide_effects *fx)
 {
+    if (fx->blam_download) blam_transfer();
+    if (fx->blam_page_number) {
+        blam_page results;
+        guide_lock();
+        int current = blam.generation == fx->blam_generation;
+        guide_unlock();
+        if (current) {
+            int ok = blam_fetch(fx->blam_category, fx->blam_page_number, fx->blam_search, &results);
+            guide_lock();
+            if (blam.generation == fx->blam_generation) {
+                if (ok) blam.results = results;
+                blam.failed = !ok;
+                blam.loading = 0;
+            }
+            guide_unlock();
+        }
+    }
+    if (fx->blam_url[0] && !guide_host_open_file_url(fx->blam_url)) {
+        guide_lock();
+        blam.browser_failed = 1;
+        guide_unlock();
+    }
     for (;;) {
         if (fx->connect_live_pane >= 0) {
             const int pane_index = fx->connect_live_pane;
@@ -3316,7 +3414,7 @@ static struct {
 
 static int effects_slow(const guide_effects *fx)
 {
-    return fx->load_achievements >= 0 || (fx->create_pane >= 0 && fx->create_online) ||
+    return fx->blam_download || fx->blam_page_number || fx->blam_url[0] || fx->load_achievements >= 0 || (fx->create_pane >= 0 && fx->create_online) ||
            fx->paste_pane >= 0 || fx->load_friends || fx->invite_pane >= 0 || fx->friend_pane >= 0 ||
            fx->decline_id[0] != 0 || fx->accept_pane >= 0;
 }
@@ -3335,6 +3433,15 @@ static void effects_take_slow(guide_effects *fx, guide_effects *job)
     fx->create_pane = -1;
     job->paste_pane = fx->paste_pane;
     job->load_friends = fx->load_friends;
+    job->blam_download = fx->blam_download;
+    fx->blam_download = 0;
+    job->blam_page_number = fx->blam_page_number;
+    job->blam_category = fx->blam_category;
+    copy(job->blam_search, sizeof(job->blam_search), fx->blam_search);
+    job->blam_generation = fx->blam_generation;
+    copy(job->blam_url, sizeof(job->blam_url), fx->blam_url);
+    fx->blam_page_number = 0;
+    fx->blam_url[0] = 0;
     job->invite_pane = fx->invite_pane;
     job->friend_pane = fx->friend_pane;
     job->friend_action = fx->friend_action;
@@ -3380,12 +3487,87 @@ static void run_effects(guide_effects *fx)
             effects_take_slow(fx, &g_worker.jobs[g_worker.count++]);
             start = !g_worker.running;
             g_worker.running = 1;
+        } else if (fx->blam_download || fx->blam_page_number || fx->blam_url[0]) {
+            if (fx->blam_download) {
+                fx->blam_download = blam.busy = 0;
+                blam.status = "Service busy. Please try again.";
+            }
+            // Never fall back to blocking HTTPS or browser launch on the input thread.
+            if (fx->blam_page_number && blam.generation == fx->blam_generation) {
+                blam.loading = 0;
+                blam.failed = 1;
+            }
+            if (fx->blam_url[0]) blam.browser_failed = 1;
+            fx->blam_page_number = 0;
+            fx->blam_url[0] = 0;
         }
         guide_unlock();
         if (start && !guide_host_thread_start(worker_main, 0))
             worker_main(0); // no thread: this one drains the queue
     }
     run_effects_now(fx);
+}
+
+// The native Start Menu owns navigation. Only immutable snapshots cross the worker lock.
+PORT_MS_ABI unsigned port_blam_request(unsigned category, unsigned number, const char *query)
+{
+    guide_effects fx;
+    effects_init(&fx);
+    guide_lock();
+    fx.blam_category = category;
+    fx.blam_page_number = number;
+    copy(fx.blam_search, sizeof(fx.blam_search), query);
+    unsigned generation = fx.blam_generation = ++blam.generation;
+    blam.loading = 1;
+    blam.failed = 0;
+    guide_unlock();
+    run_effects(&fx);
+    return generation;
+}
+
+PORT_MS_ABI int port_blam_poll(unsigned generation, blam_page *page)
+{
+    guide_lock();
+    int result = generation != blam.generation || blam.failed ? -1 : blam.loading ? 0 : 1;
+    if (result == 1) *page = blam.results;
+    guide_unlock();
+    return result;
+}
+
+PORT_MS_ABI const char *port_blam_action(unsigned user, const blam_file *file, int action)
+{
+    guide_effects fx;
+    if (action == 1 || action == 2) effects_init(&fx);
+    guide_lock();
+    const char *status = 0;
+    if (action == 2) {
+        blam.browser_failed = 0;
+        copy(fx.blam_url, sizeof(fx.blam_url), "https://blam.network/halo3/file/");
+        append(fx.blam_url, sizeof(fx.blam_url), file->id);
+    } else if (blam.busy) {
+        status = blam.user == user && blam.file.unique == file->unique ?
+            "Downloading from Blam Network..." : "Another download is in progress.";
+    } else if (file->size > blam_size_limit(file)) {
+        status = "File too large. Open on Blam Network.";
+    } else if (action == 1) {
+        port_profile_user_info info;
+        if (!port_profile_user(user, &info) || info.kind != PORT_SIGNIN_PROFILE)
+            status = "Sign in to a local profile to download files.";
+        else {
+            blam.file = *file;
+            blam.user = user;
+            blam.serial = info.serial;
+            blam.status = "Downloading from Blam Network...";
+            blam.busy = fx.blam_download = 1;
+        }
+    } else if (blam.user == user && blam.file.unique == file->unique)
+        status = blam.status;
+    if (action == 3) status = blam.browser_failed ? "Could not open your browser." : 0;
+    // Only immediate validation failures need a pane-local notice.
+    if (action == 1 && blam.busy) status = 0;
+    guide_unlock();
+    if (action == 2 || (action == 1 && fx.blam_download)) run_effects(&fx);
+    return status;
 }
 
 // ---- requests ----

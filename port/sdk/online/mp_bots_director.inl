@@ -482,6 +482,9 @@ static void director_tick(long now)
         auto &brain = g_brains[i];
         if (changed) {
             brain.task_tick = 0;
+            // In active mode this is a reason to ask again, not permission to
+            // erase the player's route, vehicle choice or current commitment.
+            if (reason_mode()==2) continue;
             brain.route_tick = 0;
             brain.hold_until_tick = 0;
             brain.regroup_until_tick = 0;
@@ -497,7 +500,8 @@ static void director_tick(long now)
                     if (state.paused.kind == _intent_objective) bot_intent_drop_paused(state, i, now, 3);
                 }
             }
-        } else if (brain.task.directed && next.role >= _dir_screen && !bot_order_holds(i)) {
+        } else if (brain.task.directed && next.role >= _dir_screen && !bot_order_holds(i) &&
+            (reason_mode()!=2 || brain.task.key==team_task_key(next))) {
             brain.task.pos = next.target;
         }
     }

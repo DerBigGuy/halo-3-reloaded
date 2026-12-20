@@ -66,7 +66,7 @@ public:
         return (long)m_enumerator.get_quota_byte_count();
     }
 
-private:
+protected:
     void update_slots();
     void get_quota_flags(c_gui_list_widget *list, long element_handle, bool *has_first, bool *has_second);
     void update_empty();

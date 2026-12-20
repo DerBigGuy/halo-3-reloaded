@@ -23,6 +23,7 @@ struct s_bot_task {
     bool shy;           // keeps away from the enemy rather than going to find them (it carries the ball, it is the VIP)
     bool directed;      // the team's projected post, already updated on the shared tick
     bool has_dest;      // hunt: where the one hunted is making for (the flag or bomb carrier's goal), to cut them off
+    unsigned char advice; // retained route and priority hints for this task only
     real_point3d dest;
 };
 

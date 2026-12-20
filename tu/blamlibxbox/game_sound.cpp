@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 // blamlibxbox/game_sound.obj: from the records 0xa6f80 0xf8248 0xf83a8 0xf8490 0xfc000 0xfd160 0xfd270 0xfd3b0 0xfd418 0xfe0b0 0x122958 0x126f80 0x1275a0 0x128328 0x128430 0x13b698 0x1fbe50 0x1fbeb0 0x1fbec8 0x1fbed8 0x1fbee8 0x1fc000 0x1fc020 0x1fc1e8 0x1fc268 0x1fc558 0x1fc628 0x1fc710 0x1fc7d0 0x1fc848 0x1fc968 0x1fca20 0x1fcb08 0x1fcbd8 0x1fcca0 0x1fcd08 0x1fce88 0x1fcff8 0x1fd070 0x1fd0c8 0x1fd138 0x1fd238 0x1fd398 0x1fd468 0x1fd770 0x1fd940 0x1fda88 0x1fdd60 0x1fde38 0x1fdf68 0x1fe038 0x1fe0f0 0x1fe2a8 0x1fe310 0x1fe398 0x1fe518 0x1fe5c0 0x1fec60 0x1fef30 0x1ff568 0x1ff678 0x1ff7f0 0x1ffc90 0x1ffd40 0x1ffee8 0x200008 0x200110 0x200190 0x2001c8 0x2001f8 0x2002e8 0x200358 0x200498 0x200528 0x2005d0 0x200690 0x200768 0x200850 0x2008f0 0x200a28 0x200a88 0x200b28 0x200b48 0x200be8 0x200c00 0x200c20 0x200cc0 0x200cd8 0x2d6d78 0x4fac20 0x4fb828 0x567dd8 0x707dc0 0x707de0 0x707df0 0x707e00 0x70b978
 // @flags /TP /O2
 #include "game/game_time_inline.h"
@@ -374,7 +375,12 @@ extern "C" bool game_sound_new_material_effect_sounds(long *definition_indices, 
 extern "C" const s_default_acoustics_definition *game_sound_try_and_get_default_acoustics_definition(bool enabled)
 {
     const s_default_acoustics_definition *definition = 0;
+#if !defined(_XBOX) || defined(__clang__)
+    // PC: Campaign bots are not split-screen players (game/campaign_bots_hooks.h).
+    if (campaign_bot_view_count(tls_player_mapping_globals()->local_player_count) <= 1 && enabled) {
+#else
     if (tls_player_mapping_globals()->local_player_count <= 1 && enabled) {
+#endif
         sound_globals_reference *block = ((s_game_globals *)global_game_globals)->sound_globals.count() != 0
             ? (sound_globals_reference *)((s_game_globals *)global_game_globals)->sound_globals.address
             : 0;
@@ -1050,6 +1056,11 @@ void update_spatialization_if_first_person(long object_index, char *spatializati
         *user_index = -1;
     if ((unsigned char)*spatialization == 1) {
         for (long user = 0; user < 4; ++user) {
+#if !defined(_XBOX) || defined(__clang__)
+            // PC: a Campaign bot is nobody's ears: its sounds are heard where it is, like a squadmate's.
+            if (campaign_bot_user(user))
+                continue;
+#endif
             if (players_user_is_active(user) && game_sound_first_person_spatialization(user) && user != -1) {
                 long unit_index = tls_player_mapping_globals()->unit_indices[user];
                 if (unit_index != -1 && (object_owns_object(unit_index, object_index) || object_owns_object(object_index, unit_index))) {

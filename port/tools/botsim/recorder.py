@@ -18,7 +18,19 @@ FIELDS = ("epoch map engine layout terrain tick slot unit reasons bookmark inten
           "mode state buttons source step cursor length phase kind src dst place human count a b route_state").split()
 VECTORS = "pos velocity goal target takeoff landing human_pos ground_normal obstacle_normal obstacle".split()
 CAUSES = ["crossing failed","repeated arrival","no progress","recovery","restart","fall","no route","takeoff alignment"]
-INTENTS = "none cover board engage objective pickup plan chase action hold roam coach".split()
+INTENTS = "none cover board engage objective pickup plan chase action hold roam coach support".split()
+GOALS = ["none","apply pressure","protect home","recover objective","deliver objective","control resources","enable teammates"]
+METHODS = "none advance flank guard screen intercept regroup secure search reposition".split()
+REVISIONS = ["continuing","start","respawn","objective changed","deadline","route failure",
+             "review","interrupted","resumed","team change","progress","score changed"]
+
+
+def horizons(bits):
+    def part(labels, shift):
+        i=(bits>>shift)&15
+        return labels[i] if i<len(labels) else "unknown"
+    return dict(strategy=part(GOALS,0),method=part(METHODS,4),
+                revision=part(REVISIONS,8),paused=bool(bits&4096))
 
 
 def frames(file):
@@ -38,6 +50,8 @@ def frames(file):
 
 
 def decode(f,row):
+    if f.get("state",0)&0xf0000:
+        f["layers"]=horizons(f["state"]>>16)
     for i,name in enumerate(VECTORS):
         f[name]=row[32+i*3:35+i*3]
     f.update(zip("forward left yaw pitch shield threat".split(),row[62:68]))

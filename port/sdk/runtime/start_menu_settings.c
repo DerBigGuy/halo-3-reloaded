@@ -24,11 +24,13 @@ static port_setting_descriptor k_display_rows[] = {
       { "native" }, { "Original (1152x640)" } },
     { PORT_SETTING_RES_SCALE, "Resolution Scale", "Multiplies the original 1152x640 render size. Higher values improve detail and use more GPU memory.",
       { "1", "2", "3" }, { "1x (Original)", "2x", "3x" } },
-    { PORT_SETTING_FPS_CAP, "FPS Cap", "Frames a second. Above 30 the game can blend movement between ticks.",
+    { PORT_SETTING_FPS_CAP, "FPS Cap", "Limits the frame rate. At 30 FPS, frame interpolation is always off.",
       { "30", "60", "120", "144", "240", "0" }, { "30", "60", "120", "144", "240", "Uncapped" } },
     { PORT_SETTING_MULTIPLAYER_MOTION, "Multiplayer Motion",
       "Above 30 FPS, Current Tick shows the latest positions in live multiplayer. Movement looks less smooth.",
       { "smooth", "current" }, { "Smooth", "Current Tick" } },
+    { PORT_SETTING_FRAME_INTERPOLATION, "Frame Interpolation", "Smooths movement above 30 FPS. Turn off to see movement at 30 Hz while keeping your FPS cap.",
+      { "0", "1" }, { "Off", "On" } },
     { PORT_SETTING_VSYNC, "VSync", "Auto syncs only at 30 FPS. On Windows, select On and match FPS Cap to your display's refresh rate.",
       { "auto", "1", "0" }, { "Auto", "On", "Off" } },
     { PORT_DISPLAY_BRIGHTNESS, "Brightness", "Adjust how light or dark the picture looks.",
@@ -76,6 +78,9 @@ static const port_setting_descriptor k_gameplay_rows[] = {
       { "0", "1" }, { "Off", "On" } },
     { PORT_SETTING_SPLITSCREEN_SYMMETRIC_HUD, "Split-Screen HUD Margins", "Symmetric gives each player equal margins. Retail TV uses the outer edges of the display.",
       { "0", "1" }, { "Retail TV", "Symmetric" } },
+    { PORT_SETTING_CAMPAIGN_BOTS, "Campaign Bots",
+      "Bots match the mission difficulty. Halo 3 Online and System Link keep one slot open for a player. Changes apply in the lobby.",
+      { "0", "1", "2", "3" }, { "Off", "1", "2", "3" } },
 };
 
 static const port_setting_descriptor k_context_rows[PORT_CONTEXT_COUNT] = {

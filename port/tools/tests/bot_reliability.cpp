@@ -46,7 +46,11 @@ int main() {
     assert(cost(0,0,120)>first && cost(0,2,120)>0);
     assert(!cost(0,1,120) && !cost(0,3,120) && !cost(1,0,120));
     assert(!cost(0,0,90) && !cost(0,0,720));
+    assert(leg_cost(0,g_nav_special,120,true)>cost(0,0,120));
+    assert(leg_cost(0,g_nav_special,720,true)>0 && !leg_cost(0,g_nav_special,1320,true));
+    assert(!leg_cost(0,g_nav_special+2,720,true));
     leg_observe(0,5,403,565,160,true);
+    assert(!leg_cost(0,g_nav_special,161,true));
     assert(!cost(0,0,160));
     leg_reset();
     assert(!cost(0,2,161));

@@ -7,6 +7,8 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include "guide_url_posix.inl"
+
 
 #define X_SHIFT_MASK 0x1u
 #define X_CONTROL_MASK 0x4u

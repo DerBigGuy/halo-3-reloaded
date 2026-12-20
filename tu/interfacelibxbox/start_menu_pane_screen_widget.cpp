@@ -24,6 +24,7 @@
 #include "interface/gui_screens/start_menu/start_menu_string_ids.h"
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_start_menu_settings.h"
+#include "port_blam_menu.h"
 #endif
 
 class c_message;
@@ -195,7 +196,7 @@ extern "C" unsigned char start_menu_pane_is_valid_type(const c_gui_widget *widge
     bool result = false;
     if (widget) {
 #if !defined(_XBOX) || defined(__clang__)
-        if (port_settings_is_pane(widget->get_name()))
+        if (port_settings_is_pane(widget->get_name()) || port_blam_is_pane(widget->get_name()))
             return true;
 #endif
         switch (widget->get_name()) {

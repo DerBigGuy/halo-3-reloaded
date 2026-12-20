@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 // networkinglibxbox/network_session.obj: from the records 0x122f80 0x3ca4a0 0x3cc920 0x3cca70 0x3ccf80 0x3cd3e8 0x3cd4f8 0x3cd790 0x3cd870 0x3cdb80 0x3ce2b0 0x3ce468 0x3ce568 0x3ce618 0x3ce808 0x3ce908 0x3ce9c8 0x3cea68 0x3ceb90 0x3cee70 0x3cef48 0x3cefb0 0x3cf108 0x3cf288 0x3cf3f8 0x3cf560 0x3cf5e8 0x3cf648 0x3cf700 0x3cf860 0x3cfb98 0x3cfc80 0x3cfd40 0x3cfe00 0x3cffa8 0x3d0020 0x3d0060 0x3d0148 0x3d0300 0x3d03a8 0x3d04a0 0x3d05b8 0x3d0670 0x3d06f8 0x3d0910 0x3d0af0 0x3d0bc0 0x3d0ce0 0x3d0e90 0x3d11f0 0x3d1278 0x3d1400 0x3d1528 0x3d15e8 0x3d1660 0x3d16c8 0x3d1748 0x3d1b38 0x3d1d68
 // @compiler xdk6130
 // @flags /TP /O2 /J /Oc
@@ -734,7 +735,15 @@ bool c_network_session::peer_request_player_remove(long user_index)
     if (established()) {
         c_network_session_membership *membership = &m_session_membership;
         long player_index = membership->m_current_membership.peers[membership->m_local_peer_index].user_player_indices[user_index];
+#if !defined(_XBOX) || defined(__clang__)
+        // A departing host bot only needs normal membership and managed-session
+        // removal. Rehosting here would disconnect the humans it made room for.
+        const bool removing_bot = is_host() && m_session_type == _network_session_type_squad && player_index != -1 &&
+            campaign_bot_is_local_member(user_index, membership->get_player(player_index));
+        if (m_session_class == _network_session_class_xbox_live && !removing_bot) {
+#else
         if (m_session_class == _network_session_class_xbox_live) {
+#endif
             if (network_session5_guide_opened() && m_session_membership.m_current_membership.peer_count > 1 &&
                 m_session_membership.m_current_membership.player_count > 0)
                 g_gui_error_manager.post_error_with_custom_message(0x20066, 0, 0, k_any_controller, false, true);

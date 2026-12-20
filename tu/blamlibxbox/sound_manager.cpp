@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 // blamlibxbox/sound_manager.obj: from the records 0xf87d8 0xf8908 0xf8c88 0xf8e38 0xf9050 0xf9188 0xf9318 0xf9390 0xf9810 0xf9a98 0xf9b38 0xfa7e8 0xfa848 0xfa928 0xfab50 0x129a18 0x129b10 0x129e48 0x137470 0x13adb8 0x13ae18 0x13afb8 0x13b140 0x13b1a8 0x13b410 0x13b830 0x13b968 0x13bab0 0x13d038 0x13d348 0x13d510 0x13d580 0x13e2d8 0x1a2078 0x1a23a8 0x1a2540 0x1a2640 0x1a2820 0x1a2a70 0x1a2c18 0x1a2e30 0x1a2f38 0x1a2fe0 0x1a35d0 0x1a36b8 0x1a39e8 0x1a3cd0 0x1a3fd0 0x1a41c0 0x1a47f0 0x1a4888 0x1a4c08 0x1a4ea8 0x1a5210 0x1a53c8 0x1a5498 0x1a55c0 0x1a5b28 0x1a5b98 0x1a5fc0 0x1a6348 0x1a65f8 0x1a6698 0x1a6c60 0x1a7070 0x1a7170 0x1a73a8 0x1a7410 0x1a76d8 0x1a7848 0x1a7940 0x1a7bd0 0x1a7cb8
 // @address 0x8c3f24 ?g_active_structure_bsp_mask@@3KA
 #include "sound/game_sound_globals.h"
@@ -3644,10 +3645,23 @@ void refresh_listener(bool update_platform)
 {
     if (game_in_progress())
     {
+#if !defined(_XBOX) || defined(__clang__)
+        // PC: Campaign bots are not split-screen players and hear nothing (game/campaign_bots_hooks.h).
+        bool split_screen = campaign_bot_view_count(player_mapping_globals->local_player_count) > 1;
+#else
         bool split_screen = player_mapping_globals->local_player_count > 1;
+#endif
         for (long user_index = 0; user_index < 4; user_index++)
         {
             s_sound_listener *listener = &sound_manager_globals_view_get()->listeners[user_index];
+#if !defined(_XBOX) || defined(__clang__)
+            if (campaign_bot_user(user_index))
+            {
+                listener->valid = false;
+                location_invalidate(&listener->location);
+                continue;
+            }
+#endif
             const s_observer_result_fields *camera = sound_manager_observer_try_get_camera(user_index);
             if (camera)
             {

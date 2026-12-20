@@ -248,6 +248,7 @@ void c_start_menu_screen_widget::clean_up_old_panes(void)
 
 #if !defined(_XBOX) || defined(__clang__)
 #include "port_start_menu_settings.h"
+#include "port_blam_menu.h"
 
 // During a fast Back and Select, the outgoing Settings screen can still be
 // attached ahead of the newly focused copy. Use the live pane's breadcrumb
@@ -255,7 +256,8 @@ void c_start_menu_screen_widget::clean_up_old_panes(void)
 static c_gui_screen_widget *start_menu_pc_outgoing_pane(c_gui_widget *first, long target)
 {
     c_gui_screen_widget *pane = static_cast<c_gui_screen_widget *>(first);
-    if (pane && pane->transitioning_out() && (port_settings_is_pane(target) || port_settings_is_pane(pane->get_name())))
+    if (pane && pane->transitioning_out() && (port_settings_is_pane(target) || port_settings_is_pane(pane->get_name()) ||
+        port_blam_is_pane(target) || port_blam_is_pane(pane->get_name())))
     {
         for (c_gui_widget *next = pane->get_next(); next; next = next->get_next())
         {

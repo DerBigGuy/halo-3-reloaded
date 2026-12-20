@@ -4,6 +4,10 @@
 #include "tag_files/string_ids.h"
 #include "interface/gui_screen_widget_legacy.h"
 #include "interface/marketplace_ui.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/gui_screens/start_menu/gui_screen_start_menu.h"
+#include "port_blam_menu.h"
+#endif
 #include "interface/gui_screens/boot_betrayer/gui_screen_boot_betrayer.h"
 #include "interface/gui_network_session_advertisement_types.h"
 #include "memory/static_arrays.h"
@@ -346,8 +350,18 @@ bool c_gui_start_menu_hq_service_record::handle_list_item_chosen(const c_control
             {
             case _start_menu_string_marketplace:
             {
+#if !defined(_XBOX) || defined(__clang__)
+                auto *menu = (c_start_menu_screen_widget *)get_parent_screen();
+                if (menu)
+                {
+                    menu->load_pane(BLAM_CATEGORIES, false, _screen_transition_custom0, -1, -1, m_translation, m_rotation);
+                    item->start_animation_at_time(_animation_state_custom0, (unsigned long)-1, true);
+                }
+                handled = true;
+#else
                 e_controller_index controller = this->get_any_responding_controller();
                 marketplace_show_ui(controller, 0, 0, -1);
+#endif
                 break;
             }
             case _start_menu_string_file_share_bungie:

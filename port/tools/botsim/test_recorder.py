@@ -11,6 +11,13 @@ def sample(t,slot=1,epoch=1,mark=0):
 
 
 class RecorderTests(unittest.TestCase):
+    def test_three_layers(self):
+        row=FRAME.unpack(sample(1))
+        f=decode(dict(length=0,count=0,state=1|((1+2*16+7*256+4096)<<16)),row)
+        self.assertEqual(f["layers"],dict(strategy="apply pressure",method="flank",
+                         paused=True,revision="interrupted"))
+        self.assertNotIn("layers",decode(dict(length=0,count=0,state=8191),row))
+
     def test_view_preserves_traits_and_filters_contacts(self):
         base=FRAME.unpack(sample(1))
         contacts=[(4,5,6,0,1,0),(3,2,1,601,2,0),(3,4,5,21,4,0)]+[(0,0,0,0,0,0)]*13

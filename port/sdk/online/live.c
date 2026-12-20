@@ -1644,6 +1644,7 @@ PORT_MS_ABI int port_live_post(void (PORT_MS_ABI *run)(const void *data), const 
 }
 
 #include "live_social.inl"
+#include "blam_files.inl"
 
 // Waits up to timeout_ms for the queue to be done (XOnlineCleanup: the last session calls reach the server).
 static void live_drain(unsigned int timeout_ms)
@@ -2462,7 +2463,7 @@ static void register_local_guests(int new_instance)
             continue;
         u64 guest_xuid = sponsor_xuid | ((u64)info.guest_number << 54);
         char guest_name[PORT_PROFILE_GAMERTAG_MAX + 1];
-        port_profile_guest_name(sponsor_name, info.guest_number, guest_name);
+        port_profile_live_guest_name(&info, sponsor_name, guest_name);
         if (register_player_for(guest_xuid, guest_name, 0, new_instance) == 0 && new_instance)
             live_log2("registered Live guest ", guest_name);
     }

@@ -4,6 +4,9 @@
 #include "render/render_objects_static_lighting.h"
 #include "sound/sound_source_types.h"
 #include "sound/looping_sound_definitions.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/campaign_bots_hooks.h"
+#endif
 #include "game/player_mapping_globals.h"
 #include "math/real_math_constants.h"
 #include "sound/sound_manager_runtime_types.h"
@@ -1804,7 +1807,12 @@ bool detail_sound_build_impulse_definition(looping_sound_detail *detail, long lo
         detail_sound_copy_tracking((loop_impulse_sound_tracking_data *)impulse->event_parameters, &tracking);
         impulse->event_size = 16;
     } else {
+#if !defined(_XBOX) || defined(__clang__)
+        // PC: around the humans, not the Campaign bots (game/campaign_bots_hooks.h).
+        long count = campaign_bot_view_count(player_mapping_globals->local_player_count);
+#else
         long count = player_mapping_globals->local_player_count;
+#endif
         if (count > 0) {
         long selected = detail_sound_random_range(get_local_random_seed_address(), 0, count);
         long user = -1;

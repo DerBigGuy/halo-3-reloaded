@@ -519,9 +519,25 @@ void saved_game_files_dispose()
     saved_films_dispose();
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+#include "saved_games/content_catalogue_enumeration.h"
+#include "main/levels.h"
+#include "networking/network_configuration.h"
+#include "networking/network_configuration_types.h"
+#include "platform/variant_layout.h"
+extern "C" unsigned char *__cdecl port_blam_take(unsigned *user, unsigned *size);
+extern "C" void __cdecl port_blam_complete(int result);
+static int saved_game_install_blam(unsigned user, unsigned char *data, unsigned size);
+#endif
+
 // @address 0x1f79b8 saved_game_files_update
 void saved_game_files_update(void)
 {
+#if !defined(_XBOX) || defined(__clang__)
+    unsigned user, size;
+    if (unsigned char *data = port_blam_take(&user, &size))
+        port_blam_complete(saved_game_install_blam(user, data, size));
+#endif
     if (g_saved_game_files_pending_dirty) {
         for (long index = 0; index < 14; index++) {
             long value = g_saved_game_files_name_counters[index];
@@ -1922,6 +1938,90 @@ static bool saved_game_files_update_blf_rules(char *payload, unsigned long bytes
     saved_game_files_apply_variant_metadata(decoded.get_active_variant_writeable(), metadata);
     game_variant_encode_blf(payload, &decoded);
     return true;
+}
+#endif
+
+#if !defined(_XBOX) || defined(__clang__)
+// The Guide worker has already expanded the chunks and checked the file ID.
+// Create a fresh package through the same catalogue used by Save As. Never
+// open an existing save for writing, even when two authors used the same name.
+static int saved_game_install_blam(unsigned user, unsigned char *data, unsigned size)
+{
+    if (user >= 4 || !saved_game_files_controller_can_persist(user) || saved_game_files_requests_blocked())
+        return 0;
+    s_saved_game_item_metadata_packed metadata;
+    memcpy(&metadata, data + 0x40, sizeof(metadata));
+    if (!metadata.name[0] || !saved_game_metadata_is_valid(&metadata))
+        return 0;
+    e_saved_game_file_type type = (e_saved_game_file_type)metadata.file_type;
+    e_game_content_type content = saved_game_file_type_to_game_content_type(type);
+    if (type >= _saved_game_file_type_ctf && type <= _saved_game_file_type_vip) {
+#ifdef HALO3_64BIT
+        c_game_variant decoded;
+        char *payload = (char *)data + 324;
+        if (size != 956 || metadata.game_engine_type != game_content_type_to_game_engine_type(content) ||
+            !game_variant_decode_blf(payload, sizeof(s_blf_game_variant_payload), true, &decoded))
+            return 0;
+        saved_game_files_apply_variant_metadata(decoded.get_active_variant_writeable(), &metadata);
+        game_variant_encode_blf(payload, &decoded);
+#else
+        return 0;
+#endif
+    } else if (type == _saved_game_file_type_film || type == _saved_game_file_type_clip) {
+#ifdef HALO3_64BIT
+        if (size < 0x10000)
+            return 0;
+        s_blf_chunk_saved_film_header *header = (s_blf_chunk_saved_film_header *)(data + 392);
+        game_options &options = header->options;
+        if (options.determinism_version < g_network_configuration.determinism_compatible_version ||
+            options.determinism_version > g_network_configuration.determinism_version)
+            return 4;
+        c_game_variant decoded;
+        if (!game_variant_decode_blf((const char *)&options.game_variant, sizeof(s_blf_game_variant_payload), true, &decoded) ||
+            decoded.get_game_engine_index() != metadata.game_engine_type || options.campaign_id != -1 ||
+            options.game_tick_rate != 30 || options.map_id != metadata.map_id)
+            return 0;
+        // Resolve DLC using this installation. Never pass the recorded console
+        // drive or any path from a shared file to the host filesystem.
+        memset(options.scenario_path, 0, sizeof(options.scenario_path));
+        levels_get_map_scenario_path(-1, options.map_id, options.scenario_path, sizeof(options.scenario_path));
+        if (!options.scenario_path[0])
+            return 3;
+        memcpy(&options.game_variant, &decoded, sizeof(decoded));
+        if (!game_options_verify(&options, 0, 0))
+            return 0;
+        // The normal film reader reconstructs this process-local dispatch slot.
+        memset(options.game_variant.variant_storage, 0, variant_layout::k_live_slot);
+#else
+        return 0;
+#endif
+    } else if (type != _saved_game_file_type_map && type != _saved_game_file_type_shot) {
+        return 0;
+    }
+
+    c_content_catalogue *catalogue = &content_catalogues().catalogues[user];
+    if (!content_catalogue_has_storage_device(catalogue) || !content_catalogue_enumeration_is_complete(catalogue))
+        return 0;
+    wchar_t label[128] = {};
+    saved_game_files_get_file_type_display_name(type, label, 128);
+    long index;
+    {
+        c_saved_game_scope_lock lock;
+        if (catalogue->try_and_get_personal_storage_item(metadata.name, (e_content_item_status)content) != -1)
+            return 2;
+        index = content_catalogue_new_item(catalogue, metadata.name, label, content, false, 0, true);
+    }
+    if (index == -1)
+        return 0;
+    char path[256];
+    bool ok = saved_game_files_get_content_item_file_path(user, index, path, sizeof(path)) &&
+        content_catalogue_set_item_metadata(catalogue, index, &metadata) &&
+        (type == _saved_game_file_type_map ? port_forge_write(path, data, size) != 0 :
+            port_storage_write_file_atomic(path, data, size) == 0);
+    content_catalogue_close_item(catalogue, index, true);
+    if (!ok)
+        content_catalogue_delete_item(catalogue, index, true);
+    return ok ? 1 : 0;
 }
 #endif
 

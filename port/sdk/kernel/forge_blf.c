@@ -61,10 +61,8 @@ static void swap_header(unsigned char *file)
     swap_chunk(file + k_map); // followed by four bytes of alignment
 }
 
-static void swap_file(unsigned char *file)
+static void swap_variant(unsigned char *v)
 {
-    swap_header(file);
-    unsigned char *v = file + PORT_FORGE_VARIANT;
     swap_metadata(v); // The embedded metadata has its own unique ID.
     swap_fields(v + 0xf8, 2, 4);  // version and counts
     swap_fields(v + 0x100, 4, 10); // map, world bounds, engine subtype, budgets
@@ -84,6 +82,12 @@ static void swap_file(unsigned char *file)
         swap_fields(q + 8, 4, 1); // price
     }
     swap_fields(v + k_simulation, 4, 80);
+}
+
+static void swap_file(unsigned char *file)
+{
+    swap_header(file);
+    swap_variant(file + PORT_FORGE_VARIANT);
     swap_chunk(file + PORT_FORGE_FOOTER);
     swap_fields(file + PORT_FORGE_FOOTER + 12, 4, 1);
 }
@@ -237,16 +241,11 @@ static int finite_values(const unsigned char *p, int count)
     return 1;
 }
 
-static int file_valid(const unsigned char *file)
+static int variant_valid(const unsigned char *v, unsigned int map_id)
 {
-    const unsigned char *footer = file + PORT_FORGE_FOOTER;
-    const unsigned char *v = file + PORT_FORGE_VARIANT;
     const unsigned int scenario = get16(v + 0xfa), objects = get16(v + 0xfc), quotas = get16(v + 0xfe);
-    // Xbox saves exist with either zero or the offset of _eof in the size field.
-    if (!header_valid(file) || !chunk(footer, "_eof", 17, 1, 1) || footer[16] != 0 ||
-        (get32(footer + 12) && get32(footer + 12) != PORT_FORGE_FOOTER) ||
-        !metadata_valid(v) || get16(v + 0xf8) != 12 ||
-        get32(file + PORT_FORGE_METADATA + 0xe0) != get32(v + 0x100) || v[0x129] > 1 ||
+    if (!metadata_valid(v) || get16(v + 0xf8) != 12 ||
+        map_id != get32(v + 0x100) || v[0x129] > 1 ||
         scenario > objects || objects > k_object_count || quotas > k_quota_count ||
         !finite_values(v + 0x104, 6) || !finite_values(v + 0x120, 2))
         return 0;
@@ -268,6 +267,14 @@ static int file_valid(const unsigned char *file)
         if (!finite_values(v + k_quotas + i * k_quota_size + 8, 1))
             return 0;
     return 1;
+}
+
+static int file_valid(const unsigned char *file)
+{
+    const unsigned char *footer = file + PORT_FORGE_FOOTER;
+    return header_valid(file) && chunk(footer, "_eof", 17, 1, 1) && !footer[16] &&
+        (!get32(footer + 12) || get32(footer + 12) == PORT_FORGE_FOOTER) &&
+        variant_valid(file + PORT_FORGE_VARIANT, get32(file + PORT_FORGE_METADATA + 0xe0));
 }
 
 int port_forge_blf_decode(unsigned char *file, unsigned int size)
@@ -301,4 +308,78 @@ void port_forge_blf_prepare_play(unsigned char *file)
     for (int i = 0; i < k_object_count; ++i)
         __builtin_memset(v + k_objects + i * k_object_size + 4, 0xff, 8);
     __builtin_memset(v + k_simulation, 0xff, 80 * 4);
+}
+
+// Convert a validated Xbox game variant or screenshot header for native catalogue
+// reads. The caller handles mpvr engine data using game_variant_decode_blf.
+void port_blam_native_header(unsigned char *file, unsigned int footer, int screenshot)
+{
+    swap_header(file);
+    if (screenshot) {
+        swap_fields(file + 324, 4, 1); // JPEG size
+        swap_fields(file + 672, 4, 2); // game time and film storage after opaque camera data
+        swap_chunk(file + 680);
+        swap_fields(file + 692, 4, 1);
+    }
+    swap_chunk(file + footer);
+    swap_fields(file + footer + 12, 4, 1);
+}
+
+// TU2 flmh 10.1. The outer file has already been checked by blam_unpack.
+// Identifiers, flags, content digests and update bitstreams are byte arrays.
+// Leave the embedded mpvr payload for game_variant_decode_blf on the game thread.
+int port_blam_film_header(unsigned char *file, unsigned int footer)
+{
+    unsigned char *h = file + 392, *o = h + 0x118;
+    swap_header(file); // includes athr
+    swap_fields(file + 312 + 28, 8, 1); // athr build identifier
+    swap_chunk(h);
+    swap_fields(h + 0x30, 4, 5);
+    swap_fields(h + 0x50, 4, 1);
+    swap_fields(h + 0xf928, 4, 3);
+    swap_chunk(file + 65524);
+    swap_chunk(file + footer);
+    swap_fields(file + footer + 12, 4, 1);
+    swap_fields(o, 4, 1);
+    swap_fields(o + 6, 2, 1);
+    swap_fields(o + 8, 8, 1);
+    swap_fields(o + 16, 4, 5);
+    swap_fields(o + 0x128, 2, 1);
+    swap_fields(o + 0x130, 2, 1);
+    swap_fields(o + 0x134, 4, 2);
+    swap_fields(o + 0x13c, 2, 3);
+    swap_fields(o + 0x144, 4, 2);
+    for (int i = 0; i < 4; ++i)
+        swap_fields(o + 0x14c + 30 * i + 2, 2, 12);
+    swap_fields(o + 0x1cc, 2, 1);
+    swap_fields(o + 0x1d2, 2, 32);
+    swap_fields(o + 0x214, 4, 5);
+    swap_variant(o + 0x490);
+    swap_fields(o + 0xe520, 4, 1);
+    if (get32(o) != 2 || get32(o + 32) != get32(file + 288) ||
+        !variant_valid(o + 0x490, get32(o + 32)) || get32(h + 0x50) > 60 ||
+        get32(h + 0x30) != 5 || !terminated(h + 16, 1, 32) || !terminated(h + 152, 1, 128))
+        return 0;
+    for (int i = 0; i < 16; ++i) {
+        unsigned char *player = o + 0xe590 + i * 0x128;
+        unsigned char *client = player + 24, *host = client + 200;
+        if (player[0] > 1 || player[1] > 1) return 0;
+        swap_fields(player + 2, 2, 1);
+        swap_fields(player + 4, 4, 1);
+        swap_fields(client, 2, 16);
+        swap_fields(client + 54, 2, 4);
+        swap_fields(client + 64, 8, 1);
+        swap_fields(client + 84, 4, 6);
+        swap_fields(client + 116, 4, 3);
+        swap_fields(client + 132, 4, 10);
+        swap_fields(client + 174, 2, 1);
+        swap_fields(client + 176, 4, 6);
+        swap_fields(host, 2, 16);
+        swap_fields(host + 32, 4, 2);
+        swap_fields(host + 44, 4, 3);
+        swap_fields(host + 60, 4, 3);
+        if (player[0] && (!terminated(client, 2, 16) || !terminated(host, 2, 16)))
+            return 0;
+    }
+    return 1;
 }

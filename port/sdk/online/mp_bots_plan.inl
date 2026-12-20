@@ -416,6 +416,7 @@ static int plan_pick_relocate(const real_point3d &my_pos, const real_point3d &th
 
 // ---- The plan itself ----
 struct s_plan_ctx {
+    int preferred; // strategic preference, valid options still compete
     long now_tick;
     int abs, side;
     real_point3d my_pos;
@@ -754,6 +755,7 @@ static bool bot_plan_tick(s_bot_brain &brain, const s_plan_ctx &c, real_point3d 
         auto consider = [&](int kind, float score, int player, int mate, const real_point3d &pos, long pos_tick) {
             if (!plan_task_allows(c, pos))
                 return;
+            if (kind==c.preferred && score>0.f) score+=0.65f;
             if (kind == brain.plan_failed_kind && now < brain.plan_failed_until &&
                 vec_dist_2d(pos, brain.plan_failed_pos) < 8.0f)
             {

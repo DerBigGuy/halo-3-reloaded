@@ -1,3 +1,4 @@
+#include "game/campaign_bots_hooks.h"
 // blamlibxbox/main_render.obj: from the records 0x13fb68 0x140640 0x140778 0x140890 0x140970 0x140a90 0x140b98 0x140d68 0x140de8 0x141130 0x141190 0x1413c0 0x141438 0x142420 0x142468 0x142500 0x142558 0x150da0 0x150eb8 0x20d0e0 0x20d230 0x20d3d8 0x20d630 0x20d7c0 0x20dd28 0x20ddf8 0x20de30 0x20dec0 0x20ded8 0x20def0 0x20df08 0x20df20 0x20df38 0x20df50 0x20dfd0 0x20e000 0x20e018 0x21f100 0x21f290 0x21fdb0 0x2413a0 0x449500 0x450c40 0x450f48 0x451168 0x454470 0x4547b8
 #include "main/main_render_storage.h"
 #include "render/object_render_message_queue_tls.h"
@@ -316,7 +317,12 @@ extern "C" s_main_render_view_layout *main_render_get_view_layout(s_main_render_
     if (main_render_game_paused() || tls_players_globals()->suppressed) {
         layout->view_count = 1;
     } else {
+#if !defined(_XBOX) || defined(__clang__)
+        // PC: Campaign bots are local players with no view (game/campaign_bots_hooks.h).
+        layout->view_count = PIN(campaign_bot_view_count(tls_player_mapping_globals()->local_player_count), 1, 4);
+#else
         layout->view_count = PIN(tls_player_mapping_globals()->local_player_count, 1, 4);
+#endif
     }
     if (layout->view_count > 1) {
         if (rasterizer_main_get_video_mode()->fIsWideScreen)
@@ -529,6 +535,7 @@ extern "C" void main_render_update_timing_config(void)
         else
             player_count = 1;
 #if !defined(_XBOX) || defined(__clang__)
+        player_count = campaign_bot_view_count(player_count);
         if (port_config_splitscreen_full_quality() != 0)
             player_count = 1;
 #endif

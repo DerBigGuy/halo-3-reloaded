@@ -20,7 +20,7 @@
 //     storage.h, under profiles/<offline XUID>/, with or without Live): its profile settings (profile_settings.bin)
 //     and the achievements it has earned (achievements.bin), each rewritten atomically whenever the title changes it;
 //     the title's achievements themselves (ids, gamerscore, strings) are its SPA, the XDBF resource of default.xex;
-//   - the marketplace: it needs an Xbox Live account with a marketplace, so its dialogs complete as cancelled by the
+//   - marketplace purchases are unavailable. Outside the Media browser, dialogs complete as cancelled by the
 //     user and the others report that no user is signed in. The guide's other calls (sign-in, message boxes, the
 //     device selector, achievements, friends, gamercards, ...) are guide_ui.cpp's (port/sdk/xam/guide.h);
 //   - content: the hard drive (port/sdk/kernel/content.h): packages are host directories, opened as drives;
@@ -2071,12 +2071,31 @@ DWORD XCustomSetDynamicActions(DWORD dwUserIndex, XUID xuid, const XCUSTOMACTION
 // ---- guide UI: the marketplace and the dirty-disc screen (the guide's other pages: guide_ui.cpp) ----
 
 // XShowMarketplaceUI (0x59ffa8 in uiapithunk2.obj, the next thunk; the game's name for it is its retail address,
-// FUN_8259ffa8): the marketplace needs an Xbox Live account, and the signed-in profile is local, so the guide
-// reports that nobody is signed in to Live.
-DWORD XShowMarketplaceUI(DWORD dwUserIndex, DWORD dwEntryPoint, ULONGLONG qwOfferID, DWORD dwContentCategories)
+// FUN_8259ffa8). The console store is offline.
+DWORD XShowMarketplaceUI(DWORD, DWORD, ULONGLONG, DWORD)
 {
-    (void)dwUserIndex; (void)dwEntryPoint; (void)qwOfferID; (void)dwContentCategories;
     return ERROR_NOT_LOGGED_ON;
+}
+
+extern "C" int __cdecl port_blam_keyboard(unsigned user, int start, wchar_t *result)
+{
+    static XOVERLAPPED request;
+    static wchar_t buffer[64];
+    static bool pending;
+    if (start) {
+        if (pending && XGetOverlappedResult(&request, nullptr, FALSE) == ERROR_IO_INCOMPLETE) return -1;
+        request = {};
+        DWORD error = XShowKeyboardUI(user, 0, L"", L"Search Blam Network", L"Enter a file name",
+                                      buffer, 64, &request);
+        pending = error == ERROR_IO_PENDING || error == ERROR_SUCCESS;
+    }
+    if (!pending) return -1;
+    DWORD error = XGetOverlappedResult(&request, nullptr, FALSE);
+    if (error == ERROR_IO_INCOMPLETE) return 0;
+    pending = false;
+    if (error || !buffer[0]) return -1;
+    for (unsigned i = 0; i < 64; ++i) result[i] = buffer[i];
+    return 1;
 }
 
 extern "C" DWORD FUN_8259ffa8(DWORD dwUserIndex, DWORD dwEntryPoint, ULONGLONG qwOfferID, DWORD dwContentCategories)

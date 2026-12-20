@@ -28,6 +28,17 @@ const char *guide_osk_label(char key, int compact, char literal[2]);
 
 PORT_HOST_IMPORT(void *, LoadLibraryA, 4, (const char *name));
 PORT_HOST_IMPORT(void *, GetProcAddress, 8, (void *module, const char *name));
+
+int guide_host_open_file_url(const char *url)
+{
+    static void *shell;
+    if (!shell) shell = host_LoadLibraryA("shell32.dll");
+    long long (__stdcall *open_url)(void *, const char *, const char *, const char *, const char *, int);
+    if (!shell) return 0;
+    *(void **)&open_url = host_GetProcAddress(shell, "ShellExecuteA");
+    return open_url && open_url(0, "open", url, 0, 0, 1) > 32;
+}
+
 PORT_HOST_IMPORT(void *, GetModuleHandleA, 4, (const char *name));
 PORT_HOST_IMPORT(void *, CreateThread, 24,
     (void *security, __SIZE_TYPE__ stack_size, unsigned long(__stdcall *start)(void *), void *parameter,
