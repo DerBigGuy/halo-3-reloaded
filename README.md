@@ -2,12 +2,12 @@
 
 Play the original **Halo 3 (2007)** natively on your PC, with online matchmaking on **Halo 3 Online**.
 
-News, the leaderboard and service records are on **[halo3online.net](https://halo3online.net)**.
+News, the leaderboard and service records are on **[haloreloaded.net](https://haloreloaded.net)**.
 Chat with other players, find games and get help on our **[Discord](https://discord.gg/DdydM9xSZB)**.
 
 <p align="center">
   <a href="https://discord.gg/DdydM9xSZB"><img src="https://img.shields.io/discord/1576359673190154441?label=Discord&amp;logo=discord&amp;logoColor=white&amp;color=5865F2" alt="Discord: people online"></a>
-  <a href="https://halo3online.net"><img src="https://img.shields.io/badge/website-halo3online.net-608cac" alt="Website: halo3online.net"></a>
+  <a href="https://haloreloaded.net"><img src="https://img.shields.io/badge/website-haloreloaded.net-608cac" alt="Website: haloreloaded.net"></a>
 </p>
 
 <p align="center">
@@ -167,7 +167,7 @@ On Linux, reinstall the AppImage or Flatpak if the application itself is damaged
 
 **Can I play with people on Xbox 360?** No. Halo 3 Online is only for PC players.
 
-**Can I play with people on other PC ports of Halo 3?** Yes. They can join Halo 3 Online by changing one setting in their game: see [halo3online.net/connect](https://halo3online.net/connect).
+**Can I play with people on other PC ports of Halo 3?** Yes. They can join Halo 3 Online by changing one setting in their game: see [haloreloaded.net/connect](https://haloreloaded.net/connect).
 
 ---
 
