@@ -4,6 +4,9 @@
 #include <string.h>
 #include "cseries/cseries.h"
 #include "networking/simulation_campaign_state.h"
+#include "networking/campaign_gameplay.h"
+#include "simulation/simulation_distributed_view.h"
+#include "tag_files/string_ids.h"
 #include "networking/simulation_campaign_protocol.h"
 #include "networking/messages/network_message_type_collection.h"
 #include "networking/messages/network_messages_test.h"
@@ -82,7 +85,9 @@ enum
     k_action_identifier = 0xca35,  // host to client: an actor's unit starts an animation
     k_log_words = 1 << 17,         // half a megabyte: some twenty thousand commands
     k_function_count_max = 2048,
-    k_batches_per_update = 4,
+    k_pose_identifier = 0xca36,    // optional, ignored by earlier clients
+    k_batches_per_update = 1,      // a client keeping up: script traffic stays small beside the moves
+    k_batches_catching_up = 4,     // a client far behind (joined late, or the host's log restarted)
     k_commands_per_tick = 512,
     k_object_wait_msec = 1500,     // an object the host named can still be on its way
     k_missing_count = 16,
@@ -130,6 +135,23 @@ struct s_action_message
     unsigned long arrived;    // the client's own clock
 };
 
+// Only animation inputs. Position, damage, weapon state and gameplay actions
+// continue through the ordinary entity and event streams.
+struct s_pose {
+    long entity;
+    short mode;
+    signed char x, y, z;
+    signed char padding[3];
+};
+struct s_pose_message {
+    s_network_message_test header;
+    unsigned __int64 game_instance;
+    unsigned long generation;
+    long tick;
+    s_pose poses[8];
+};
+struct s_pose_age { long entity; long tick; };
+struct s_remote_pose { s_pose pose; unsigned long received; bool valid; };
 // The host's side of one client. A view's slot can be used again by another machine.
 struct s_recipient
 {
@@ -137,6 +159,9 @@ struct s_recipient
     unsigned long connection;
     bool requested;
     long cursor;
+    campaign_gameplay::recent_queue<s_action_message, 12> pending;
+    long last_pose_tick;
+    s_pose_age sent[256];
 };
 
 struct s_campaign_state
@@ -163,6 +188,7 @@ struct s_campaign_state
     s_speech_message speech[k_speech_count]; // received since the last script update
     long speech_count;
     s_action_message actions[k_action_count_max]; // likewise, and those whose unit is still on its way
+    s_remote_pose remote[256];
     long action_count;
 };
 
@@ -600,6 +626,73 @@ s_recipient *recipient_for(const c_simulation_view *view)
     return recipient;
 }
 
+void send_poses(c_simulation_view *view, s_recipient &peer)
+{
+    const long now = game_time_get();
+    // The game clock goes back on a revert: never wait for it to catch up with the last send.
+    if (now < 3 || (unsigned long)(now - peer.last_pose_tick) < 3 || !view->m_distributed_view)
+        return;
+    peer.last_pose_tick = now;
+    const auto &telemetry = view->m_distributed_view->telemetry_provider.m_telemetry_data;
+    if (telemetry.number_of_players < 1 || telemetry.number_of_players > 4)
+        return;
+    s_pose_message message = {};
+    message.header.id = k_pose_identifier;
+    message.header.in_sequence = true;
+    message.game_instance = tls_game_globals()->options.game_instance;
+    message.generation = g_campaign_state.generation;
+    message.tick = now;
+    long scores[8] = {};
+    long count = 0;
+    c_object_iterator<unit_datum> units;
+    units.begin(1, 0);
+    while (units.next()) {
+        const unit_datum *u = units.get_datum();
+        if (u->unit.actor_index == -1 || u->unit.player_index != -1 || u->object.parent_object_index != -1 ||
+            (u->object.damage_flags & 4) || u->object.gamestate_index == -1)
+            continue;
+        const long entity = entity_from_gamestate(u->object.gamestate_index);
+        if (entity == -1) continue;
+        unsigned period = 30;
+        for (long i = 0; i < telemetry.number_of_players; ++i) {
+            const auto &viewer = telemetry.players[i];
+            const auto &p = u->object.bounding_center;
+            float x = p.x - viewer.position.x, y = p.y - viewer.position.y, z = p.z - viewer.position.z;
+            float dot = x * viewer.forward.i + y * viewer.forward.j + z * viewer.forward.k;
+            unsigned interval = campaign_gameplay::pose_period(x*x+y*y+z*z, dot > 0,
+                u->unit.primary_trigger > 0, u->unit.simulation_actor_datum_index == -1);
+            if (interval < period) period = interval;
+        }
+        const auto &last = peer.sent[entity & 255];
+        long age = last.entity == entity && last.tick ? now - last.tick : (long)period;
+        if (age < 0) age = (long)period;
+        if (age < (long)period) continue;
+        long score = age * 30 / (long)period + 30 - (long)period;
+        long at = count;
+        while (at && scores[at - 1] < score) --at;
+        if (at == 8) continue;
+        if (count < 8) ++count;
+        for (long i = count - 1; i > at; --i) {
+            message.poses[i] = message.poses[i-1];
+            scores[i] = scores[i-1];
+        }
+        scores[at] = score;
+        auto &pose = message.poses[at];
+        pose.entity = entity;
+        pose.mode = (short)u->unit.animation_state;
+        pose.x = campaign_gameplay::axis(u->unit.throttle.i);
+        pose.y = campaign_gameplay::axis(u->unit.throttle.j);
+        pose.z = campaign_gameplay::axis(u->unit.throttle.k);
+    }
+    if (!count) return;
+    for (long i = 0; i < count; ++i) {
+        const long entity = message.poses[i].entity;
+        peer.sent[entity & 255] = {entity, now};
+    }
+    view->send_message(_network_message_type_test, (long)offsetof(s_pose_message, poses) +
+        count * (long)sizeof(s_pose), &message, false);
+}
+
 void send_log(bool urgent)
 {
     c_simulation_world *world = campaign_state_world();
@@ -614,7 +707,21 @@ void send_log(bool urgent)
         s_recipient *recipient = recipient_for(view);
         if (!recipient || !recipient->requested)
             continue;
-        for (long batch = 0; (urgent || batch < k_batches_per_update) && recipient->cursor < g_campaign_state.log.count; ++batch) {
+        if (!urgent) {
+            unsigned sent = 0;
+            while (recipient->pending.count && sent < 4) {
+                auto &action = recipient->pending.front();
+                if (network_time_get() - action.arrived <= 250) {
+                    if (view->observer_channel_backlogged(_network_message_type_test)) break;
+                    view->send_message(_network_message_type_test, sizeof(action), &action, false);
+                    ++sent;
+                }
+                recipient->pending.pop();
+            }
+        }
+        const long behind = g_campaign_state.log.count - recipient->cursor;
+        const long batches = behind > 2 * (long)(sizeof(s_batch_message::data) / sizeof(campaign_protocol::word)) ? k_batches_catching_up : k_batches_per_update;
+        for (long batch = 0; (urgent || batch < batches) && recipient->cursor < g_campaign_state.log.count; ++batch) {
             if (!urgent && view->observer_channel_backlogged(_network_message_type_test)) {
                 view->observer_channel_set_waiting_on_backlog(_network_message_type_test);
                 break;
@@ -635,6 +742,10 @@ void send_log(bool urgent)
             NETWORK_TRACE("S send view=%ld start=%ld words=%ld", view->get_world_view_index(), message.start, message.words);
             recipient->cursor += message.words;
         }
+        if (!urgent && recipient->cursor == g_campaign_state.log.count &&
+            !view->observer_channel_backlogged(_network_message_type_test)) {
+            send_poses(view, *recipient);
+        }
     }
 }
 
@@ -645,11 +756,19 @@ void send_moment(c_simulation_world *world, const void *message, long size)
     world->iterator_begin(&iterator, 20);
     c_simulation_view *view;
     while (world->iterator_next(&iterator, &view)) {
-        if (!view->established() || view->observer_channel_backlogged(_network_message_type_test))
+        if (!view->established()) continue;
+        s_recipient *recipient = recipient_for(view);
+        if (!recipient || !recipient->requested) continue;
+        const bool action = ((const s_network_message_test *)message)->id == k_action_identifier;
+        if (view->observer_channel_backlogged(_network_message_type_test) || (action && recipient->pending.count)) {
+            if (action) {
+                s_action_message pending = *(const s_action_message *)message;
+                pending.arrived = network_time_get();
+                recipient->pending.push(pending);
+            }
             continue;
-        const s_recipient *recipient = recipient_for(view);
-        if (recipient && recipient->requested)
-            view->send_message(_network_message_type_test, size, message, false);
+        }
+        view->send_message(_network_message_type_test, size, message, false);
     }
 }
 
@@ -659,14 +778,20 @@ void restart_host_log()
     g_campaign_state.allegiance_sent = false;
     g_campaign_state.skip_requested = false;
     ++g_campaign_state.generation;
-    for (s_recipient &recipient : g_campaign_state.recipients)
+    for (s_recipient &recipient : g_campaign_state.recipients) {
         recipient.cursor = 0;
+        recipient.pending.count = 0;
+        recipient.last_pose_tick = 0;
+        memset(recipient.sent, 0, sizeof(recipient.sent));
+    }
 }
 
 void restart_client_commands()
 {
     g_campaign_state.cursor = 0;
     g_campaign_state.waiting_for_map_reset = false;
+    memset(g_campaign_state.remote, 0, sizeof(g_campaign_state.remote));
+    g_campaign_state.action_count = g_campaign_state.speech_count = 0;
     g_campaign_state.wait_start = 0;
     g_campaign_state.missing_count = 0;
     memset(g_campaign_state.missing, 0xff, sizeof(g_campaign_state.missing));
@@ -725,6 +850,22 @@ void simulation_campaign_state_receive(c_network_channel *channel, long size, co
         return;
     }
 
+    if (request.header.id == k_pose_identifier) {
+        const long prefix = (long)offsetof(s_pose_message, poses);
+        if (!campaign_state_is_client() || view != world->get_authority_view() ||
+            size <= prefix || size > (long)sizeof(s_pose_message) || (size - prefix) % sizeof(s_pose) ||
+            g_campaign_state.waiting_for_map_reset)
+            return;
+        const auto &message = *(const s_pose_message *)storage;
+        if (message.generation != g_campaign_state.generation) return;
+        const long count = (size - prefix) / (long)sizeof(s_pose);
+        for (long i = 0; i < count; ++i) {
+            const auto &pose = message.poses[i];
+            if (pose.entity == -1 || pose.x == -128 || pose.y == -128 || pose.z == -128) continue;
+            g_campaign_state.remote[pose.entity & 255] = {pose, network_time_get(), true};
+        }
+        return;
+    }
     if (campaign_state_is_client() && view == world->get_authority_view() && request.header.id == k_speech_identifier) {
         if (size == (long)sizeof(s_speech_message) && g_campaign_state.speech_count < k_speech_count)
             g_campaign_state.speech[g_campaign_state.speech_count++] = *(const s_speech_message *)storage;
@@ -878,6 +1019,34 @@ void simulation_campaign_state_send_action(long unit_index, const action_request
     message.game_instance = tls_game_globals()->options.game_instance;
     NETWORK_TRACE("S action tick=%ld entity=%08lx action=%ld", game_time_get(), message.entity_index, request->action);
     send_moment(world, &message, sizeof(message));
+}
+
+void simulation_campaign_state_apply_pose(unit_datum *unit)
+{
+    if (!campaign_state_is_client() || unit->object.object_type != _object_type_biped ||
+        unit->unit.player_index != -1 || unit->unit.simulation_player_index != -1 ||
+        unit->object.gamestate_index == -1 || unit->object.parent_object_index != -1 ||
+        (unit->object.damage_flags & 4) || g_campaign_state.waiting_for_map_reset)
+        return;
+    const long entity = entity_from_gamestate(unit->object.gamestate_index);
+    const auto &remote = g_campaign_state.remote[entity & 255];
+    if (!remote.valid || remote.pose.entity != entity || network_time_get() - remote.received > 1100) // a far unit's pose comes about once a second
+        return;
+    switch (remote.pose.mode) {
+    case _string_id_combat: case _string_id_patrol: case _string_id_asleep:
+    case _string_id_armored: case _string_id_protected: case _string_id_berserk:
+    case _string_id_flee: case _string_id_flaming: case _string_id_stunned:
+        unit->unit.animation_state = remote.pose.mode;
+        break;
+    }
+    // Never override a live control stream, an action or a player.
+    if (unit->unit.simulation_actor_datum_index == -1 && unit->unit.simulation_player_identifier == -1 &&
+        !unit->unit.m_unit_flags.test(_unit_flag_running_blindly) &&
+        !unit->unit.m_unit_flags.test(_unit_flag_suppress_control)) {
+        unit->unit.throttle.i = remote.pose.x / 127.0f;
+        unit->unit.throttle.j = remote.pose.y / 127.0f;
+        unit->unit.throttle.k = remote.pose.z / 127.0f;
+    }
 }
 
 bool simulation_campaign_state_is_client() { return campaign_state_is_client(); }

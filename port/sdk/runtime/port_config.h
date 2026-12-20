@@ -80,6 +80,7 @@ enum port_setting {
     PORT_SETTING_BOT_TELEMETRY, // [network] bot_telemetry  HALO3_BOT_TELEMETRY  off | summary | full             (live)
     PORT_SETTING_UPNP,          // [network] upnp           HALO3_UPNP           1 | 0                            (live)
     PORT_SETTING_LOBBY_FRIENDS, // [network] lobby_friends  HALO3_LOBBY_FRIENDS  0 | 1                            (live)
+    PORT_SETTING_CAMPAIGN_LEADER, // [network] campaign_prefer_leader HALO3_CAMPAIGN_PREFER_LEADER 0 | 1      (live)
     PORT_SETTING_CAMPAIGN_PREDICTED, // [network] campaign_predicted HALO3_CAMPAIGN_PREDICTED 0 | 1               (live)
     PORT_SETTING_MODDED_MAPS,   // [network] modded_maps    HALO3_MODDED_MAPS   0 | 1 (offline, restart)
 #if defined(_WIN32)
@@ -210,6 +211,7 @@ PORT_MS_ABI int port_config_bot_telemetry(void); // 0 off, 1 summary (default), 
 PORT_MS_ABI int port_config_bot_voice(void);
 PORT_MS_ABI int port_config_bot_voice_feedback(void);
 PORT_MS_ABI int port_config_upnp(void);        // 1: forward the Live UDP port on the router (UPnP / NAT-PMP), 0 off
+PORT_MS_ABI int port_config_campaign_leader(void); // 1: a campaign host handoff picks the party leader among equally good hosts
 PORT_MS_ABI int port_config_campaign_predicted(void); // 1: campaign co-op games this machine hosts use the predicted netcode
 PORT_MS_ABI int port_config_lobby_friends(void); // 1: the lobbies show the friends online under the roster, 0 off
 // [audio] microphone: "off", "default", or a host capture device ID (live). Returns its length.

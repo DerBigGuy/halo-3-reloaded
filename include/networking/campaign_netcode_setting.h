@@ -21,6 +21,7 @@
 
 #if !defined(_XBOX) || defined(__clang__)
 #include "networking/session/network_game_simulation_protocol_types.h"
+extern "C" int __cdecl port_config_campaign_leader(void);
 extern "C" int __cdecl port_config_campaign_predicted(void); // port/sdk/runtime/port_config.c
 
 enum

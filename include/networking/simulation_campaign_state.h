@@ -71,6 +71,8 @@ long *simulation_campaign_state_applying_arguments();
 
 // Whether this machine is a client in a predicted campaign game. Its zone set is the one the host sends, not the one its
 // own player walked into (players.cpp), and it loads no checkpoint of its own (main.cpp).
+struct unit_datum;
+void simulation_campaign_state_apply_pose(unit_datum *unit);
 bool simulation_campaign_state_is_client();
 // The host, from game_save_update: a checkpoint is done, for the clients' message.
 void simulation_campaign_state_record_checkpoint();

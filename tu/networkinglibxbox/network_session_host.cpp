@@ -14,6 +14,10 @@
 #include "networking/logic/network_bandwidth.h"
 #include "networking/session/network_session_membership.h"
 #include "networking/network_configuration_types.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "interface/gui_game_mode_types.h"
+#include "networking/campaign_netcode_setting.h"
+#endif
 #include "networking/session/network_session_parameters.h"
 #include "networking/simulation/simulation_accessors.h"
 #include "networking/session/network_observer.h"
@@ -420,6 +424,20 @@ s_network_session_find_host c_network_session::find_good_peer_to_be_host(e_bandw
             second_host_peer_index = best_peer_index;
     }
 
+#if !defined(_XBOX) || defined(__clang__)
+    // Only break a genuine tie in a voluntary campaign handoff. Preserve the
+    // connectivity/capacity checks below and never bring an excluded peer back.
+    if (best_score && best_score_count > 1 && !prefer_current_host && !exclude_current_host &&
+        is_host() && port_config_campaign_leader()) {
+        const e_gui_game_mode *mode = get_session_parameters()->m_parameters.ui_game_mode.get();
+        long leader = membership->leader_peer_index();
+        if (mode && *mode == _gui_game_mode_campaign && (unsigned long)leader < 16 &&
+            peer_valid[leader] && peer_scores[leader] == best_score && leader != host_peer_index) {
+            second_host_peer_index = host_peer_index;
+            host_peer_index = leader;
+        }
+    }
+#endif
     if (prefer_current_host && host_peer_index != membership->host_peer_index() && host_peer_index != NONE)
     {
         long current_host_peer_index = membership->host_peer_index();

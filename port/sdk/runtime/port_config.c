@@ -197,6 +197,8 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
       "ask the router (UPnP IGD or NAT-PMP) to forward the online UDP port so peers connect directly: 1 on, 0 off" },
     { k_section_network, "lobby_friends", "HALO3_LOBBY_FRIENDS", k_kind_flag, 1, 0, 0, 0, "0",
       "the lobbies list your friends online under the players, with what they are doing and an Invite: 1 on, 0 off" },
+    { k_section_network, "campaign_prefer_leader", "HALO3_CAMPAIGN_PREFER_LEADER", k_kind_flag, 1, 0, 0, 0, "0",
+      "prefer the party leader when campaign host candidates have equal network scores: 1 on, 0 off" },
     { k_section_network, "campaign_predicted", "HALO3_CAMPAIGN_PREDICTED", k_kind_flag, 1, 0, 0, 0, "0",
       "beta, for testing: campaign co-op games this PC hosts run each player's own moves at once (the multiplayer netcode)\n"
       "instead of in lockstep, when every player has a build that supports it: 1 on, 0 off" },
@@ -283,6 +285,7 @@ static int exported(int setting)
            setting != PORT_SETTING_CUSTOM_BOTS && setting != PORT_SETTING_BOT_TELEMETRY &&
            setting != PORT_SETTING_DIAGNOSTICS &&
            setting != PORT_SETTING_UPNP && setting != PORT_SETTING_LOBBY_FRIENDS &&
+           setting != PORT_SETTING_CAMPAIGN_LEADER &&
            setting != PORT_SETTING_CAMPAIGN_PREDICTED &&
 #if defined(_WIN32)
            setting != PORT_SETTING_HTTPS_PROVIDER &&
@@ -1691,6 +1694,7 @@ PORT_MS_ABI int port_config_coop_4p(void) { return flag_now(PORT_SETTING_COOP_4P
 
 PORT_MS_ABI int port_config_upnp(void) { return flag_now(PORT_SETTING_UPNP, 1); }
 // Read when a game starts and by its Settings row: no cache needed.
+PORT_MS_ABI int port_config_campaign_leader(void) { return flag_now(PORT_SETTING_CAMPAIGN_LEADER, 0) > 0; }
 PORT_MS_ABI int port_config_campaign_predicted(void) { return flag_now(PORT_SETTING_CAMPAIGN_PREDICTED, 0) > 0; }
 PORT_MS_ABI int port_config_lobby_friends(void) { return flag_now(PORT_SETTING_LOBBY_FRIENDS, 0); }
 PORT_MS_ABI int port_config_guide_shortcut(void) { return flag_now(PORT_SETTING_GUIDE_SHORTCUT, 0); }

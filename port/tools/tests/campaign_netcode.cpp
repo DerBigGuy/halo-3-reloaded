@@ -220,9 +220,30 @@ static int gameplay()
     return 0;
 }
 
+static int enemy_poses()
+{
+    using namespace campaign_gameplay;
+    CHECK(axis(1.0f) == 127 && axis(-1.0f) == -127 && axis(0.0f) == 0);
+    CHECK(axis(2.0f) == 0 && axis(-1.5f) == 0 && axis(0.0f / 0.0f) == 0); // never -128: the client skips that
+    CHECK(pose_period(25, false, false, false) == 6 && pose_period(25, false, false, true) == 3);
+    CHECK(pose_period(300, true, false, false) == 6 && pose_period(300, false, false, false) == 12);
+    CHECK(pose_period(800, false, true, false) == 6 && pose_period(800, false, true, true) == 3);
+    CHECK(pose_period(800, false, false, false) == 12 && pose_period(1700, true, true, true) == 30);
+    recent_queue<int, 3> queue = {};
+    queue.push(1); queue.push(2); queue.push(3);
+    CHECK(queue.count == 3 && queue.front() == 1);
+    queue.push(4); // full: the oldest goes
+    CHECK(queue.count == 3 && queue.front() == 2);
+    queue.pop(); queue.pop();
+    CHECK(queue.count == 1 && queue.front() == 4);
+    queue.pop();
+    CHECK(queue.count == 0);
+    return 0;
+}
+
 int main()
 {
-    int (*const tests[])() = { gameplay, selection, log_travels, refuses_bad_input, goes_back_to_a_checkpoint, catching_up };
+    int (*const tests[])() = { gameplay, enemy_poses, selection, log_travels, refuses_bad_input, goes_back_to_a_checkpoint, catching_up };
     for (auto test : tests)
         if (const int line = test())
             return line & 255 ? line : 255;

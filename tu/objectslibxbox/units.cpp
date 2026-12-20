@@ -1391,6 +1391,9 @@ bool unit_update_control(long unit_index)
         unit->unit.throttle = *global_zero_vector3d;
         unit->unit.control_flags = 0;
     }
+#if !defined(_XBOX) || defined(__clang__)
+    simulation_campaign_state_apply_pose(unit);
+#endif
     if (!FLAG_TEST(definition->flags, 11)) {
         bool suppress_control = unit->unit.m_unit_flags.test(_unit_flag_suppress_control);
         if (unit->unit.persistent_control_ticks > 0) {
