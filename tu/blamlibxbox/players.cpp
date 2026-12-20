@@ -1,4 +1,7 @@
 #if !defined(_XBOX) || defined(__clang__)
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_gameplay.h"
+#endif
 #include "main/port_diagnostics.h"
 #endif
 // blamlibxbox/players.obj: from the records 0x8b370 0x8b418 0x98870 0x993f0 0xa06a0 0xa06d0 0xa0738 0xa08c0 0xa0a58 0xa1970 0xa33d8 0xa3830 0xa70c0 0xa7970 0xa79f8 0xa8208 0xa82b8 0xa8458 0xa86b0 0xd5478 0xd5bc8 0xf68c0 0xfc278 0x111498 0x117850 0x117ff8 0x131c80 0x1d7568 0x1d7578 0x1d7628 0x1d7670 0x1d7760 0x1d77c8 0x1d7868 0x1d7ae0 0x1d7c38 0x1d7cc0 0x1d7fd8 0x1d8130 0x1d8198 0x1d82b8 0x1d87d8 0x1d8af0 0x1d8bc0 0x1d8e38 0x1d91d0 0x1d9370 0x1d9478 0x1d9960 0x1d9aa0 0x1d9b70 0x1d9bd8 0x1d9c98 0x1d9df8 0x1d9ec8 0x1da0b8 0x1da3e0 0x1da4a0 0x1da9a0 0x1dab48 0x1dabd0 0x1dad90 0x1dae10 0x1db0e0 0x1dc288 0x1dc410 0x1dc448 0x1dc610 0x1dc728 0x1dc878 0x1dcd40 0x1dd280 0x1dd388 0x1dd460 0x1dd5e0 0x1dd7d8 0x1dd8d8 0x1dd9d0 0x1ddbd8 0x1ddd78 0x1dddf8 0x1de068 0x1de180 0x1de270 0x1de3a0 0x1de918 0x1dead0 0x1debe8 0x1dee60 0x1def00 0x1df078 0x1df158 0x1df410 0x1df5d8 0x1df760 0x1df898 0x1dfaf0 0x1e0460 0x1e0650 0x1e0738 0x1e0818 0x1e08b8 0x1e0958 0x1e0978 0x1e0a18 0x1e0a30 0x1f71c8 0x1f71d8 0x1f7290 0x1f7370 0x1f7410 0x1f7478 0x1f74f0 0x1f7568 0x1f7648 0x1f7700 0x1f7750 0x1f7890 0x1f7930 0x1f7948 0x201440 0x282418 0x2824a0 0x2e11e0 0x380c30 0x380da8 0x3811e8 0x381688 0x381788 0x491908 0x50ab20
@@ -3297,6 +3300,21 @@ void player_positions_initialize_for_new_structure_bsp(unsigned long)
                                 players_global_data_get()->new_zone))
                             teleport = true;
                     }
+#if !defined(_XBOX) || defined(__clang__)
+                    // Recheck the source after streaming. A stale location or a trigger
+                    // boundary alone need not move nearby players in the same active BSP.
+                    if (teleport && game_globals->options.game_mode == 1 &&
+                        game_simulation::game_simulation_get() == _game_simulation_distributed_server) {
+                        unsigned long bsp = (unsigned char)player_location.cluster_reference.bsp_index;
+                        real_point3d source_center;
+                        object_get_center_of_mass(teleport_unit, &source_center);
+                        scenario_location_from_point(&teleport_location, &source_center);
+                        if (campaign_gameplay::nearby_in_loaded_section(g_active_structure_bsp_mask, bsp,
+                                (unsigned char)teleport_location.cluster_reference.bsp_index,
+                                distance_squared3d(&center, &source_center)))
+                            teleport = false;
+                    }
+#endif
                     if (teleport) {
                         scenario *map = global_scenario;
                         bool special = false;

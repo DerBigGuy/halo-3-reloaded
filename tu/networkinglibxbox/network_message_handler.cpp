@@ -298,9 +298,24 @@ void c_network_message_handler::handle_parameters_request(
                 long observer_channel = session->m_observer->observer_channel_find_by_network_channel(session->observer_owner(), network_channel);
                 long peer_index = session->m_session_membership.get_peer_from_observer_channel(observer_channel);
                 if (peer_index != -1 && peer_index != session->m_session_membership.local_peer_index()) {
+#if !defined(_XBOX) || defined(__clang__)
+                    const auto &sync = network_message_handler_session_parameters(session)->m_parameters.synchronous_out_of_sync;
+                    const auto *before = sync.get();
+                    const bool reported = before && before->report_out_of_sync;
+#endif
                     network_message_handler_session_parameters(session)->handle_change_request(
                         (e_parameter_change_request_source)(peer_index == session->m_session_membership.leader_peer_index()),
                         network_message_parameters_request);
+#if !defined(_XBOX) || defined(__clang__)
+                    const auto *after = sync.get();
+                    if (!reported && after && after->report_out_of_sync) {
+                        char text[160];
+                        csnzprintf(text, sizeof(text),
+                            "port: simulation: first out of sync report peer=%ld channel=%ld determinism=%d network_ms=%lu\n",
+                            peer_index, observer_channel, (int)after->out_of_sync, network_time_get());
+                        port_write_error(text);
+                    }
+#endif
                 }
             }
         }

@@ -1,4 +1,7 @@
 #if !defined(_XBOX) || defined(__clang__)
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_gameplay.h"
+#endif
 #include "main/port_diagnostics.h"
 #endif
 // networkinglibxbox/simulation_game_weapons.obj: from the records 0x435e00 0x437a60 0x437a70 0x437ac8 0x437ad8 0x437ae8 0x437af8 0x437b08 0x437b18 0x437b20 0x437b30 0x437b40 0x437b50 0x437b60 0x437b70 0x437b80 0x437b90 0x437b98 0x437ba8 0x437c40 0x437cb8 0x437eb8 0x437f08 0x437fa8 0x4381b0 0x438220 0x438278 0x4382f0 0x438360 0x438508 0x4386a0 0x438738 0x438740 0x4387e0 0x438840 0x438a80 0x438da8 0x438e60 0x439388 0x4393e8 0x439430 0x439490 0x4397a0 0x439800 0x4398c8 0x4399b0 0x439a10 0x439a78 0x439b58 0x439bb8 0x439c30 0x439d38 0x43a0b0 0x43a0b8 0x43a118 0x43a168 0x43a1d8 0x43a428 0x43a480 0x43a4f8 0x43a748 0x5bec98 0x709f88 0x70c880
@@ -64,6 +67,11 @@
 #include "game/multiplayer_runtime_globals.h"
 #include "memory/static_arrays.h"
 #include "math/matrix_math.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/players.h"
+#include "game/player_interaction.h"
+#include "game/player_access.h"
+#endif
 #include "game/game_globals_storage.h"
 #include "game/game_time_types.h"
 #include "items/weapon_fire_types.h"
@@ -983,6 +991,31 @@ bool c_simulation_weapon_pickup_event_definition::apply_game_event(long event_in
         unit_index = simulation_gamestate_entity_get_object_index(gamestate_indices[0]);
     if (gamestate_indices[1] != NONE)
         weapon_index = simulation_gamestate_entity_get_object_index(gamestate_indices[1]);
+#if !defined(_XBOX) || defined(__clang__)
+    // Local rack children have different handles. Resolve the current interaction
+    // on the host, then apply all ordinary weapon, mode and distance checks below.
+    if (unit_index != NONE && tls_game_globals()->options.game_mode == 1 &&
+        tls_game_globals()->options.simulation_type == 5 &&
+        (weapon_index == NONE || object_header_get(weapon_index)->object_type != 2) &&
+        (FLAG(object_header_get(unit_index)->object_type) & 0x1003)) {
+        const unit_datum *unit = (unit_datum *)object_get_and_verify_type(unit_index, 0x1003);
+        if (unit->unit.player_index == NONE || player_get(unit->unit.player_index)->unit_index != unit_index)
+            return false;
+        s_player_action_context context;
+        player_find_action_context(unit->unit.player_index, &context);
+        const s_player_interaction &target = context.interaction;
+        if ((target.type != 1 && target.type != 9) || target.object_index == NONE)
+            return false;
+        const object_datum *child = (object_datum *)object_get_and_verify_type(target.object_index, FLAG(2));
+        if (child->parent_object_index == NONE)
+            return false;
+        const object_datum *rack = (object_datum *)object_get_and_verify_type(child->parent_object_index, ~0ul);
+        if (!campaign_gameplay::rack_matches(weapon_index, child->parent_object_index,
+                                             child->gamestate_index, rack->gamestate_index))
+            return false;
+        weapon_index = target.object_index;
+    }
+#endif
     if (unit_index != NONE && weapon_index != NONE)
     {
         if ((FLAG(object_header_get(unit_index)->object_type) & 0x1003) && (FLAG(object_header_get(weapon_index)->object_type) & FLAG(2)))

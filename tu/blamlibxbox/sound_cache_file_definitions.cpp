@@ -1,5 +1,8 @@
 // blamlibxbox/sound_cache_file_definitions.obj: from the records 0xfa378 0xfa6f0 0x1f6978
 // @flags /TP /O2 /Oc
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_gameplay.h"
+#endif
 #include "tag_files/tag_groups.h"
 #include "cseries/crt_xdk.h"
 #include "game/game_globals.h"
@@ -13,6 +16,9 @@
 #include "cseries/byte_swapping.h"
 #include "scenario/scenario.h"
 #include "cache/cache_file_reset_state.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include "game/game_simulation_predicates.h"
+#endif
 
 
 #include "sound/sound_cache_file_gestalt_globals.h"
@@ -66,6 +72,13 @@ void sound_pitch_range_set_runtime_permutation_flags(
 
 void cache_file_sound_definitions_initialize_for_new_map() {
  g_sound_cache_file_gestalt.use_uncompressed_permutation_counts=cache_files_reset_in_progress();
+#if !defined(_XBOX) || defined(__clang__)
+ // Dialogue permutation retries advance the simulation RNG. Use the normal installed
+ // map counts on both lockstep peers even if one local utility drive failed to mount.
+ const game_globals_storage *game = tls_game_globals();
+ if (game && campaign_gameplay::lockstep_campaign(game->options.game_mode, game->options.simulation_type))
+     g_sound_cache_file_gestalt.use_uncompressed_permutation_counts = false;
+#endif
  if(!main_game_reset_in_progress()) {
   long index=cache_file_get_global_tag_index('ugh!');
   g_sound_cache_file_gestalt.data=TAG_GET('ugh!', s_sound_cache_file_gestalt_definition, index);

@@ -767,7 +767,9 @@ void c_simulation_view::kill_view(e_simulation_view_reason simulation_view_reaso
         const game_globals_storage *game = tls_game_globals();
         if (game && game->options.game_mode == 1 &&
             (m_world->m_world_type == _simulation_world_type_synchronous_authority ||
-                m_world->m_world_type == _simulation_world_type_synchronous_client))
+                m_world->m_world_type == _simulation_world_type_synchronous_client ||
+                m_world->m_world_type == _simulation_world_type_distributed_authority ||
+                m_world->m_world_type == _simulation_world_type_distributed_client))
         {
             char text[256];
             csnzprintf(text, sizeof(text),

@@ -2019,6 +2019,14 @@ extern "C" void simulation_action_pickup_weapon(long unit_index, long weapon_ind
         long references[2];
         references[0] = unit_index;
         references[1] = weapon_index;
+#if !defined(_XBOX) || defined(__clang__)
+        // A rack child has no entity of its own. Reference the rack when replicated.
+        if (tls_game_globals()->options.game_mode == 1 && tls_game_globals()->options.simulation_type == 4) {
+            const object_datum *weapon = (object_datum *)object_get_and_verify_type(weapon_index, 4);
+            if (weapon->gamestate_index == -1 && weapon->parent_object_index != -1)
+                references[1] = weapon->parent_object_index;
+        }
+#endif
         s_simulation_weapon_pickup_event_data event_data;
         event_data.unit_add_weapon_mode = desired_weapon_index;
         memcpy(&event_data.weapon_set,

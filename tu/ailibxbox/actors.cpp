@@ -1,4 +1,7 @@
 // ailibxbox/actors.obj: from the records 0xa8bf0 0xad7f0 0xadb80 0xadd38 0xae510 0xb00a8 0xb16f8 0xb3780 0xb4560 0xb4838 0xb7eb8 0xbbee0 0xbf208 0xcb738 0xcb8a8 0x11ba70 0x11e510 0x1d7550 0x4fd620 0x4fd728 0x4fd748 0x4fdf70 0x4fe198 0x4fe3f8 0x4fe5d8 0x4fe958 0x4febd0 0x4ff018 0x4ff158 0x4ff238 0x5001c8 0x5002b8 0x500580 0x5006f0 0x500860 0x5008b8 0x500ab8 0x500c58 0x500d78 0x501020 0x501138 0x5015f0 0x5016d0 0x501738 0x5018a0 0x501c08 0x501e30 0x502128 0x5025c8 0x502650 0x502798 0x502d80 0x502e70 0x502f20 0x503010 0x503060 0x503138 0x503288 0x5035b8 0x503700 0x503800 0x503918 0x503a60 0x503b98 0x503d08 0x504330 0x5044d8 0x504c30 0x504cd0 0x504ee8 0x505078 0x505120 0x505198 0x5051f0 0x505260 0x5052d0 0x5054d0 0x505670 0x505778 0x505818 0x505838 0x5058d8 0x5059b8 0x54eb88 0x5695a8
+#if !defined(_XBOX) || defined(__clang__)
+#include "networking/campaign_gameplay.h"
+#endif
 #include "ai/firing_position_ref_inline.h"
 #include "game/game_time_inline.h"
 #include "game/game_time_inlines.h"
@@ -2437,6 +2440,24 @@ void actor_unit_control(long actor_index)
     actor->actively_controlled = 0;
   }
   int sim_index = unit->unit.simulation_actor_datum_index;
+#if !defined(_XBOX) || defined(__clang__)
+  // An actor spawned while all 16 control slots were occupied still runs on the host.
+  // Claim a freed slot on its next control update without recreating its network object.
+  if (sim_index == -1 && unit->unit.player_index == -1 && unit->unit.actor_index == actor_index &&
+      game_globals->options.game_mode == 1 && game_globals->options.simulation_type == 5 &&
+      !simulation_globals_get()->aborted) {
+    c_simulation_world *world = simulation_globals_get()->world;
+    if (world && world->m_world_type == _simulation_world_type_distributed_authority) {
+      long slot = campaign_gameplay::free_actor_slot(world->m_actors);
+      if (slot != -1) {
+        sim_index = world->create_actor(slot, actor->unit_index);
+        unit->unit.simulation_actor_datum_index = sim_index;
+        unit_set_actively_controlled(actor->unit_index, true);
+        simulation_action_object_update(actor->unit_index, 0x4000);
+      }
+    }
+  }
+#endif
   if (sim_index != -1) {
     if (simulation_globals_get()->aborted != 0)
       return;

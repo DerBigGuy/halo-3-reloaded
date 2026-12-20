@@ -952,7 +952,9 @@ void simulation_abort_immediate(e_simulation_abort_reason reason)
         PD_EVENT(PD_FAILURE, 1, reason, world->m_world_type, world->m_world_state);
         if (game && game->options.game_mode == 1 &&
             (world->m_world_type == _simulation_world_type_synchronous_authority ||
-                world->m_world_type == _simulation_world_type_synchronous_client)) {
+                world->m_world_type == _simulation_world_type_synchronous_client ||
+                world->m_world_type == _simulation_world_type_distributed_authority ||
+                world->m_world_type == _simulation_world_type_distributed_client)) {
             char text[256];
             csnzprintf(text, sizeof(text),
                 "port: campaign: simulation abort reason=%d world=%ld state=%d map=%d update=%ld network_ms=%lu\n",
@@ -1660,6 +1662,15 @@ extern "C" void simulation_build_game_update(bool in_progress, struct simulation
             }
         }
 #if !defined(_XBOX) || defined(__clang__)
+        if (determinism_failure && tls_game_globals()->options.game_mode == 1) {
+            char text[256];
+            csnzprintf(text, sizeof(text),
+                "port: campaign: verification failed world=%ld received_update=%ld local_update=%ld received_time=%ld local_time=%ld received_seed=%08lx local_seed=%08lx\n",
+                world_type, (long)update->update_number, simulation_build_update_get_world()->next_update_number,
+                (long)update->verify_game_time, (long)((const game_time_globals_definition *)game_time_globals)->time,
+                (unsigned long)update->verify_random, *(const unsigned long *)tls_random_seed());
+            port_write_error(text);
+        }
         if (port_diag_enabled() && (determinism_failure || update->update_number % 60 == 0)) {
             const unsigned long verify[] = { (unsigned long)update->update_number,
                 (unsigned long)update->verify_game_time, (unsigned long)update->verify_random };

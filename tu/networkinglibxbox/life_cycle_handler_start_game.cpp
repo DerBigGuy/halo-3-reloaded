@@ -284,7 +284,9 @@ static void life_cycle_handler_start_game_choose_campaign_netcode(c_network_sess
             ->set((const e_campaign_difficulty_level *)&protocol);
     char text[192];
     const e_network_game_simulation_protocol *after = parameters->simulation_protocol.get();
-    csnzprintf(text, sizeof(text), "campaign netcode selection: requested=%s protocol=%d->%d missing-peer-mask=0x%lx reason=%s",
+    const auto *membership = life_cycle_handler_start_game_membership(session);
+    csnzprintf(text, sizeof(text), "campaign netcode selection: host=%ld leader=%ld requested=%s protocol=%d->%d missing-peer-mask=0x%lx reason=%s",
+        membership->local_peer_index(), membership->leader_peer_index(),
         requested ? "predicted" : "original", (int)before, after ? (int)*after : -1, missing,
         !applied || !after || *after != protocol ? "protocol change failed" :
         missing ? "remote support unconfirmed" : requested ? "supported" : "host setting");

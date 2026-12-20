@@ -2,6 +2,7 @@
 // first failed line.
 // clang++ -std=c++17 -fms-extensions -Wall -Wextra -Werror -Iinclude port/tools/tests/campaign_netcode.cpp
 #include "networking/campaign_netcode_setting.h"
+#include "networking/campaign_gameplay.h"
 #include "networking/simulation_campaign_protocol.h"
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
@@ -195,9 +196,33 @@ static int catching_up()
     return 0;
 }
 
+static int gameplay()
+{
+    using namespace campaign_gameplay;
+    CHECK(lockstep_campaign(1, 2) && lockstep_campaign(1, 3));
+    CHECK(!lockstep_campaign(1, 1) && !lockstep_campaign(1, 5) && !lockstep_campaign(2, 3));
+    CHECK(nearby_in_loaded_section(4, 2, 2, 16.0f));
+    CHECK(!nearby_in_loaded_section(4, 2, 2, 16.1f));
+    CHECK(!nearby_in_loaded_section(4, 2, 3, 1.0f));
+    CHECK(!nearby_in_loaded_section(0, 2, 2, 1.0f));
+    CHECK(!nearby_in_loaded_section(~0ul, 255, 255, 1.0f));
+    CHECK(rack_matches(42, 42, -1, 7) && rack_matches(-1, 42, -1, -1));
+    CHECK(!rack_matches(41, 42, -1, 7) && !rack_matches(-1, 42, -1, 7));
+    CHECK(!rack_matches(-1, -1, -1, -1) && !rack_matches(42, 42, 1, 7));
+    struct Actor { bool used; bool exists() const { return used; } } actors[16] = {};
+    for (long i = 0; i < 16; ++i) {
+        CHECK(free_actor_slot(actors) == i);
+        actors[i].used = true;
+    }
+    CHECK(free_actor_slot(actors) == -1);
+    actors[11].used = false;
+    CHECK(free_actor_slot(actors) == 11);
+    return 0;
+}
+
 int main()
 {
-    int (*const tests[])() = { selection, log_travels, refuses_bad_input, goes_back_to_a_checkpoint, catching_up };
+    int (*const tests[])() = { gameplay, selection, log_travels, refuses_bad_input, goes_back_to_a_checkpoint, catching_up };
     for (auto test : tests)
         if (const int line = test())
             return line & 255 ? line : 255;

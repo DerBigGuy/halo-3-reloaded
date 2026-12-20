@@ -595,6 +595,18 @@ long c_simulation_world::create_actor(long actor_index, long unit_index)
             }
         }
     }
+#if !defined(_XBOX) || defined(__clang__)
+    if (new_actor_index == -1 && m_world_type == _simulation_world_type_distributed_authority) {
+        const game_globals_storage *game = tls_game_globals();
+        if (game && game->options.game_mode == 1) {
+            char text[160];
+            csnzprintf(text, sizeof(text),
+                "port: campaign: all 16 actor control slots occupied map=%d update=%ld unit=%ld\n",
+                (int)game->options.map_id, next_update_number, unit_index);
+            port_write_error(text);
+        }
+    }
+#endif
     if (new_actor_index != -1)
         m_actors[new_actor_index].initialize(this, new_actor_index, unit_index);
     return new_actor_index;
@@ -696,6 +708,13 @@ void c_simulation_world::distributed_authority_dispatch_actor_control(unsigned l
         if (actor->exists() && (actor_mask & (1 << actor_index))) {
             s_player_motion motion;
             simulation_game_build_motion_data_from_control(control, actor->m_unit_index, &motion);
+#if !defined(_XBOX) || defined(__clang__)
+            // The receiver already decodes vertical thrust from the two motion flags.
+            if (tls_game_globals()->options.game_mode == 1) {
+                if (control->throttle.k > 0.5f) motion.flags |= 1u << 4;
+                if (control->throttle.k < -0.5f) motion.flags |= 1u << 5;
+            }
+#endif
             long control_index = actor->m_simulation_actor_index + 16;
             s_simulation_world_view_iterator iterator;
             c_simulation_view *view;
