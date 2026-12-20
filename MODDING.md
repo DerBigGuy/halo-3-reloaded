@@ -86,10 +86,16 @@ mods/
     harbor.map
     info/
       harbor.mapinfo
+    images/
+      harbor.png
 ```
 
 - Use big-endian Xbox 360 BLF metadata with a version 1 start chunk, a version 3 level chunk and a complete version 1 end chunk. A local file may have an unsigned footer or a stale signature. Keep the footer's data length correct. Downloaded packages still use their own verification.
-- Set the scenario filename field to `harbor`, without a path or extension. The scenario and image stems allow up to 95 ASCII letters, digits, spaces, underscores and hyphens. Omit the image stem if unused. This loader does not install preview images.
+- Set the scenario filename field to `harbor`, without a path or extension. The scenario and image stems allow up to 95 ASCII letters, digits, spaces, underscores and hyphens. Omit the image stem if unused.
+- To supply a custom preview image (or override a disc map's preview image), put `<image stem>.png`, `.jpg`, `.jpeg` or `.blf` in `mods/maps/images/`. Plain `.png`, `.jpg` and `.jpeg` images are checked before `.blf` and require **Modded Maps** to be enabled. Optional suffixed files (`_sm`, `_variant`, `_film`, `_clip`) are also supported and fall back to the base `.png`/`.jpg`/`.jpeg` image when omitted.
+  - Images are stretched to fit the UI banner if their shape does not match (original retail banners are `463x152`).
+  - Raw PNG/JPEG images are capped at `1920x1080` and `16 MiB` (checked before decoding). Signed `.blf` files keep the original retail 48 KB limit and signature checks, and terminal images (`term_1` to `term_8`) are not overridden.
+  - Check `halo3.log` for `modded maps: map image` messages if a PNG or JPEG fails to load.
 - Use a unique map ID matching the scenario and set one level type, multiplayer or campaign. Avoid IDs used by disc levels, DLC and other mods. Duplicate IDs already in the catalog are skipped. A replacement uses the original metadata and needs no new entry.
 - For a new campaign, put a `.campaign` BLF with a version 1 campaign chunk in the same info folder. Use a distinct campaign ID, list the correct level IDs, and supply the campaign insertion records in each level's metadata. The original limits of 4 campaigns, 64 campaign maps and 50 multiplayer maps still apply, including installed content.
 
@@ -119,6 +125,6 @@ Run `python port/tools/tests/forge_maps.py` with Clang available. You can pass a
 
 On a machine suitable for gameplay testing, open a Forge variant on its base map, move an object, use **Save As**, restart and load the saved copy in both Forge and Custom Games. Verify that the change persisted and that the original remains available.
 
-The synthetic tests in [modded_maps.cpp](port/tools/tests/modded_maps.cpp) and [modded_storage.c](port/tools/tests/modded_storage.c) exercise layout bounds, BLF framing, filename validation, offline selection and retail fallback. Use the game target's C++ flags for the former and a host C compiler for the latter. Both return zero on success or the failing line number.
+The synthetic tests in [modded_maps.cpp](port/tools/tests/modded_maps.cpp), [modded_storage.c](port/tools/tests/modded_storage.c) and [custom_map_image.c](port/tools/tests/custom_map_image.c) exercise layout bounds, BLF framing, filename validation, offline selection, map image candidate resolution/validation and retail fallback. Use the game target's C++ flags for the first and a host C compiler for the C tests. Each returns zero on success or the failing line number.
 
 On a suitable test machine, compare a stock level, an unchanged editor resave, a single tag change, an expanded tag section, an imported resource, a new multiplayer ID and a campaign entry. Change maps repeatedly and restart with mods disabled to check retail isolation. Verify saves and films with the exact edited map and confirm both network modes remain unavailable while mods are active.

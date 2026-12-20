@@ -33,6 +33,10 @@
 #include "networking/logic/network_storage_cache_services.h"
 #include "interface/gui_custom_bitmap_storage_decode.h"
 #include "cseries/byte_swapping.h"
+#if !defined(_XBOX) || defined(__clang__)
+#include <stdlib.h>
+#include "interface/custom_map_image_port.h"
+#endif
 
 // @flags /TP /O2 /Oc
 // @address 0x41c4a8 ??$sprintf_s@$0BAE@@@YAHAAY0BAE@DPBDZZ
@@ -650,6 +654,33 @@ extern "C" int network_storage_cache_handle_bitmap_load_task(s_network_storage_b
 
 // @address 0x3c3e70 ?network_blf_find_chunk_in_file@@YAPAXPBDKJFW4e_blf_file_authentication_type@@PAK@Z
 
+#if !defined(_XBOX) || defined(__clang__)
+static const unsigned long k_custom_bitmap_max_file_size = 16u * 1024u * 1024u;
+static const unsigned long k_custom_bitmap_heap_capacity = 0xffffffffu;
+
+static bool network_storage_cache_open_map_image_file(s_file_reference *file, bool *out_is_raw)
+{
+    char candidate[sizeof(file->path)];
+    int suppress_errors = 0;
+    int is_raw = 0;
+    *out_is_raw = false;
+    for (int attempt = 0;
+         port_custom_map_image_candidate_path(
+             file->path, attempt, candidate, sizeof(candidate), &suppress_errors, &is_raw);
+         attempt++) {
+        s_file_reference trial;
+        file_reference_create_from_path(&trial, candidate, false);
+        trial.location = file->location;
+        unsigned long error = 0;
+        if (file_open(&trial, suppress_errors ? 17ul : 1ul, &error)) {
+            *file = trial;
+            *out_is_raw = is_raw != 0;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 // @address 0x4a9c40 network_storage_cache_load_bitmap_file
 extern "C" e_async_completion network_storage_cache_load_bitmap_file(s_cache_load_operation *operation)
@@ -663,6 +694,53 @@ extern "C" e_async_completion network_storage_cache_load_bitmap_file(s_cache_loa
         if (!abort) {
             char path[256];
             operation->mounted = content_catalogue_make_ready_for_path(file_reference_get_name(operation->file, 13, path, 256), true);
+#if !defined(_XBOX) || defined(__clang__)
+            if (port_config_modded_maps()) {
+                bool is_raw_file = false;
+                if (network_storage_cache_open_map_image_file(operation->file, &is_raw_file)) {
+                    if (file_get_size(operation->file, &operation->file_size)) {
+                        if (!is_raw_file) {
+                            // Keep original retail size rules for .blf files (e.g. 48 KB buffer limit).
+                            if (operation->file_size < operation->capacity) {
+                                progress = true;
+                                operation->state = 1;
+                            }
+                        } else if (operation->file_size == 0 || operation->file_size > k_custom_bitmap_max_file_size) {
+                            port_custom_map_image_log_failure(
+                                operation->file->path,
+                                operation->file_size == 0 ? "is empty" : "exceeds 16 MiB file size limit",
+                                operation->file_size, 0);
+                        } else if (operation->file_size < operation->capacity) {
+                            progress = true;
+                            operation->state = 1;
+                        } else {
+                            char *heap_buffer = static_cast<char *>(malloc(operation->file_size));
+                            if (heap_buffer != 0) {
+                                operation->buffer = heap_buffer;
+                                operation->capacity = k_custom_bitmap_heap_capacity;
+                                progress = true;
+                                operation->state = 1;
+                            } else {
+                                port_custom_map_image_log_failure(
+                                    operation->file->path, "failed to allocate read buffer", operation->file_size, 0);
+                            }
+                        }
+                    }
+                    if (!progress)
+                        file_close(operation->file);
+                }
+            } else {
+                unsigned long error;
+                if (file_open(operation->file, 1, &error)) {
+                    if (file_get_size(operation->file, &operation->file_size) && operation->file_size < operation->capacity) {
+                        progress = true;
+                        operation->state = 1;
+                    }
+                    if (!progress)
+                        file_close(operation->file);
+                }
+            }
+#else
             unsigned long error;
             if (file_open(operation->file, 1, &error)) {
                 if (file_get_size(operation->file, &operation->file_size) && operation->file_size < operation->capacity) {
@@ -672,6 +750,7 @@ extern "C" e_async_completion network_storage_cache_load_bitmap_file(s_cache_loa
                 if (!progress)
                     file_close(operation->file);
             }
+#endif
         }
     } else if (operation->state == 1) {
         if (!abort && file_read(operation->file, operation->file_size, true, operation->buffer)) {
@@ -683,29 +762,61 @@ extern "C" e_async_completion network_storage_cache_load_bitmap_file(s_cache_loa
             file_close(operation->file);
     } else if (operation->state == 2) {
         if (!abort) {
+#if !defined(_XBOX) || defined(__clang__)
+            bool decoded = false;
+            if (port_config_modded_maps() && port_custom_map_image_has_raw_extension(operation->file->path)) {
+                unsigned int width = 0, height = 0;
+                int check = port_custom_map_image_check_raw_image(
+                    operation->buffer, operation->file_size, &width, &height);
+                if (check > 0) {
+                    decoded = network_storage_cache_load_bitmap_slot(
+                        &g_gui_custom_bitmap_storage_data, operation->destination,
+                        operation->buffer, operation->file_size, operation->context);
+                    if (!decoded) {
+                        port_custom_map_image_log_failure(
+                            operation->file->path, "failed to decode PNG/JPEG", width, height);
+                    }
+                } else if (check < 0) {
+                    port_custom_map_image_log_failure(
+                        operation->file->path, "exceeds maximum dimensions", width, height);
+                } else {
+                    port_custom_map_image_log_failure(
+                        operation->file->path, "has an invalid or unsupported PNG/JPEG header", 0, 0);
+                }
+            } else {
+                unsigned long chunk_size = 0;
+                s_cache_load_chunk *chunk = static_cast<s_cache_load_chunk *>(network_blf_find_chunk_in_file(
+                    operation->buffer, operation->file_size, 0x6d617069, 1, _blf_file_authentication_signature, &chunk_size));
+                // the chunk payload's version and size are big-endian file data, which the Xbox loads natively;
+                // a little-endian host must swap them (0x59c2 would read as 0xc2590000 and reject the image)
+                const long chunk_version = chunk ? (long)byte_swap_long((unsigned long)chunk->version) : 0;
+                const long chunk_data_size = chunk ? (long)byte_swap_long((unsigned long)chunk->size) : 0;
+                if (chunk && (long)chunk_size > 8 && chunk_data_size == (long)chunk_size - 8 &&
+                    chunk_version >= 0 && chunk_version < 2) {
+                    decoded = network_storage_cache_load_bitmap_slot(
+                        &g_gui_custom_bitmap_storage_data, operation->destination,
+                        chunk->data, chunk_data_size, operation->context);
+                }
+            }
+            if (decoded) {
+                progress = true;
+                complete = true;
+                operation->state = 3;
+            }
+#else
             unsigned long chunk_size = 0;
             s_cache_load_chunk *chunk = static_cast<s_cache_load_chunk *>(network_blf_find_chunk_in_file(
                 operation->buffer, operation->file_size, 0x6d617069, 1, _blf_file_authentication_signature, &chunk_size));
-#if !defined(_XBOX) || defined(__clang__)
-            // the chunk payload's version and size are big-endian file data, which the Xbox loads natively;
-            // a little-endian host must swap them (0x59c2 would read as 0xc2590000 and reject the image)
-            const long chunk_version = chunk ? (long)byte_swap_long((unsigned long)chunk->version) : 0;
-            const long chunk_data_size = chunk ? (long)byte_swap_long((unsigned long)chunk->size) : 0;
-            if (chunk && (long)chunk_size > 8 && chunk_data_size == (long)chunk_size - 8 &&
-                chunk_version >= 0 && chunk_version < 2 &&
-                network_storage_cache_load_bitmap_slot(&g_gui_custom_bitmap_storage_data, operation->destination,
-                    chunk->data, chunk_data_size, operation->context))
-#else
             if (chunk && (long)chunk_size > 8 && chunk->size == (long)chunk_size - 8 &&
                 chunk->version >= 0 && chunk->version < 2 &&
                 network_storage_cache_load_bitmap_slot(&g_gui_custom_bitmap_storage_data, operation->destination,
                     chunk->data, chunk->size, operation->context))
-#endif
             {
                 progress = true;
                 complete = true;
                 operation->state = 3;
             }
+#endif
         }
     }
     long *completed = operation->completed;
@@ -716,6 +827,13 @@ extern "C" e_async_completion network_storage_cache_load_bitmap_file(s_cache_loa
         result = _async_completion_pending;
     else {
         result = _async_completion_done;
+#if !defined(_XBOX) || defined(__clang__)
+        if (operation->capacity == k_custom_bitmap_heap_capacity && operation->buffer != 0) {
+            free(operation->buffer);
+            operation->buffer = 0;
+            operation->capacity = 0;
+        }
+#endif
         if (operation->mounted)
             content_catalogue_update_active_map_items(true);
     }

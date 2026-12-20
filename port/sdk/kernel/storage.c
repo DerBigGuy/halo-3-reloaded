@@ -307,18 +307,18 @@ static port_drive_kind port_parse_drive(const char *xbox_path, const char **rest
     return PORT_DRIVE_MOUNTED;
 }
 
-// A mod can shadow a single map on the read-only disc. Other files, including
-// retail metadata, go through their normal mounts and authentication.
-static int port_mod_file(const char *name, char path[PORT_STORAGE_PATH])
+// A mod can shadow a single map or map preview image on the read-only disc.
+// Other files, including retail metadata and terminal images, go through their normal mounts and authentication.
+static int port_mod_file_in(const char *subdir, const char *name, char path[PORT_STORAGE_PATH])
 {
     for (const char *p = name; *p; ++p)
         if (*p == '/' || *p == '\\' || *p == ':' || *p == '*' || *p == '?')
             return 0;
-    char root[PORT_STORAGE_PATH], maps[PORT_STORAGE_PATH];
-    if (!port_resolve_data_root(root) || !port_join_subpath(maps, root, "mods/maps") ||
-        !port_join_subpath(path, maps, name))
+    char root[PORT_STORAGE_PATH], dir[PORT_STORAGE_PATH];
+    if (!port_resolve_data_root(root) || !port_join_subpath(dir, root, subdir) ||
+        !port_join_subpath(path, dir, name))
         return 0;
-    port_host_match_case(path, port_str_len(maps));
+    port_host_match_case(path, port_str_len(dir));
     void *file;
     unsigned long long length;
     if (port_host_open_read(path, &file, &length) != 0)
@@ -327,12 +327,51 @@ static int port_mod_file(const char *name, char path[PORT_STORAGE_PATH])
     return 1;
 }
 
-static int port_mod_overlay(const char *relative, char candidate[PORT_STORAGE_PATH])
+static int port_mod_file(const char *name, char path[PORT_STORAGE_PATH])
+{
+    return port_mod_file_in("mods/maps", name, path);
+}
+
+static int port_mod_is_terminal_image(const char *name, port_size stem_len)
+{
+    return stem_len == 6 && port_drive_equals(name, 5, "term_") && name[5] >= '1' && name[5] <= '8';
+}
+
+static int port_mod_map_overlay(const char *relative, char candidate[PORT_STORAGE_PATH])
 {
     port_size n = port_str_len(relative);
     return n > 9 && port_drive_equals(relative, 4, "maps") &&
         (relative[4] == '/' || relative[4] == '\\') &&
         port_drive_equals(relative + n - 4, 4, ".map") && port_mod_file(relative + 5, candidate);
+}
+
+static int port_mod_image_overlay(const char *relative, char candidate[PORT_STORAGE_PATH])
+{
+    port_size n = port_str_len(relative);
+    if (n <= 12 || !port_drive_equals(relative, 4, "maps") ||
+        (relative[4] != '/' && relative[4] != '\\') ||
+        !port_drive_equals(relative + 5, 6, "images") ||
+        (relative[11] != '/' && relative[11] != '\\'))
+        return 0;
+    const char *name = relative + 12;
+    port_size name_len = n - 12;
+    port_size ext_len = 0;
+    if (name_len > 4 && (port_drive_equals(name + name_len - 4, 4, ".png") ||
+                         port_drive_equals(name + name_len - 4, 4, ".jpg") ||
+                         port_drive_equals(name + name_len - 4, 4, ".blf")))
+        ext_len = 4;
+    else if (name_len > 5 && port_drive_equals(name + name_len - 5, 5, ".jpeg"))
+        ext_len = 5;
+    else
+        return 0;
+    if (port_mod_is_terminal_image(name, name_len - ext_len))
+        return 0;
+    return port_mod_file_in("mods/maps/images", name, candidate);
+}
+
+static int port_mod_overlay(const char *relative, char candidate[PORT_STORAGE_PATH])
+{
+    return port_mod_map_overlay(relative, candidate) || port_mod_image_overlay(relative, candidate);
 }
 
 int PORT_MS_ABI port_mod_map_is_overlay(const char *xbox_path)
@@ -342,7 +381,7 @@ int PORT_MS_ABI port_mod_map_is_overlay(const char *xbox_path)
     char candidate[PORT_STORAGE_PATH];
     return port_config_modded_maps() &&
         port_parse_drive(xbox_path, &rest, &drive_name, &drive_length) == PORT_DRIVE_DISC &&
-        port_mod_overlay(rest, candidate);
+        port_mod_map_overlay(rest, candidate);
 }
 
 int PORT_MS_ABI port_mod_map_exists(const char *stem)
@@ -520,8 +559,11 @@ int port_storage_path(const char *xbox_path, int access, char host_path[PORT_STO
             ++relative;
         char candidate[PORT_STORAGE_PATH];
         if (port_mod_overlay(relative, candidate)) {
+            port_size rel_len = port_str_len(relative);
+            int is_map = rel_len > 4 && port_drive_equals(relative + rel_len - 4, 4, ".map");
             __builtin_memcpy(host_path, candidate, port_str_len(candidate) + 1);
-            port_log_map_path(host_path, 1);
+            if (is_map)
+                port_log_map_path(host_path, 1);
             return 1;
         }
     }

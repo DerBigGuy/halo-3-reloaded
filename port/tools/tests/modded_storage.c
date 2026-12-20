@@ -60,7 +60,12 @@ unsigned long port_host_open_read(const char *path, void **f, unsigned long long
 {
     *f = 0;
     *size = 0x5000;
-    return !same_path(path, "data/mods/maps/example.map");
+    return !same_path(path, "data/mods/maps/example.map") &&
+        !same_path(path, "data/mods/maps/images/harbor.png") &&
+        !same_path(path, "data/mods/maps/images/harbor.jpeg") &&
+        !same_path(path, "data/mods/maps/images/harbor.blf") &&
+        !same_path(path, "data/mods/maps/images/term_1.png") &&
+        !same_path(path, "data/mods/maps/images/term_1.blf");
 }
 unsigned long port_host_close(void *f, int flush) { (void)f; (void)flush; return 0; }
 unsigned long port_host_list_directory(const char *p, int (*visit)(void *, const char *, int), void *ctx)
@@ -109,6 +114,25 @@ int main(void)
     CHECK(port_storage_path("d:\\maps\\info\\example.mapinfo", PORT_STORAGE_READ, path, &error) &&
         same_path(path, "disc/maps/info/example.mapinfo"));
     CHECK(reports == 3 && !replacement && same_path(reported, "disc/maps/stock.map"));
+    // Modded map images overlay from mods/maps/images when Modded Maps is on; terminal images stay on disc.
+    CHECK(port_storage_path("d:\\maps\\images\\harbor.png", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "data/mods/maps/images/harbor.png"));
+    CHECK(port_storage_path("d:\\maps\\images\\harbor.jpeg", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "data/mods/maps/images/harbor.jpeg"));
+    CHECK(port_storage_path("d:\\maps\\images\\harbor.blf", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "data/mods/maps/images/harbor.blf"));
+    CHECK(port_storage_path("d:\\maps\\images\\stock.blf", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "disc/maps/images/stock.blf"));
+    CHECK(port_storage_path("d:\\maps\\images\\term_1.png", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "disc/maps/images/term_1.png"));
+    CHECK(port_storage_path("d:\\maps\\images\\term_1.blf", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "disc/maps/images/term_1.blf"));
+    CHECK(!port_mod_map_is_overlay("d:\\maps\\images\\harbor.png"));
+    CHECK(reports == 3);
+    offline = 0;
+    CHECK(port_storage_path("d:\\maps\\images\\harbor.png", PORT_STORAGE_READ, path, &error) &&
+        same_path(path, "disc/maps/images/harbor.png"));
+    offline = 1;
     CHECK(!port_storage_mount("dlc", "content/pack", 1));
     CHECK(port_storage_path("dlc:\\maps\\example.map", PORT_STORAGE_READ, path, &error));
     CHECK(reports == 4 && !replacement && same_path(reported, "content/pack/maps/example.map"));
