@@ -475,9 +475,9 @@ def cmd_check(files, release=False):
             runs = [("", f'{base} -c "{src}" -o "{obj.replace(chr(92), "/")}"')]
             if release:
                 mac = re.sub(r"\s-DPORT_GAME_DIAGNOSTICS=1", "", base)
-                runs.append((" [Mac flags]", f'{mac} -c "{src}" -fsyntax-only'))
+                runs.append((" [Mac flags]", f'{mac} "{src}" -fsyntax-only'))
                 if "/d3d/" in rel or rel.startswith("port/data/"):
-                    runs.append((" [no C library headers]", f'{base} -c "{src}" -fsyntax-only -nostdlibinc'))
+                    runs.append((" [no C library headers]", f'{base} "{src}" -fsyntax-only -nostdlibinc'))
             for label, cmd in runs:
                 p = subprocess.run(translate(cmd, here), cwd=folder, capture_output=True, text=True, errors="replace")
                 errors = [l for l in (p.stdout + p.stderr).splitlines() if "error" in l]
