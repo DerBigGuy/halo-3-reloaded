@@ -1,6 +1,6 @@
-# Bot reasoning experiment
+# Bot reasoning
 
-Set HALO3_BOT_BRAIN in the game process environment before launch. The setting is read once. This is a development experiment. No setting, 0 or invalid input keeps the existing policy. 1 evaluates shadow bids. 2 activates the new on-foot policy. Scripted journey tests and vehicle control retain their existing decisions.
+The new on-foot policy (2) is on by default. To compare, set HALO3_BOT_BRAIN in the game process environment before launch; it is read once. 0 keeps the earlier policy. 1 keeps it too and evaluates shadow bids. Anything else is 2. Scripted journey tests and vehicle control retain their existing decisions.
 
 ## What changes
 
