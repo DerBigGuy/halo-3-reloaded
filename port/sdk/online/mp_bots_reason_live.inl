@@ -1,11 +1,11 @@
-// Development comparison, fixed for the lifetime of the process.
-// 0 legacy, 1 shadow (no extra task chooser or RNG calls), 2 active.
+// 2 active (the default). HALO3_BOT_BRAIN picks another for comparisons, fixed for the
+// lifetime of the process: 0 legacy, 1 shadow (no extra task chooser or RNG calls).
 static int reason_mode()
 {
     static int mode=-1;
     if (mode<0) {
         const char *v=getenv("HALO3_BOT_BRAIN");
-        mode=v && (v[0]=='1'||v[0]=='2') && !v[1] ? v[0]-'0' : 0;
+        mode=v && (v[0]=='0'||v[0]=='1') && !v[1] ? v[0]-'0' : 2;
     }
     return mode;
 }
