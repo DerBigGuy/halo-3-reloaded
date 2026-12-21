@@ -3,12 +3,14 @@
 Short technical ruleset for coding agents and developers working in this repository.
 
 ## Branches and tracks
-- `master` holds stable releases. `beta` holds what the next beta release contains. Every piece of work lives on its own **track**, managed by `python port/tools/track.py`.
-- Start any change with `python port/tools/track.py start <short-name>`. It prints the track's folder: edit, test and commit only there, and commit as you go. One track per fix or feature, so the user can ship each one on its own.
-- Never edit or commit in the main checkout. It holds the `dev` branch: beta plus every track, including uncommitted edits, combined automatically. The user's dev build is made from it. Any edits already in it can be moved onto a track with `track.py adopt <name>`.
-- `track.py check <file>...` (run from your track's folder) compiles files with the dev build's flags. `track.py dev` combines everything and builds the dev game, one build at a time. `track.py list` shows each track's state, including clashes with other tracks.
-- A track reaches `beta` only when the user picks it: `track.py ship <name>... --push`. Shipped tracks are removed automatically. Never create other branches or worktrees by hand.
-- Committing publishes nothing; a beta release is a separate, deliberate step. After a stable release, merge `master` back into `beta`.
+- `master` holds stable releases. `beta` holds what the next beta release contains. Every piece of work lives on its own **track**, managed by `python port/tools/track.py` (run it without arguments for help).
+- Start any change with `track.py start <short-name>`. It prints the track's folder: edit, test and commit only there. Use one track per fix or feature, and keep each one shippable on its own.
+- Commit as you go: a commit means "ready to try". The user's dev build contains only committed work, and in these folders commits are the only backup of your edits.
+- Never edit or commit in the main checkout. It holds the `dev` branch: beta plus every track, combined automatically, and the user's dev build is made from it. `track.py adopt <name>` moves stray edits there onto a track.
+- `track.py check` compiles what your track changed with the dev build's flags. `track.py dev` combines everything and builds the dev game. Only one build or check runs at a time.
+- A track reaches `beta` only when the user picks it. Before shipping, build that exact mix with `track.py dev --only=<a>,<b>`, run `track.py check --release` on each picked track, then `track.py ship <a> <b> --push`. Shipped tracks are removed automatically. Never create other branches or worktrees by hand.
+- Shipping publishes nothing; a beta release is a separate, deliberate step. Run `track.py hold` while a release is being made and `track.py release` after it.
+- After a stable release, merge `master` into `beta` on a track of its own and ship that.
 - Exception: while a release is being made, its GitHub build and test branches (`package/...`, `verify/...`, `check/...`) may exist. Delete them as soon as the release is published.
 
 ## Coordination

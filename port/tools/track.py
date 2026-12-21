@@ -4,19 +4,29 @@
   master          stable releases
   beta            what the next beta release contains; tracks reach it only through `ship`
   track/<name>    one piece of work, in its own folder (see `start`)
-  dev             beta + every track (including uncommitted edits), checked out in the main
-                  folder and rebuilt by `combine`; local only, never pushed
+  dev             beta + every track's commits, checked out in the main folder and rebuilt
+                  by `combine`; local only, never pushed
 
 Commands
   start <name>            create a track from beta (or reuse it) and print its folder
-  list                    show every track: commits, uncommitted files, clashes, shipped
-  combine                 rebuild dev from beta + all tracks and update the main folder
-  dev                     combine, then build the dev game (play-dev.ps1 --build-only)
-  check <file>...         compile files of the current track with the dev build's flags
-  ship <name>... [--push] [--dry-run]
-                          merge the named tracks' commits into beta; remove them when done
+  list                    show every track: commits, uncommitted files, clashes, in beta
+  check [file]... [--release]
+                          compile files of the current track with the dev build's flags
+                          (no files: everything the track changed; a header or .inl: the
+                          source that includes it). --release also checks them as the
+                          release machines build them (Mac flags, no C library headers)
+  dev [--only=a,b] [--require=a,b]
+                          combine, then build the dev game. --only: beta plus just those
+                          tracks (--only alone: plain beta), to try the exact mix that
+                          will ship. --require: fail if one of them was left out
+  ship <name>... [--push] [--dry-run] [--unbuilt]
+                          merge the named tracks into beta and remove them. Refuses if
+                          this exact mix has not been built (`dev --only`), or while a
+                          release is held
+  hold [reason] | release  stop / allow shipping, e.g. while a beta is being released
   finish <name> [--force] remove a track that is already in beta (--force: archive it anyway)
   adopt <name>            move uncommitted edits in the main folder onto a new track
+  combine                 rebuild dev from beta + all tracks (the Dev shortcut does this)
 
 The folder for tracks is `git config halo3.tracksdir` (default: <main folder>-tracks).
 """
@@ -89,7 +99,8 @@ def is_ancestor(a, b):
 
 def dirty_files(path, untracked=True):
     args = ["status", "--porcelain"] + ([] if untracked else ["--untracked-files=no"])
-    return [l[3:] for l in out(*args, cwd=path).splitlines() if l.strip()]
+    lines = git(*args, cwd=path).stdout.splitlines()
+    return [l[3:].split(" -> ")[-1].strip('"') for l in lines if l.strip()]
 
 
 def snapshot(path):
@@ -125,31 +136,90 @@ def merge(base_commit, other, message):
     return out("commit-tree", lines[0], "-p", base_commit, "-p", other, "-m", message), []
 
 
+def pid_alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+    k.CloseHandle(ctypes.c_void_p(h))
+    return code.value == 259  # STILL_ACTIVE
+
+
+LOCK_FILE = os.path.join(COMMON, "track.lock")
+
+
+def lock_owner():
+    try:
+        with open(LOCK_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 class Lock:
-    def __init__(self, name="track.lock", wait=1800):
-        self.path, self.wait = os.path.join(COMMON, name), wait
+    """One combine, build or check at a time. A lock whose process is gone is ignored."""
+
+    def __init__(self, what, pid=None, wait=3 * 3600):
+        self.what, self.pid, self.wait = what, pid or os.getpid(), wait
 
     def __enter__(self):
-        start = time.time()
+        start, told = time.time(), False
         while True:
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
+                fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"pid": self.pid, "what": self.what, "time": time.time()}, f)
                 return self
             except FileExistsError:
-                if time.time() - os.path.getmtime(self.path) > 3 * 3600:
-                    os.remove(self.path)  # stale
+                owner = lock_owner()
+                if owner is None and time.time() - os.path.getmtime(LOCK_FILE) < 5:
+                    time.sleep(1)  # just being written
                     continue
+                if owner is None or not pid_alive(owner["pid"]):
+                    try:
+                        os.remove(LOCK_FILE)
+                    except OSError:
+                        pass
+                    continue
+                if owner["pid"] == self.pid:
+                    return self
+                if not told:
+                    since = time.strftime("%H:%M", time.localtime(owner["time"]))
+                    print(f"Waiting: another {owner['what']} is running (since {since}). "
+                          "One at a time on this PC.", flush=True)
+                    told = True
                 if time.time() - start > self.wait:
-                    raise SystemExit("error: another combine or build is running (" + self.path + ")")
+                    raise SystemExit("error: gave up waiting for the other build")
                 time.sleep(5)
 
     def __exit__(self, *exc):
+        unlock(self.pid)
+
+
+def unlock(pid):
+    owner = lock_owner()
+    if owner and owner["pid"] == pid:
         try:
-            os.remove(self.path)
+            os.remove(LOCK_FILE)
         except OSError:
             pass
+
+
+HOLD_FILE = os.path.join(COMMON, "track-hold")
+MANIFEST = os.path.join(COMMON, "dev-manifest.json")
+BUILT = os.path.join(COMMON, "dev-built.json")
 
 
 # ---------------------------------------------------------------- commands
@@ -174,7 +244,15 @@ def cmd_start(name):
     print(path)
 
 
+def is_new_track(branch):
+    """True for a fresh track with no commits of its own."""
+    return git("log", "-1", "--format=%s", branch).stdout == git("log", "-1", "--format=%s", "beta").stdout
+
+
 def cmd_list():
+    if os.path.exists(HOLD_FILE):
+        with open(HOLD_FILE, encoding="utf-8") as f:
+            print("Shipping is on hold: " + f.read().strip())
     rows = tracks()
     if not rows:
         print("No tracks. Start one with: python port/tools/track.py start <name>")
@@ -190,18 +268,22 @@ def cmd_list():
         dirty = len(dirty_files(path)) if path and os.path.isdir(path) else 0
         when = out("log", "-1", "--format=%cr", branch)
         if ahead == 0 and dirty == 0:
-            state = "in beta"
+            state = "nothing yet" if is_new_track(branch) else "in beta"
+        elif ahead == 0:
+            state = "not in dev build yet (commit it)"
         elif name in clashes:
             state = "CLASH: " + ", ".join(clashes[name][:4])
         else:
             state = "in dev build"
+        if dirty and ahead:
+            state += f" (+{dirty} uncommitted, not in it)"
         subject = out("log", "-1", "--format=%s", branch) if ahead else ""
         print(f"{name:28} {ahead:3} commit(s) {dirty:3} uncommitted  {when:16} {state}")
         if subject:
             print(f"{'':28} latest: {subject}")
 
 
-def cmd_combine(quiet=False):
+def cmd_combine(quiet=False, only=None, require=()):
     main_dirty = dirty_files(MAIN, untracked=False)
     if main_dirty:
         print("Main folder has edits that are not on any track, so the dev build was not updated:")
@@ -209,10 +291,16 @@ def cmd_combine(quiet=False):
             print("  " + f)
         print("Move them onto a track with: python port/tools/track.py adopt <name>")
         return 1
-    current = out("rev-parse", "beta")
+    names = [n for n, _ in tracks()]
+    for n in list(only or []) + list(require):
+        if n not in names:
+            raise SystemExit(f"error: no track called {n}")
+    beta = current = out("rev-parse", "beta")
     used, clashes = [], {}
-    for name, path in tracks():
-        tip = snapshot(path) if path and os.path.isdir(path) else out("rev-parse", TRACK_PREFIX + name)
+    for name in names:
+        if only is not None and name not in only:
+            continue
+        tip = out("rev-parse", TRACK_PREFIX + name)
         if is_ancestor(tip, current):
             continue
         commit, files = merge(current, tip, f"dev: beta + track {name}")
@@ -220,9 +308,14 @@ def cmd_combine(quiet=False):
             clashes[name] = files
             continue
         current = commit
-        used.append(name)
+        used.append((name, tip))
     with open(os.path.join(COMMON, "track-clashes.json"), "w", encoding="utf-8") as f:
         json.dump(clashes, f)
+    missing = [n for n in require if n in clashes]
+    if missing:
+        for n in missing:
+            print(f"error: {n} clashes with other work in " + ", ".join(clashes[n][:6]))
+        return 1
     branch = out("rev-parse", "--abbrev-ref", "HEAD", cwd=MAIN)
     same = out("rev-parse", current + "^{tree}") == out("rev-parse", "HEAD^{tree}", cwd=MAIN)
     if not (branch == "dev" and same):
@@ -230,20 +323,43 @@ def cmd_combine(quiet=False):
         if p.returncode != 0:
             print("Could not update the main folder: " + (p.stderr or "").strip())
             return 1
+    with open(MANIFEST, "w", encoding="utf-8") as f:
+        json.dump({"dev": out("rev-parse", "HEAD", cwd=MAIN), "tree": out("rev-parse", "HEAD^{tree}", cwd=MAIN),
+                   "beta": beta, "tracks": [{"name": n, "commit": c} for n, c in used],
+                   "left_out": clashes, "only": only, "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=1)
     if not quiet or used or clashes:
-        print("Dev build = beta" + "".join(" + " + n for n in used))
+        print("Dev build = beta" + "".join(" + " + n for n, _ in used))
     for name, files in clashes.items():
         print(f"Left out {name}: it clashes with other work in " + ", ".join(files[:6]))
     return 0
 
 
-def cmd_dev():
-    with Lock():
-        if cmd_combine() != 0:
+def cmd_built():
+    """The dev build finished: remember exactly what it was made from."""
+    tree = out("rev-parse", "HEAD^{tree}", cwd=MAIN)
+    data = {}
+    if os.path.exists(MANIFEST):
+        with open(MANIFEST, encoding="utf-8") as f:
+            data = json.load(f)
+    if data.get("tree") != tree or dirty_files(MAIN, untracked=False):
+        return 0  # not a combined tree
+    with open(BUILT, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    probe = os.path.join(MAIN, "build-pc", "win64", "probe")
+    if os.path.isdir(probe):
+        shutil.copyfile(MANIFEST, os.path.join(probe, "dev-manifest.json"))
+    return 0
+
+
+def cmd_dev(only=None, require=()):
+    with Lock("dev build"):
+        if cmd_combine(only=only, require=require) != 0:
             return 1
         script = os.path.join(MAIN, "build-pc", "win64", "play-dev.ps1")
         p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
                             "--build-only"], cwd=MAIN, env=dict(os.environ, HALO3_TRACK_COMBINED="1"))
+        if p.returncode == 0:
+            cmd_built()
         return p.returncode
 
 
@@ -259,47 +375,118 @@ def compdb():
         return json.load(f)
 
 
-def cmd_check(files):
+def translate(cmd, here):
+    """A main-folder compile command, pointed at the track (generated headers stay in main)."""
+    for main_path in dict.fromkeys([MAIN.replace("\\", "/"), MAIN]):
+        sep = "/" if "/" in main_path else "\\"
+        track_path = here.replace("\\", "/") if sep == "/" else os.path.normpath(here)
+        cmd = cmd.replace(main_path, track_path)
+        cmd = cmd.replace(track_path + sep + "build-pc", main_path + sep + "build-pc")
+    return cmd
+
+
+def base_command(command):
+    cmd = re.sub(r"\s-MD\b", "", command)
+    cmd = re.sub(r"\s-M[TF]\s+\S+", "", cmd)
+    return re.sub(r"\s-(o|c)\s+\S+", "", cmd)
+
+
+def compile_entry(rel, here, by_file, entries):
+    """(command without source or output, working folder) for a source file, or None."""
+    main_file = norm(os.path.join(MAIN, rel))
+    entry = by_file.get(main_file)
+    if entry:
+        return base_command(entry["command"]), entry["directory"]
+    if norm(os.path.dirname(main_file)) == norm(os.path.join(MAIN, "port/probe/extra")):
+        for e in entries:  # compiled by play-dev.ps1 with a tu/ unit's flags (see winprobe.sh)
+            if e["file"].replace("\\", "/").endswith("/particle_system.cpp"):
+                m = MAIN.replace("\\", "/")
+                return (base_command(e["command"]) + f' -include "{m}/port/sdk/runtime/port_abi.h"'
+                        f' -iquote "{m}/port/sdk" -iquote "{m}/port/probe/extra"'), e["directory"]
+    folder, ext = os.path.dirname(main_file), os.path.splitext(main_file)[1]
+    for k, e in by_file.items():  # new file: borrow the flags of a neighbour
+        if os.path.dirname(k) == folder and k.endswith(ext):
+            return base_command(e["command"]), e["directory"]
+    return None
+
+
+def includers(rel, here, by_file, depth=0, seen=None):
+    """Source files (in the build) that include a header or .inl, directly or through others."""
+    seen = seen if seen is not None else set()
+    name = os.path.basename(rel)
+    p = git("grep", "-l", "-F", '"' + name + '"', "--", "*.cpp", "*.c", "*.h", "*.inl", "*.hpp", cwd=here, check=False)
+    p2 = git("grep", "-l", "-F", "/" + name + '"', "--", "*.cpp", "*.c", "*.h", "*.inl", "*.hpp", cwd=here, check=False)
+    found, more = [], []
+    for f in sorted(set((p.stdout + p2.stdout).splitlines())):
+        if f in seen:
+            continue
+        seen.add(f)
+        if f.endswith((".cpp", ".c")):
+            if norm(os.path.join(MAIN, f)) in by_file or f.startswith("port/probe/extra/"):
+                found.append(f)
+        else:
+            more.append(f)
+    if not found and depth < 3:
+        for f in more:
+            found += includers(f, here, by_file, depth + 1, seen)
+    return found
+
+
+def cmd_check(files, release=False):
     here = out("rev-parse", "--show-toplevel", cwd=os.getcwd())
     if norm(here) == norm(MAIN):
         raise SystemExit("error: run check from your track's folder")
-    entries = compdb()
-    by_file = {norm(e["file"]): e for e in entries}
+    if files:
+        rels = [os.path.relpath(os.path.abspath(f), here).replace("\\", "/") for f in files]
+    else:
+        changed = git("diff", "--name-only", "--diff-filter=d", "beta...HEAD", cwd=here).stdout.splitlines()
+        rels = sorted(set(changed + dirty_files(here)))
+        rels = [r for r in rels if os.path.splitext(r)[1] in (".c", ".cpp", ".h", ".hpp", ".inl")]
+        if not rels:
+            print("This track changed no C or C++ files.")
+            return 0
     status = 0
-    for f in files:
-        rel = os.path.relpath(os.path.abspath(f), here)
-        main_file = norm(os.path.join(MAIN, rel))
-        entry = by_file.get(main_file)
-        if entry is None:  # new file: borrow the flags of a neighbour in the same folder
-            folder = os.path.dirname(main_file)
-            ext = os.path.splitext(main_file)[1]
-            for k, e in by_file.items():
-                if os.path.dirname(k) == folder and k.endswith(ext):
-                    entry = dict(e, file=main_file, command=e["command"].replace(e["file"], main_file))
-                    break
-        if entry is None:
-            print(f"{rel}: not part of the Windows build (no flags to borrow)")
-            status = 1
-            continue
-        cmd = entry["command"]
-        cmd = re.sub(r"\s-MD\b", "", cmd)
-        cmd = re.sub(r"\s-M[TF]\s+\S+", "", cmd)
-        fd, obj = tempfile.mkstemp(suffix=".obj", prefix="trackcheck-")
-        os.close(fd)
-        cmd = re.sub(r"\s-o\s+\S+", ' -o "' + obj.replace("\\", "/") + '"', cmd)
-        for main_path in {MAIN.replace("\\", "/"), MAIN}:
-            track_path = here.replace("\\", "/") if "/" in main_path else os.path.normpath(here)
-            cmd = cmd.replace(main_path, track_path)
-            # the build folder (generated headers) stays the main folder's
-            cmd = cmd.replace(track_path + ("/" if "/" in main_path else "\\") + "build-pc",
-                              main_path + ("/" if "/" in main_path else "\\") + "build-pc")
-        p = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True)
-        os.remove(obj) if os.path.exists(obj) else None
-        errors = [l for l in (p.stdout + p.stderr).splitlines() if "error" in l]
-        print(f"{rel}: {'ok' if p.returncode == 0 else 'FAILED'}")
-        for l in errors[:20]:
-            print("  " + l)
-        status |= p.returncode != 0
+    with Lock("compile check"):
+        entries = compdb()
+        by_file = {norm(e["file"]): e for e in entries}
+        sources = []
+        for rel in rels:
+            if rel.endswith((".h", ".hpp", ".inl")):
+                users = [u for u in includers(rel, here, by_file) if u not in sources]
+                if not users:
+                    print(f"{rel}: no source in the build includes it")
+                    continue
+                pick = [u for u in users if u in rels] or users[:1]
+                print(f"{rel}: checking through {', '.join(pick)}" +
+                      (f" ({len(users)} files include it)" if len(users) > 1 else ""))
+                sources += [u for u in pick if u not in sources]
+            elif rel not in sources:
+                sources.append(rel)
+        for rel in sources:
+            made = compile_entry(rel, here, by_file, entries)
+            if made is None:
+                print(f"{rel}: not part of the Windows build (no flags to borrow)")
+                status = 1
+                continue
+            base, folder = made
+            src = os.path.join(here, rel).replace("\\", "/")
+            fd, obj = tempfile.mkstemp(suffix=".obj", prefix="trackcheck-")
+            os.close(fd)
+            runs = [("", f'{base} -c "{src}" -o "{obj.replace(chr(92), "/")}"')]
+            if release:
+                mac = re.sub(r"\s-DPORT_GAME_DIAGNOSTICS=1", "", base)
+                runs.append((" [Mac flags]", f'{mac} "{src}" -fsyntax-only'))
+                if "/d3d/" in rel or rel.startswith("port/data/"):
+                    runs.append((" [no C library headers]", f'{base} "{src}" -fsyntax-only -nostdlibinc'))
+            for label, cmd in runs:
+                p = subprocess.run(translate(cmd, here), cwd=folder, capture_output=True, text=True, errors="replace")
+                errors = [l for l in (p.stdout + p.stderr).splitlines() if "error" in l]
+                print(f"{rel}{label}: {'ok' if p.returncode == 0 else 'FAILED'}", flush=True)
+                for l in errors[:20]:
+                    print("  " + l)
+                status |= p.returncode != 0
+            if os.path.exists(obj):
+                os.remove(obj)
     return status
 
 
@@ -315,13 +502,25 @@ def remove_track(name, archive):
     git("branch", "-q", "-D", branch)
 
 
-def cmd_ship(names, push=False, dry=False):
+def cmd_ship(names, push=False, dry=False, unbuilt=False):
     known = dict(tracks())
     for n in names:
         if n not in known:
             raise SystemExit(f"error: no track called {n}")
-    with Lock():
-        current = out("rev-parse", "beta")
+    if os.path.exists(HOLD_FILE) and not dry:
+        with open(HOLD_FILE, encoding="utf-8") as f:
+            raise SystemExit("error: shipping is on hold: " + f.read().strip())
+    if "beta" in worktrees():
+        raise SystemExit("error: beta is checked out in " + worktrees()["beta"] + "; it must not be")
+    with Lock("ship"):
+        git("fetch", "-q", "origin", "beta", check=False)
+        if git("rev-parse", "-q", "--verify", "refs/remotes/origin/beta", check=False).returncode == 0:
+            if not is_ancestor("origin/beta", "beta"):
+                if not is_ancestor("beta", "origin/beta"):
+                    raise SystemExit("error: beta and origin/beta have split; sort that out first")
+                git("update-ref", "refs/heads/beta", "refs/remotes/origin/beta")
+                print("beta fast-forwarded to GitHub's version first")
+        old = current = out("rev-parse", "beta")
         for n in names:
             tip = out("rev-parse", TRACK_PREFIX + n)
             path = known[n]
@@ -331,25 +530,50 @@ def cmd_ship(names, push=False, dry=False):
             if is_ancestor(tip, current):
                 print(f"{n}: already in beta")
                 continue
-            commit, files = merge(current, tip, f"Merge track {n} into beta")
+            subjects = out("log", "--reverse", "--no-merges", "--format=- %s", current + ".." + tip)
+            commit, files = merge(current, tip, f"Merge track {n} into beta\n\n{subjects}")
             if commit is None:
                 raise SystemExit(f"error: {n} clashes with beta in {', '.join(files)}; nothing was shipped")
             current = commit
             print(f"{n}: ready")
+        built = {}
+        if os.path.exists(BUILT):
+            with open(BUILT, encoding="utf-8") as f:
+                built = json.load(f)
+        if current != old and built.get("tree") != out("rev-parse", current + "^{tree}"):
+            hint = "python port/tools/track.py dev --only=" + ",".join(names)
+            if not unbuilt:
+                raise SystemExit("error: this exact mix has never been built, so nothing was shipped.\n"
+                                 f"Build it with: {hint}\n(--unbuilt skips this, for changes that do not affect the game)")
+            print("note: this exact mix has not been built (--unbuilt)")
         if dry:
             print("dry run: beta not changed")
             return 0
-        git("update-ref", "refs/heads/beta", current)
-        print("beta is now " + out("log", "-1", "--format=%h", current))
         if push:
-            git("push", "-q", "origin", "beta")
+            git("push", "-q", "origin", f"{current}:refs/heads/beta")
             print("pushed beta to origin")
+        git("update-ref", "refs/heads/beta", current, old)
+        print("beta is now " + out("log", "-1", "--format=%h", current))
         for n in names:
             path = known[n]
             if is_ancestor(TRACK_PREFIX + n, "beta") and not (path and dirty_files(path)):
                 remove_track(n, archive=False)
                 print(f"{n}: shipped and removed")
         cmd_combine(quiet=True)
+    return 0
+
+
+def cmd_hold(reason):
+    with open(HOLD_FILE, "w", encoding="utf-8") as f:
+        f.write((reason or "a release is being made") + time.strftime(" (since %Y-%m-%d %H:%M)"))
+    print("Shipping is on hold until: python port/tools/track.py release")
+    return 0
+
+
+def cmd_release():
+    if os.path.exists(HOLD_FILE):
+        os.remove(HOLD_FILE)
+    print("Shipping is allowed.")
     return 0
 
 
@@ -390,28 +614,51 @@ def cmd_adopt(name):
     return 0
 
 
+def names_of(value):
+    return [n for n in (value or "").split(",") if n]
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
     cmd, rest = argv[0], argv[1:]
-    flags = {a for a in rest if a.startswith("--")}
-    args = [a for a in rest if not a.startswith("--")]
+    flags, args = {}, []
+    for a in rest:
+        if a.startswith("--"):
+            key, _, value = a[2:].partition("=")
+            flags[key] = value
+        else:
+            args.append(a)
     if cmd == "start" and len(args) == 1:
         return cmd_start(args[0]) or 0
     if cmd == "list":
         return cmd_list() or 0
     if cmd == "combine":
-        with Lock():
-            return cmd_combine("--quiet" in flags)
+        if "locked" in flags:  # play-dev.ps1 holds the lock itself
+            return cmd_combine("quiet" in flags)
+        with Lock("combine"):
+            return cmd_combine("quiet" in flags)
+    if cmd == "lock" and "pid" in flags:
+        Lock(args[0] if args else "dev build", pid=int(flags["pid"])).__enter__()
+        return 0
+    if cmd == "unlock" and "pid" in flags:
+        unlock(int(flags["pid"]))
+        return 0
+    if cmd == "built":
+        return cmd_built()
     if cmd == "dev":
-        return cmd_dev()
-    if cmd == "check" and args:
-        return cmd_check(args)
+        return cmd_dev(names_of(flags["only"]) if "only" in flags else None, names_of(flags.get("require")))
+    if cmd == "check":
+        return cmd_check(args, release="release" in flags)
     if cmd == "ship" and args:
-        return cmd_ship(args, push="--push" in flags, dry="--dry-run" in flags)
+        return cmd_ship(args, push="push" in flags, dry="dry-run" in flags, unbuilt="unbuilt" in flags)
+    if cmd == "hold":
+        return cmd_hold(" ".join(args))
+    if cmd == "release":
+        return cmd_release()
     if cmd == "finish" and len(args) == 1:
-        return cmd_finish(args[0], force="--force" in flags)
+        return cmd_finish(args[0], force="force" in flags)
     if cmd == "adopt" and len(args) == 1:
         return cmd_adopt(args[0])
     print(__doc__)
