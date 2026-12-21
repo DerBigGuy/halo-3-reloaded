@@ -2,10 +2,13 @@
 
 Short technical ruleset for coding agents and developers working in this repository.
 
-## Branches
-- There are two branches: `master` holds stable releases and `beta` holds beta releases plus all day-to-day work.
-- Work in the main checkout, on `beta`. Do not create side branches or extra worktrees. Commit finished work to `beta` straight away rather than leaving it uncommitted.
-- Committing to `beta` publishes nothing; a beta release is a separate, deliberate step. After a stable release, merge `master` back into `beta`.
+## Branches and tracks
+- `master` holds stable releases. `beta` holds what the next beta release contains. Every piece of work lives on its own **track**, managed by `python port/tools/track.py`.
+- Start any change with `python port/tools/track.py start <short-name>`. It prints the track's folder: edit, test and commit only there, and commit as you go. One track per fix or feature, so the user can ship each one on its own.
+- Never edit or commit in the main checkout. It holds the `dev` branch: beta plus every track, including uncommitted edits, combined automatically. The user's dev build is made from it. Any edits already in it can be moved onto a track with `track.py adopt <name>`.
+- `track.py check <file>...` (run from your track's folder) compiles files with the dev build's flags. `track.py dev` combines everything and builds the dev game, one build at a time. `track.py list` shows each track's state, including clashes with other tracks.
+- A track reaches `beta` only when the user picks it: `track.py ship <name>... --push`. Shipped tracks are removed automatically. Never create other branches or worktrees by hand.
+- Committing publishes nothing; a beta release is a separate, deliberate step. After a stable release, merge `master` back into `beta`.
 - Exception: while a release is being made, its GitHub build and test branches (`package/...`, `verify/...`, `check/...`) may exist. Delete them as soon as the release is published.
 
 ## Coordination
